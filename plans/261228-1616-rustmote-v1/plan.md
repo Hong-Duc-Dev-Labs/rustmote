@@ -64,7 +64,7 @@ Build **Rustmote v1** in `D:\Dev\rustmote`: a native, ultra-low-latency Rust rem
 | 3 | [Phase 3: Windows Host — Multi-Monitor Capture, Zero-Copy HW Encode & Cursor Separation](./phase-03-windows-host-capture-encode-multimonitor.md) | 5-6d | Completed |
 | 4 | [Phase 4: Windows Input Injection, Mixed-DPI Coordinate Mapping & Vietnamese IME](./phase-04-windows-input-vietnamese-ime-mapping.md) | 3-4d | Completed |
 | 5 | [Phase 5: Android Pure-App Host & Viewer (No ADB, No Root) + Vietnamese Virtual IME](./phase-05-android-host-viewer-and-virtual-ime.md) | 6-7d | Completed |
-| 6 | [Phase 6: Windows Desktop Client UI, Multi-Window Multi-Monitor & Bidirectional Orchestration](./phase-06-windows-client-and-bidirectional-ui.md) | 4-5d | Pending |
+| 6 | [Phase 6: Windows Desktop Client UI, Multi-Window Multi-Monitor & Bidirectional Orchestration](./phase-06-windows-client-and-bidirectional-ui.md) | 4-5d | Completed |
 | 7 | [Phase 7: Mobile as Extended Secondary Display for Windows PC (Windows IDD / Virtual Display)](./phase-07-extended-display-virtual-monitor.md) | 5-6d | Pending |
 | 8 | [Phase 8: End-to-End Verification, Performance Hardening & Release Packaging](./phase-08-verification-hardening-and-packaging.md) | 3-4d | Pending |
 

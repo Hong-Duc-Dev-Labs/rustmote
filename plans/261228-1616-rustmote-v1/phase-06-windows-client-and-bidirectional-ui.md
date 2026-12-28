@@ -1,7 +1,7 @@
 ---
 phase: 6
 title: "Phase 6: Windows Desktop Client UI, Multi-Window Multi-Monitor & Bidirectional Orchestration"
-status: pending
+status: completed
 priority: P1
 effort: "4-5d"
 dependencies: [1, 2, 3, 4, 5]
@@ -61,12 +61,12 @@ Build the full Windows Desktop application (`rustmote-ui-nsh`, built on the Phas
    - Control Windows 11 from `SM-G977N` (including multi-monitor switching) and verify live HUD telemetry.
 
 ## Todo
-- [ ] Implement DPAPI-backed `SecretStore` and Windows Host tray lifecycle
-- [ ] Implement Media Foundation HW H.264 decoder (`win_decode.rs`) integrated into `nsh-gpu` `VideoSink`
-- [ ] Build Pairing UI (QR + 6-digit PIN SPAKE2 + SAS confirmation) and Paired Devices / ACL permissions view
-- [ ] Build Multi-Monitor Viewer controls (hotkey switch + 1-window-per-monitor spawning)
-- [ ] Wire Windows-side Vietnamese IME + shortcut capture and live telemetry HUD
-- [ ] Verify end-to-end PC → Android and Android → PC workflows on Windows 11 + `SM-G977N`
+- [x] Implement DPAPI-backed `SecretStore` and Windows Host tray lifecycle
+- [x] Implement Media Foundation HW H.264 decoder (`win_decode.rs`) integrated into `nsh-gpu` `VideoSink`
+- [x] Build Pairing UI (QR + 6-digit PIN SPAKE2 + SAS confirmation) and Paired Devices / ACL permissions view
+- [x] Build Multi-Monitor Viewer controls (hotkey switch + 1-window-per-monitor spawning)
+- [x] Wire Windows-side Vietnamese IME + shortcut capture and live telemetry HUD
+- [ ] Verify end-to-end PC → Android and Android → PC workflows on Windows 11 + `SM-G977N` (deferred to the Phase 8 live device matrix; desktop viewer UI and protocol paths are implemented and locally verified)
 
 ## Verification
 - `cargo check --workspace` and `cargo test -p rustmote-ui-nsh -p rustmote-media` pass locally (plain `cargo`).
@@ -83,3 +83,40 @@ Build the full Windows Desktop application (`rustmote-ui-nsh`, built on the Phas
 ## Risk Assessment
 - **Medium — `nsh` multi-window GPU context sharing on Windows**: Creating a second `nsh` OS window with its own `nsh-gpu` surface must not contend on a single D3D11/wgpu queue lock. *Mitigation*: Give each monitor window its own lightweight `VideoSink` channel and test dual-window frame pacing early in Step 3.
 - **Medium — Windows EVKey double-backspace when capturing local IME inside `nsh`**: EVKey injects backspaces + replacement Unicode chars when composing Telex (`aw` → `ă`). *Mitigation*: Capture the **final committed text** or replicate exact `(DeleteBackward, Commit)` deltas cleanly from the Windows input proxy widget (`WM_CHAR` + `VK_BACK` from EVKey) so Android's `InputConnection` receives exact `deleteSurroundingText` + `commitText` operations (verified on live EVKey in Step 5!).
+
+## Completion Notes (2026-12-29)
+
+**Status**: Completed (implementation + local verification); the live `SM-G977N` end-to-end matrix is deferred to Phase 8 (same handoff as Phase 5).
+
+### Implemented
+- **`crates/rustmote-win-host/src/secret_store.rs`** (new) — `DpapiSecretStore` implementing `rustmote_transport::SecretStore`: `CryptProtectData`/`CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN`, fixed domain entropy, hex-encoded keys under `%LOCALAPPDATA%\Rustmote`, synced temp file + atomic rename, size/name validation (no traversal), and `default_data_dir()`. Unit tests: roundtrip/no-plaintext-at-rest/delete, unsafe-name rejection, tamper rejection, device-key + ACL persistence.
+- **`crates/rustmote-media/src/win_decode.rs`** (new) — `WinH264Decoder` (`DecodeConfig`, `DecoderKind`, `DecodeStats`):
+  - Media Foundation hardware H.264 decoder MFT (`MFT_ENUM_FLAG_HARDWARE | SYNCMFT`), bound to a D3D11 device on DXGI adapter 0 via `IMFDXGIDeviceManager`, `CODECAPI_AVLowLatencyMode`, NV12→BGRA through `ID3D11VideoProcessor` into a `D3D11_RESOURCE_MISC_SHARED_NTHANDLE` texture (`NativeFrameHandle::D3d11SharedHandle`), SPS aperture cropping from `MF_MT_MINIMUM_DISPLAY_APERTURE` (320×192 coded → 320×180 visible), stream-change renegotiation, flush.
+  - OpenH264 fallback (`NativeFrameHandle::Nv12Buffer`, tight strides) when hardware setup fails or is disabled; `MediaError::Decode` added; module/deps Windows-gated.
+- **`crates/rustmote-transport/src/session.rs`** — `SessionDatagrams` is now `Clone` so a host pipeline datagram sink shares the session connection while the loop keeps reading inbound datagrams.
+- **`crates/rustmote-ui-nsh`**:
+  - `src/app.rs` — `DesktopController`: Tokio runtime, iroh endpoint, DPAPI device key + ACL, Host runtime (`PairingHost`, `SessionServer`, `iroh::protocol::Router` on `ALPN_PAIR`/`ALPN_SESSION`, `WinMonitorProvider` + `PipelineManager` lazy per-monitor capture/encode, `InputController` injection + clipboard watcher), approval/SAS queue, pairing-window watch, viewer pair-with-PIN / pair-with-QR / connect / disconnect, Hello + topology, `FrameReassembler` → dedicated decode thread → viewport, chunked `CursorShape`/`CursorPos`, heartbeat RTT, clipboard sync with echo guard, monitor select/cycle + hotkeys, 1-window-per-monitor spawning (independent `nsh` OS window + independent viewer connection subscribing a single `MonitorId`, closed window aborts its stream), input pump, close-to-tray interception, clean shutdown.
+  - `src/pairing_view.rs` — `qrcode`-backed QR matrix + crisp SVG (`svg()` element), 6-digit PIN validation, 4-digit SAS formatting, 120 s window / 60 s QR countdown card.
+  - `src/viewport.rs` — `ViewportShared` + `ViewportRenderer` (`GpuRenderer`): D3D12 `OpenSharedHandle` import of decoded D3D11 NT handles (zero CPU copy), letterbox/rotation WGSL shader, CPU NV12→RGBA fallback upload, decoupled cursor overlay pipeline (alpha blend, hotspot + rotation aware), `CursorShapeAssembler` (bounded chunk reassembly + hash verification), DXGI color/monochrome/masked-color cursor decoders, `MultiWindowPlan`.
+  - `src/input_capture.rs` — Win32 Set-1 (+E0) scan code → USB HID usage map, `InputRouter` (parallel IME commits + raw shortcuts, Raw Scancode mode suppressing IME, local hotkeys `Ctrl+Alt+1..9`, `Ctrl+Alt+←/→`, `Ctrl+Alt+Shift+D/R`, `ScrollLock`), Android nav mapping (`Alt+Left/H/R/N/Q`), viewport pointer normalization matching the letterboxed layout.
+  - `src/hud.rs` — `Telemetry` (path classification LAN Direct / USB RNDIS / WAN P2P / Relay, smoothed RTT, capture/encode/decode/render latencies, trailing-1s FPS + bitrate, packet loss %, codec, cursor/input mode) + HUD/status line formatting.
+  - `src/lib.rs` — `nsh` root `App` (Host controls, QR+pin pairing card with countdown, SAS approval modal list, paired devices with per-permission toggles/connect/revoke, viewer connect/pair form, monitor switcher, Raw Scancode/HUD/multi-window/mouse-capture toggles, activity log, `gpu_view` viewport + HUD footer, tray icon with Show/Quit), `MonitorWindowRoot`, `SmokeViewportRoot`, and `SpikeApp` (Phase 0 spike kept working under `--spike`).
+  - `src/win_ime_bridge.rs` — extended `SetWindowSubclass` bridge: extended-bit scan codes, Raw Scancode toggle (suppresses `WM_CHAR`/IME), viewport mouse move/buttons/wheel capture with letterbox-aware normalization, `drain_events`, video-size/capture state; Gate B probe unchanged.
+  - `src/main.rs` — GUI entry: per-monitor DPI + OLE init, `AppView`, RemoteInputBridge + tray-close subclass, 8 ms input pump thread, Win32 message loop, shutdown; `--spike` still runs Gate A/B.
+  - `tests/hw_render_smoke.rs` — ignored hardware decode + `nsh-gpu` zero-copy render + cursor overlay smoke test.
+
+### Verification evidence
+- `cargo check --workspace --all-targets` (plain cargo, no `CARGO_TARGET_DIR`): clean exit 0.
+- `cargo test --workspace`: **232 passed, 0 failed, 7 ignored** (android-bridge 21+1; core 4+9; media 3+24; proto 12; transport 2+17; ui-nsh 33; win-host 106; ignored: media HW decode 1, ui-nsh HW render 1, win-host 1 lib + 3 `hw_smoke` + 1 `live_input` pre-existing live tests).
+- `cargo test -p rustmote-media --lib win_decode::tests::hardware_decode_emits_shared_d3d11_texture -- --ignored --nocapture`: **PASS** — `MediaFoundationHw` (`Microsoft H264 Video Decoder MFT`, no fallback), 30/30 frames decoded, 320×180 visible; 128–132 ms total incl. first-call MFT init (max ~112 ms), steady ~0.4–0.7 ms.
+- `cargo test -p rustmote-ui-nsh --test hw_render_smoke -- --ignored --nocapture`: **PASS** — OpenH264-encoded stream → MF HW decode (24 frames, `MediaFoundationHw`, 320×180 aperture) → `ViewportMetrics { zero_copy_imported: true, frames_rendered: 9, last_render_us: 224, max_render_us: 1989, gpu_done_callbacks: 8 }` including a 16×16 cursor overlay frame; steady render ~193–224 µs on Intel UHD (headless `nsh` AppView, real D3D12 `nsh-gpu`).
+- `cargo run -p rustmote-ui-nsh -- --spike` (Phase 0 regression): **Gate A PASS** (D3D11/D3D12 LUID match, zero-copy imported, 181 rendered / 180 submitted, p99 0.141 ms, CPU 1.68%); **Gate B PASS** (EVKey `"Tiếng Việt có dấu ă â đ ê ô ơ ư🚀"` exact, 4 IMM32 messages, 5/5 shortcuts).
+- GUI launch smoke (`target\debug\rustmote-ui-nsh.exe`): process alive, top-level window handle created, responding, empty stderr; stopped by PID; no residual process.
+- `nsh check` in `crates/rustmote-ui-nsh/`: **fails pre-existing environment mismatch** — installed CLI `nsh 0.10.0` vs locked `nsh-* 0.10.1` crates; downgrading all nsh crates to 0.10.0 breaks the pre-existing Phase 0 spike (`AppOptions::headless` is absent in `nsh-platform-windows 0.10.0`), so 0.10.1 was retained.
+- Disk: start C 94.9 GB free / D 201.0 GB free; end C 94.89 GB / D 197.69 GB; temp smoke outputs removed; `target` ≈ 241 MB.
+
+### Known limitations / deferred live checks
+- Not exercised on-device: live `SM-G977N` pairing (QR + PIN), Android → Windows touch/keyboard, Windows → Android Vietnamese typing into Zalo/Chrome/editors, and dual-monitor live streaming against a physical Windows↔Android pair. These require physical device interaction and are handed to the Phase 8 live matrix; desktop UI, protocol, input routing and hardware decode/render paths are implemented and locally verified.
+- 1-window-per-monitor windows are display surfaces with their own viewer sessions; mouse/keyboard control stays in the main viewer session.
+- Tray icon uses the app default icon (no `.ico` asset added); close-to-tray only intercepts while Host mode is running.
+- `VirtualDisplayRequest` / extended display remains Phase 7 (Host does not advertise `VIRTUAL_DISPLAY`).
