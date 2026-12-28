@@ -1,0 +1,12 @@
+[package]
+name = "rustmote-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "H.264 Annex-B framing, MTU packetizer, IDR Reed-Solomon FEC, reassembler and bitrate control for Rustmote."
+
+[dependencies]
+bytes = "1"
+reed-solomon-erasure = { version = "6", default-features = false, features = ["std"] }
+rustmote-proto = { path = "../rustmote-proto" }
+thiserror = "2"
