@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Rustmote</string>
+    <string name="scan_qr">Scan pairing QR</string>
+    <string name="accessibility_label">Rustmote Remote Input</string>
+    <string name="accessibility_description">Injects touch, drag, scroll and navigation gestures sent by your paired PC. No screen content is read.</string>
+    <string name="ime_label">Rustmote Virtual Keyboard</string>
+</resources>
