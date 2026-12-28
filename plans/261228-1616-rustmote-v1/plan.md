@@ -61,7 +61,7 @@ Build **Rustmote v1** in `D:\Dev\rustmote`: a native, ultra-low-latency Rust rem
 |---|---|---|---|
 | 1 | [Phase 1 (Phase 0 Spike): Environment Readiness, Workspace Foundation & NSH Validation Spike](./phase-01-phase0-spike-and-workspace.md) | 2-3d | Completed (Branch 2 Locked) |
 | 2 | [Phase 2: Wire Protocol, QUIC (iroh) Transport, Packetization & Device Pairing](./phase-02-protocol-transport-and-pairing.md) | 4-5d | Completed |
-| 3 | [Phase 3: Windows Host — Multi-Monitor Capture, Zero-Copy HW Encode & Cursor Separation](./phase-03-windows-host-capture-encode-multimonitor.md) | 5-6d | Pending |
+| 3 | [Phase 3: Windows Host — Multi-Monitor Capture, Zero-Copy HW Encode & Cursor Separation](./phase-03-windows-host-capture-encode-multimonitor.md) | 5-6d | Completed |
 | 4 | [Phase 4: Windows Input Injection, Mixed-DPI Coordinate Mapping & Vietnamese IME](./phase-04-windows-input-vietnamese-ime-mapping.md) | 3-4d | Pending |
 | 5 | [Phase 5: Android Pure-App Host & Viewer (No ADB, No Root) + Vietnamese Virtual IME](./phase-05-android-host-viewer-and-virtual-ime.md) | 6-7d | Pending |
 | 6 | [Phase 6: Windows Desktop Client UI, Multi-Window Multi-Monitor & Bidirectional Orchestration](./phase-06-windows-client-and-bidirectional-ui.md) | 4-5d | Pending |
