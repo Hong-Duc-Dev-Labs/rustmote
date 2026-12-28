@@ -99,12 +99,18 @@ Implement precision Windows input injection in `rustmote-win-host` supporting mi
 - **`tests/live_input.rs`**: one `#[ignore]` live desktop smoke test creates a test-owned `EDIT` window and verifies Vietnamese Unicode commit, DeleteBackward + emoji, Raw Scancode Backspace, and Ctrl+Shift release on disconnect via `GetAsyncKeyState`.
 
 ### Verification evidence
-- `cargo test --workspace` (plain `cargo`, Windows MSVC): **154 passed, 0 failed, 5 ignored**.
-  - `rustmote-win-host` lib: **86 passed, 1 ignored** (1 ignored = live clipboard roundtrip). New tests: 37 input (coords 6, pointer 6, scancode 9, unicode_ime 6, controller 10) + 4 clipboard/echo/size/watcher (excluding the ignored live roundtrip); previous 45 Phase 3 tests still pass.
+- `cargo test --workspace` (plain `cargo`, Windows MSVC): **170 passed, 0 failed, 5 ignored**.
+  - `rustmote-win-host` lib: **102 passed, 1 ignored** (1 ignored = live clipboard roundtrip): 57 Phase 4 tests (41 initial input/clipboard tests + 16 review regression tests for 2 Blockers, 6 Majors, 6 Minors) plus previous 45 Phase 3 tests.
   - Ignored: 3 existing `hw_smoke` + 1 `live_input` + 1 live clipboard test.
   - Existing crates: core 13, media 24, proto 12, transport 18, ui-nsh 1.
 - `cargo check --workspace --all-targets`: clean exit 0, 0 warnings.
-- `cargo clippy -p rustmote-win-host --all-targets`: new files add no warnings (one test-only `chunks_exact` lint was fixed); pre-existing warnings remain in other Phase 2–3 files and were not touched.
+- `cargo clippy -p rustmote-win-host --all-targets`: new Phase 4 files add no warnings; pre-existing warnings remain in other Phase 2–3 files and were not touched.
+
+### Code Review Fixes (2026-12-29)
+All findings from `phase4-code-review.md` fixed with targeted regression tests:
+- **Blockers**: `GlobalUnlock` returning `FALSE` with `GetLastError() == NO_ERROR` is treated as success (`unlock_global`, tested via real `GMEM_MOVEABLE` write/read roundtrip); `touch_flags` now emits only valid mutually exclusive combinations (`Down = DOWN|INRANGE|INCONTACT`, `Move = UPDATE|INRANGE|INCONTACT`, `Up = UP`, `Cancel = UP|CANCELED`) with exact flag assertions.
+- **Majors**: clipboard reads bounded by `GlobalSize` (tested with non-NUL-terminated and oversized blocks); `EchoGuard` uses a bounded pending-remote FIFO + `last_seen` and rejects embedded NULs (tested consecutive remote writes, queued local copy ahead of remote, NUL rejection); right-side modifiers suppress left auto-modifiers and `InputController` checks `has_shortcut_modifier()` for `UnicodeIme` (tested all four modifier pairs + explicit left/right Ctrl controller cases); `inject_events` enforces `MAX_BATCH_EVENTS` and a 4096-record aggregate `INPUT` budget before injection (tested over-limit event count, single 4096 delete, aggregate 4100, exact 4096 boundary, commit amplification); `TouchState` submits all active contacts per frame, reuses last coordinates on `Up`, and `release_all` cancels active contacts (tested multi-contact frame sequence + permission-revoke cancel); Num Lock maps to extended `0x45` (tested).
+- **Minors**: held-key repeat re-emits key-down without duplicate state; `VirtualDesktop::to_absolute` uses half-pixel `floor(..., 65536 / span)` with `f64` (tested low-offset exact roundtrip + `i32`-overflow origin); clipboard `OpenClipboard` retries transient `E_ACCESSDENIED`, pending changes evict oldest at 8, watcher drop synchronizes `alive` under mutex before `PostMessage`/destroy; `release_all` restores guard/button/touch/wheel state on injection failure (tested failing sink + retry); Keypad `=` printable; removed redundant `ProtoModifiers` const (inline exhaustive destructuring), `unicode_record_count`, public `to_pixel`, and public `hid` module (now test-only trimmed fixture with no private aliases).
 
 ### EVKey / UniKey collision behavior
 - `Commit` emits every printable code unit (ASCII letters, spaces, punctuation and Vietnamese precomposed/decomposed characters) via `KEYEVENTF_UNICODE` with `wVk = 0` and `KEYEVENTF_UNICODE` in one `SendInput` batch; Windows delivers these as `VK_PACKET (0xE7)` injected characters that standard `WH_KEYBOARD_LL` Telex/VNI hooks ignore.
