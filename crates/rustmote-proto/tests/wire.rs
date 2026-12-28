@@ -1,5 +1,5 @@
 use bytes::Bytes;
-use rustmote_proto::datagram::hex_bytes;
+use rustmote_proto::datagram::hex;
 use rustmote_proto::{
     AUDIO_RESERVED_KIND, ControlMsg, CursorPosPayload, DATAGRAM_HEADER_LEN, Datagram,
     DatagramFlags, DatagramHeader, DatagramKind, EditorAction, HostCapabilities, ImeEvent,
@@ -562,7 +562,8 @@ fn fuzz_like_mutations_never_panic() {
     }
 
     // Hex helper used by QR pairing payloads.
-    assert_eq!(hex_bytes::decode_hex("00ff10").unwrap(), vec![0, 255, 16]);
-    assert!(hex_bytes::decode_hex("0").is_err());
-    assert!(hex_bytes::decode_hex("zz").is_err());
+    assert_eq!(hex::decode_hex("00ff10").unwrap(), vec![0, 255, 16]);
+    assert_eq!(hex::encode_hex(&[0, 255, 16]), "00ff10");
+    assert!(hex::decode_hex("0").is_err());
+    assert!(hex::decode_hex("zz").is_err());
 }

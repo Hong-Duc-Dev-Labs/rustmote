@@ -208,10 +208,6 @@ impl Datagram {
         Ok(Bytes::from(out))
     }
 
-    pub fn into_encoded(self) -> Result<Bytes, ProtoError> {
-        let Self { header, payload } = self;
-        Self::encode(&header, &payload)
-    }
 }
 
 /// 8-byte payload for `DatagramKind::CursorPos` (normalized `[0..1]` coordinates).
@@ -247,22 +243,15 @@ impl CursorPosPayload {
     }
 }
 
-/// Serde helpers for byte arrays used by pairing payloads (hex text in JSON).
-pub mod hex_bytes {
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+/// Hex encoding helpers shared by pairing payloads and tests (lowercase/any-case parse).
+pub mod hex {
+    pub fn encode_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
         let mut out = String::with_capacity(bytes.len() * 2);
         for byte in bytes {
-            use std::fmt::Write;
             let _ = write!(out, "{byte:02x}");
         }
-        serializer.serialize_str(&out)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
-        let text = String::deserialize(deserializer)?;
-        decode_hex(&text).map_err(serde::de::Error::custom)
+        out
     }
 
     pub fn decode_hex(text: &str) -> Result<Vec<u8>, &'static str> {
