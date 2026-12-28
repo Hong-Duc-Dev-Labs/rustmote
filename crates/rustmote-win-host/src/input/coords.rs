@@ -13,8 +13,7 @@
 
 use rustmote_core::{DisplayTopology, MonitorId, MonitorInfo};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::error::HostError;
@@ -66,7 +65,7 @@ impl VirtualDesktop {
                 return 0;
             }
             let normalized =
-                (f64::from(pixel - origin) * 65_535.0 / f64::from(span - 1)).round();
+                ((f64::from(pixel) - f64::from(origin) + 0.5) * 65_536.0 / f64::from(span)).floor();
             normalized.clamp(0.0, 65_535.0) as i32
         };
         (
@@ -82,8 +81,7 @@ impl VirtualDesktop {
             if span <= 1 {
                 return origin;
             }
-            let offset =
-                (f64::from(absolute.clamp(0, 65_535)) * f64::from(span - 1) / 65_535.0).round();
+            let offset = (i64::from(absolute.clamp(0, 65_535)) * i64::from(span)) / 65_536;
             origin.saturating_add(offset as i32)
         };
         (
@@ -122,7 +120,9 @@ pub fn map_normalized_point(
     desktop: &VirtualDesktop,
 ) -> Result<PointerTarget, HostError> {
     let monitor = resolve_monitor(topology, wire_id).ok_or_else(|| {
-        HostError::Input(format!("monitor id {wire_id} is not in the current topology"))
+        HostError::Input(format!(
+            "monitor id {wire_id} is not in the current topology"
+        ))
     })?;
     let (pixel_x, pixel_y) = monitor.bounds_px.denormalize(u, v).ok_or_else(|| {
         HostError::Input(format!(

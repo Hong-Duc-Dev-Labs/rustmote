@@ -14,7 +14,6 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use rustmote_proto::MAX_CLIPBOARD_BYTES;
-use windows::core::{PCWSTR, w};
 use windows::Win32::Foundation::{
     E_ACCESSDENIED, GetLastError, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT,
     NO_ERROR, S_OK, SetLastError, WPARAM,
@@ -34,6 +33,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MSG, PostMessageW, RegisterClassExW, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE,
     WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE, WNDCLASSEXW,
 };
+use windows::core::{PCWSTR, w};
 
 use crate::error::HostError;
 
@@ -131,17 +131,16 @@ impl EchoGuard {
     }
 }
 
-/// Read UTF-16 clipboard text as valid UTF-8 (returns `None` for empty, non-text,
-/// invalid UTF-16 or payloads larger than [`MAX_CLIPBOARD_BYTES`]).
-pub fn read_clipboard_text(owner: Option<HWND>) -> Result<Option<String>, HostError> {
-    unsafe {
-        OpenClipboard(owner)?;
-        let result = (|| -> Result<Option<String>, HostError> {
-            let Ok(handle) = GetClipboardData(u32::from(CF_UNICODETEXT.0)) else {
-                return Ok(None);
-            };
-            if handle.0.is_null() {
-                return Ok(None);
+/// Open the clipboard with a short bounded retry on transient access denial
+/// (another application briefly owning the clipboard after a change event).
+fn open_clipboard(owner: Option<HWND>) -> Result<(), HostError> {
+    let mut attempt = 0u8;
+    loop {
+        match unsafe { OpenClipboard(owner) } {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt + 1 < OPEN_CLIPBOARD_ATTEMPTS && err.code() == E_ACCESSDENIED => {
+                attempt += 1;
+                thread::sleep(OPEN_CLIPBOARD_RETRY_DELAY);
             }
             Err(err) => return Err(err.into()),
         }
@@ -561,7 +560,10 @@ mod tests {
         assert!(guard.pending_remote.is_empty());
 
         assert!(guard.accept_local("local change"));
-        assert!(!guard.accept_local("local change"), "duplicate copy suppressed");
+        assert!(
+            !guard.accept_local("local change"),
+            "duplicate copy suppressed"
+        );
 
         // Releasing an unrelated hash leaves pending remote marks intact.
         guard.mark_hash([7u8; 32]);
@@ -666,6 +668,61 @@ mod tests {
             check_clipboard_size("a\0b"),
             Err(HostError::Clipboard(_))
         ));
+    }
+
+    #[test]
+    fn global_utf16_write_read_roundtrip_handles_unlock_no_error_and_size_bound() {
+        let text = "Tiếng Việt 🚀";
+        let hglobal =
+            unsafe { write_utf16_hglobal(text) }.expect("GlobalUnlock NO_ERROR is success");
+        assert_eq!(
+            unsafe { read_hglobal_utf16(hglobal) }.expect("read roundtrip"),
+            Some(text.to_owned())
+        );
+        unsafe {
+            let _ = GlobalFree(Some(hglobal));
+        }
+
+        // A non-NUL-terminated block of exactly 4 UTF-16 units: the reader must
+        // stop at GlobalSize instead of reading beyond the allocation.
+        unsafe {
+            let hglobal = GlobalAlloc(GMEM_MOVEABLE, 4 * size_of::<u16>()).expect("alloc");
+            let ptr = GlobalLock(hglobal).cast::<u16>();
+            assert!(!ptr.is_null());
+            for index in 0..4 {
+                ptr.add(index).write(0x0041 + index as u16);
+            }
+            assert!(unlock_global(hglobal).is_ok());
+            assert_eq!(read_hglobal_utf16(hglobal).expect("bounded read"), None);
+            let _ = GlobalFree(Some(hglobal));
+        }
+
+        // No NUL within MAX_CLIPBOARD_BYTES + 1 units returns None without
+        // scanning the whole oversized block looking for a terminator.
+        unsafe {
+            let units = MAX_CLIPBOARD_BYTES + 2;
+            let hglobal = GlobalAlloc(GMEM_MOVEABLE, units * size_of::<u16>()).expect("alloc big");
+            let ptr = GlobalLock(hglobal).cast::<u16>();
+            assert!(!ptr.is_null());
+            for index in 0..units {
+                ptr.add(index).write(0x0041);
+            }
+            assert!(unlock_global(hglobal).is_ok());
+            assert_eq!(read_hglobal_utf16(hglobal).expect("bounded read"), None);
+            let _ = GlobalFree(Some(hglobal));
+        }
+    }
+
+    #[test]
+    fn clipboard_shared_queue_evicts_oldest_when_full() {
+        let mut shared = ClipboardShared::default();
+        for index in 0..(MAX_PENDING_CLIPBOARD_CHANGES + 3) {
+            push_change(&mut shared, format!("text-{index}"));
+        }
+        let expected: Vec<String> = (3..MAX_PENDING_CLIPBOARD_CHANGES + 3)
+            .map(|index| format!("text-{index}"))
+            .collect();
+        assert_eq!(shared.changes.into_iter().collect::<Vec<_>>(), expected);
     }
 
     #[test]

@@ -11,17 +11,16 @@ use std::time::{Duration, Instant};
 use rustmote_core::{DisplayTopology, MonitorId, MonitorInfo, PeerPermissions, RectPx};
 use rustmote_proto::{ImeEvent, InputEvent, Modifiers};
 use rustmote_win_host::{InputController, InputMode, VirtualDesktop};
-use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, SetFocus, VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowTextW, MSG, PM_REMOVE,
-    PeekMessageW, SetForegroundWindow, SetWindowTextW, TranslateMessage, WS_EX_CLIENTEDGE,
-    WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DestroyWindow, DispatchMessageW, GetWindowTextW, MSG, PM_REMOVE, PeekMessageW,
+    SetForegroundWindow, SetWindowTextW, TranslateMessage, WS_EX_CLIENTEDGE, WS_POPUP, WS_VISIBLE,
 };
+use windows::core::w;
 
 const HID_BACKSPACE: u32 = 0x2A;
 const HID_LEFT_CTRL: u32 = 0xE0;
@@ -149,12 +148,10 @@ fn live_vietnamese_unicode_and_stuck_key_release() {
     window.clear();
     controller
         .inject_events(&[
-            InputEvent::Ime(ImeEvent::Commit {
-                text: "abc".into(),
-            }),
+            InputEvent::Ime(ImeEvent::Commit { text: "abc".into() }),
             InputEvent::Ime(ImeEvent::DeleteBackward { count: 1 }),
             InputEvent::Ime(ImeEvent::Commit {
-                text: "🚀".into(),
+                text: "🚀".into()
             }),
         ])
         .unwrap();
@@ -164,9 +161,7 @@ fn live_vietnamese_unicode_and_stuck_key_release() {
     // Raw Scancode mode toggle + Backspace scancode.
     window.clear();
     controller
-        .inject_events(&[InputEvent::Ime(ImeEvent::Commit {
-            text: "ab".into(),
-        })])
+        .inject_events(&[InputEvent::Ime(ImeEvent::Commit { text: "ab".into() })])
         .unwrap();
     controller.set_mode(InputMode::RawScancode).unwrap();
     controller

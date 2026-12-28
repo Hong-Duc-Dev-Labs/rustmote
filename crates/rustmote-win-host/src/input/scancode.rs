@@ -84,21 +84,15 @@ const fn extended(code: u16) -> Option<Scancode> {
 #[must_use]
 pub fn hid_to_scancode(usage: u32) -> Option<Scancode> {
     const LETTERS: [u16; 26] = [
-        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31,
-        0x18, 0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
+        0x1E, 0x30, 0x2E, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32, 0x31, 0x18,
+        0x19, 0x10, 0x13, 0x1F, 0x14, 0x16, 0x2F, 0x11, 0x2D, 0x15, 0x2C,
     ];
-    const DIGITS: [u16; 10] = [
-        0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B,
-    ];
-    const F1_TO_F10: [u16; 10] = [
-        0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44,
-    ];
+    const DIGITS: [u16; 10] = [0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B];
+    const F1_TO_F10: [u16; 10] = [0x3B, 0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41, 0x42, 0x43, 0x44];
     const F13_TO_F24: [u16; 12] = [
         0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x76,
     ];
-    const KEYPAD_1_TO_9: [u16; 9] = [
-        0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49,
-    ];
+    const KEYPAD_1_TO_9: [u16; 9] = [0x4F, 0x50, 0x51, 0x4B, 0x4C, 0x4D, 0x47, 0x48, 0x49];
 
     match usage {
         0x04..=0x1D => plain(LETTERS[(usage - 0x04) as usize]),
@@ -122,11 +116,11 @@ pub fn hid_to_scancode(usage: u32) -> Option<Scancode> {
         0x38 => plain(0x35), // / ?
         0x39 => plain(0x3A), // Caps Lock
         0x3A..=0x43 => plain(F1_TO_F10[(usage - 0x3A) as usize]),
-        0x44 => plain(0x57), // F11
-        0x45 => plain(0x58), // F12
+        0x44 => plain(0x57),    // F11
+        0x45 => plain(0x58),    // F12
         0x46 => extended(0x37), // Print Screen
-        0x47 => plain(0x46), // Scroll Lock
-        0x48 => None,          // Pause needs the E1 prefix sequence
+        0x47 => plain(0x46),    // Scroll Lock
+        0x48 => None,           // Pause needs the E1 prefix sequence
         0x49 => extended(0x52), // Insert
         0x4A => extended(0x47), // Home
         0x4B => extended(0x49), // Page Up
@@ -139,26 +133,26 @@ pub fn hid_to_scancode(usage: u32) -> Option<Scancode> {
         0x52 => extended(0x48), // Arrow Up
         0x53 => extended(0x45), // Num Lock (E0 45; non-extended 0x45 is Pause)
         0x54 => extended(0x35), // Keypad /
-        0x55 => plain(0x37),   // Keypad *
-        0x56 => plain(0x4A),   // Keypad -
-        0x57 => plain(0x4E),   // Keypad +
+        0x55 => plain(0x37),    // Keypad *
+        0x56 => plain(0x4A),    // Keypad -
+        0x57 => plain(0x4E),    // Keypad +
         0x58 => extended(0x1C), // Keypad Enter
         0x59..=0x61 => plain(KEYPAD_1_TO_9[(usage - 0x59) as usize]),
-        0x62 => plain(0x52),   // Keypad 0
-        0x63 => plain(0x53),   // Keypad .
-        0x64 => plain(0x56),   // Non-US \ |
+        0x62 => plain(0x52),    // Keypad 0
+        0x63 => plain(0x53),    // Keypad .
+        0x64 => plain(0x56),    // Non-US \ |
         0x65 => extended(0x5D), // Application / Menu
-        0x67 => plain(0x59),   // Keypad =
+        0x67 => plain(0x59),    // Keypad =
         0x68..=0x73 => plain(F13_TO_F24[(usage - 0x68) as usize]),
         0x7F => extended(0x20), // Mute
         0x80 => extended(0x30), // Volume Up
         0x81 => extended(0x2E), // Volume Down
-        0xE0 => plain(0x1D),   // Left Ctrl
-        0xE1 => plain(0x2A),   // Left Shift
-        0xE2 => plain(0x38),   // Left Alt
+        0xE0 => plain(0x1D),    // Left Ctrl
+        0xE1 => plain(0x2A),    // Left Shift
+        0xE2 => plain(0x38),    // Left Alt
         0xE3 => extended(0x5B), // Left GUI / Win
         0xE4 => extended(0x1D), // Right Ctrl
-        0xE5 => plain(0x36),   // Right Shift
+        0xE5 => plain(0x36),    // Right Shift
         0xE6 => extended(0x38), // Right Alt / AltGr
         0xE7 => extended(0x5C), // Right GUI / Win
         _ => None,
@@ -360,7 +354,10 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::KEYBDINPUT;
 
     fn key(input: &INPUT) -> KEYBDINPUT {
-        assert_eq!(input.r#type, windows::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD);
+        assert_eq!(
+            input.r#type,
+            windows::Win32::UI::Input::KeyboardAndMouse::INPUT_KEYBOARD
+        );
         // SAFETY: keyboard records are constructed as INPUT_0 { ki }.
         unsafe { input.Anonymous.ki }
     }
@@ -371,53 +368,282 @@ mod tests {
 
     #[test]
     fn hid_table_maps_letters_digits_navigation_modifiers_and_media() {
-        assert_eq!(hid_to_scancode(hid::A), Some(Scancode { code: 0x1E, extended: false }));
-        assert_eq!(hid_to_scancode(hid::Z), Some(Scancode { code: 0x2C, extended: false }));
-        assert_eq!(hid_to_scancode(hid::ONE), Some(Scancode { code: 0x02, extended: false }));
-        assert_eq!(hid_to_scancode(hid::ZERO), Some(Scancode { code: 0x0B, extended: false }));
-        assert_eq!(hid_to_scancode(hid::ENTER), Some(Scancode { code: 0x1C, extended: false }));
-        assert_eq!(hid_to_scancode(hid::ESCAPE), Some(Scancode { code: 0x01, extended: false }));
-        assert_eq!(hid_to_scancode(hid::BACKSPACE), Some(Scancode { code: 0x0E, extended: false }));
-        assert_eq!(hid_to_scancode(hid::TAB), Some(Scancode { code: 0x0F, extended: false }));
-        assert_eq!(hid_to_scancode(hid::SPACE), Some(Scancode { code: 0x39, extended: false }));
+        assert_eq!(
+            hid_to_scancode(hid::A),
+            Some(Scancode {
+                code: 0x1E,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::Z),
+            Some(Scancode {
+                code: 0x2C,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::ONE),
+            Some(Scancode {
+                code: 0x02,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::ZERO),
+            Some(Scancode {
+                code: 0x0B,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::ENTER),
+            Some(Scancode {
+                code: 0x1C,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::ESCAPE),
+            Some(Scancode {
+                code: 0x01,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::BACKSPACE),
+            Some(Scancode {
+                code: 0x0E,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::TAB),
+            Some(Scancode {
+                code: 0x0F,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::SPACE),
+            Some(Scancode {
+                code: 0x39,
+                extended: false
+            })
+        );
 
-        assert_eq!(hid_to_scancode(hid::ARROW_LEFT), Some(Scancode { code: 0x4B, extended: true }));
-        assert_eq!(hid_to_scancode(hid::ARROW_UP), Some(Scancode { code: 0x48, extended: true }));
-        assert_eq!(hid_to_scancode(hid::DELETE), Some(Scancode { code: 0x53, extended: true }));
-        assert_eq!(hid_to_scancode(hid::HOME), Some(Scancode { code: 0x47, extended: true }));
-        assert_eq!(hid_to_scancode(hid::PAGE_DOWN), Some(Scancode { code: 0x51, extended: true }));
-        assert_eq!(hid_to_scancode(hid::INSERT), Some(Scancode { code: 0x52, extended: true }));
-        assert_eq!(hid_to_scancode(hid::END), Some(Scancode { code: 0x4F, extended: true }));
+        assert_eq!(
+            hid_to_scancode(hid::ARROW_LEFT),
+            Some(Scancode {
+                code: 0x4B,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::ARROW_UP),
+            Some(Scancode {
+                code: 0x48,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::DELETE),
+            Some(Scancode {
+                code: 0x53,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::HOME),
+            Some(Scancode {
+                code: 0x47,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::PAGE_DOWN),
+            Some(Scancode {
+                code: 0x51,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::INSERT),
+            Some(Scancode {
+                code: 0x52,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::END),
+            Some(Scancode {
+                code: 0x4F,
+                extended: true
+            })
+        );
 
-        assert_eq!(hid_to_scancode(hid::F1), Some(Scancode { code: 0x3B, extended: false }));
-        assert_eq!(hid_to_scancode(hid::F11), Some(Scancode { code: 0x57, extended: false }));
-        assert_eq!(hid_to_scancode(hid::F12), Some(Scancode { code: 0x58, extended: false }));
-        assert_eq!(hid_to_scancode(hid::F24), Some(Scancode { code: 0x76, extended: false }));
-        assert_eq!(hid_to_scancode(hid::PRINT_SCREEN), Some(Scancode { code: 0x37, extended: true }));
+        assert_eq!(
+            hid_to_scancode(hid::F1),
+            Some(Scancode {
+                code: 0x3B,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::F11),
+            Some(Scancode {
+                code: 0x57,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::F12),
+            Some(Scancode {
+                code: 0x58,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::F24),
+            Some(Scancode {
+                code: 0x76,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::PRINT_SCREEN),
+            Some(Scancode {
+                code: 0x37,
+                extended: true
+            })
+        );
         assert_eq!(hid_to_scancode(hid::PAUSE), None);
+        assert_eq!(
+            hid_to_scancode(hid::NUM_LOCK),
+            Some(Scancode {
+                code: 0x45,
+                extended: true
+            })
+        );
 
-        assert_eq!(hid_to_scancode(hid::LEFT_CTRL), Some(Scancode { code: 0x1D, extended: false }));
-        assert_eq!(hid_to_scancode(hid::LEFT_SHIFT), Some(Scancode { code: 0x2A, extended: false }));
-        assert_eq!(hid_to_scancode(hid::LEFT_ALT), Some(Scancode { code: 0x38, extended: false }));
-        assert_eq!(hid_to_scancode(hid::LEFT_GUI), Some(Scancode { code: 0x5B, extended: true }));
-        assert_eq!(hid_to_scancode(hid::RIGHT_CTRL), Some(Scancode { code: 0x1D, extended: true }));
-        assert_eq!(hid_to_scancode(hid::RIGHT_SHIFT), Some(Scancode { code: 0x36, extended: false }));
-        assert_eq!(hid_to_scancode(hid::RIGHT_ALT), Some(Scancode { code: 0x38, extended: true }));
-        assert_eq!(hid_to_scancode(hid::RIGHT_GUI), Some(Scancode { code: 0x5C, extended: true }));
+        assert_eq!(
+            hid_to_scancode(hid::LEFT_CTRL),
+            Some(Scancode {
+                code: 0x1D,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::LEFT_SHIFT),
+            Some(Scancode {
+                code: 0x2A,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::LEFT_ALT),
+            Some(Scancode {
+                code: 0x38,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::LEFT_GUI),
+            Some(Scancode {
+                code: 0x5B,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::RIGHT_CTRL),
+            Some(Scancode {
+                code: 0x1D,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::RIGHT_SHIFT),
+            Some(Scancode {
+                code: 0x36,
+                extended: false
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::RIGHT_ALT),
+            Some(Scancode {
+                code: 0x38,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::RIGHT_GUI),
+            Some(Scancode {
+                code: 0x5C,
+                extended: true
+            })
+        );
 
-        assert_eq!(hid_to_scancode(0x54), Some(Scancode { code: 0x35, extended: true })); // KP /
-        assert_eq!(hid_to_scancode(0x58), Some(Scancode { code: 0x1C, extended: true })); // KP Enter
-        assert_eq!(hid_to_scancode(0x62), Some(Scancode { code: 0x52, extended: false })); // KP 0
-        assert_eq!(hid_to_scancode(hid::APPLICATION), Some(Scancode { code: 0x5D, extended: true }));
-        assert_eq!(hid_to_scancode(hid::MUTE), Some(Scancode { code: 0x20, extended: true }));
-        assert_eq!(hid_to_scancode(hid::VOLUME_UP), Some(Scancode { code: 0x30, extended: true }));
-        assert_eq!(hid_to_scancode(hid::VOLUME_DOWN), Some(Scancode { code: 0x2E, extended: true }));
+        assert_eq!(
+            hid_to_scancode(0x54),
+            Some(Scancode {
+                code: 0x35,
+                extended: true
+            })
+        ); // KP /
+        assert_eq!(
+            hid_to_scancode(0x58),
+            Some(Scancode {
+                code: 0x1C,
+                extended: true
+            })
+        ); // KP Enter
+        assert_eq!(
+            hid_to_scancode(0x62),
+            Some(Scancode {
+                code: 0x52,
+                extended: false
+            })
+        ); // KP 0
+        assert_eq!(
+            hid_to_scancode(hid::APPLICATION),
+            Some(Scancode {
+                code: 0x5D,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::MUTE),
+            Some(Scancode {
+                code: 0x20,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::VOLUME_UP),
+            Some(Scancode {
+                code: 0x30,
+                extended: true
+            })
+        );
+        assert_eq!(
+            hid_to_scancode(hid::VOLUME_DOWN),
+            Some(Scancode {
+                code: 0x2E,
+                extended: true
+            })
+        );
         assert_eq!(hid_to_scancode(0xFFFF), None);
     }
 
     #[test]
     fn scancode_input_sets_extended_keyup_and_multimedia_tags() {
-        let down = scancode_input(Scancode { code: 0x4B, extended: true }, false);
+        let down = scancode_input(
+            Scancode {
+                code: 0x4B,
+                extended: true,
+            },
+            false,
+        );
         let key_down = key(&down);
         assert_eq!(key_down.wScan, 0x4B);
         assert_eq!(key_down.wVk, VIRTUAL_KEY(0));
@@ -426,7 +652,13 @@ mod tests {
         assert!(!key_down.dwFlags.contains(KEYEVENTF_KEYUP));
         assert_eq!(key_down.dwExtraInfo, crate::input::RUSTMOTE_INJECT_TAG);
 
-        let up = scancode_input(Scancode { code: 0x1D, extended: true }, true);
+        let up = scancode_input(
+            Scancode {
+                code: 0x1D,
+                extended: true,
+            },
+            true,
+        );
         let key_up = key(&up);
         assert_eq!(
             key_up.dwFlags,
@@ -449,6 +681,138 @@ mod tests {
         assert!(!is_printable_usage(hid::DELETE as u16));
         assert!(!is_printable_usage(hid::LEFT_CTRL as u16));
         assert!(!is_printable_usage(hid::F1 as u16));
+    }
+
+    #[test]
+    fn num_lock_emits_extended_scancode_flags() {
+        let scan = hid_to_scancode(hid::NUM_LOCK).unwrap();
+        assert_eq!(
+            scan,
+            Scancode {
+                code: 0x45,
+                extended: true
+            }
+        );
+        let input = scancode_input(scan, false);
+        let ki = key(&input);
+        assert_eq!(ki.wScan, 0x45);
+        assert_eq!(ki.dwFlags, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY);
+        assert_eq!(ki.dwExtraInfo, crate::input::RUSTMOTE_INJECT_TAG);
+    }
+
+    #[test]
+    fn held_key_repeat_reemits_keydown_without_duplicating_state() {
+        let mut guard = PressedKeyGuard::new();
+        let mut out = Vec::new();
+        assert!(guard.press(hid::BACKSPACE as u16, Modifiers::default(), &mut out));
+        assert_eq!(out.len(), 1);
+        assert!(is_down(&out[0]));
+        assert_eq!(guard.pressed_count(), 1);
+
+        out.clear();
+        assert!(guard.press(hid::BACKSPACE as u16, Modifiers::default(), &mut out));
+        assert_eq!(out.len(), 1);
+        let repeat = key(&out[0]);
+        assert_eq!(repeat.wScan, 0x0E);
+        assert!(!repeat.dwFlags.contains(KEYEVENTF_KEYUP));
+        assert_eq!(guard.pressed_count(), 1);
+
+        out.clear();
+        assert!(guard.release(hid::BACKSPACE as u16, &mut out));
+        assert_eq!(out.len(), 1);
+        assert!(key(&out[0]).dwFlags.contains(KEYEVENTF_KEYUP));
+        assert_eq!(guard.pressed_count(), 0);
+    }
+
+    #[test]
+    fn right_modifiers_suppress_left_auto_modifiers_for_every_pair() {
+        let cases = [
+            (
+                hid::RIGHT_CTRL,
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::default()
+                },
+            ),
+            (
+                hid::RIGHT_ALT,
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::default()
+                },
+            ),
+            (
+                hid::RIGHT_SHIFT,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::default()
+                },
+            ),
+            (
+                hid::RIGHT_GUI,
+                Modifiers {
+                    meta: true,
+                    ..Modifiers::default()
+                },
+            ),
+        ];
+        for (right_modifier, modifiers) in cases {
+            let mut guard = PressedKeyGuard::new();
+            let mut out = Vec::new();
+            assert!(guard.press(right_modifier as u16, Modifiers::default(), &mut out));
+            assert_eq!(out.len(), 1);
+            let right_scan = key(&out[0]).wScan;
+
+            out.clear();
+            assert!(guard.press(hid::C as u16, modifiers, &mut out));
+            assert_eq!(
+                out.len(),
+                1,
+                "no left auto modifier for right modifier {right_modifier:#x}"
+            );
+            assert_eq!(key(&out[0]).wScan, 0x2E);
+            assert!(is_down(&out[0]));
+
+            out.clear();
+            assert!(guard.release(hid::C as u16, &mut out));
+            assert_eq!(out.len(), 1);
+            assert_eq!(key(&out[0]).wScan, 0x2E);
+
+            out.clear();
+            assert!(guard.release(right_modifier as u16, &mut out));
+            assert_eq!(out.len(), 1);
+            assert_eq!(key(&out[0]).wScan, right_scan);
+            assert!(!is_down(&out[0]));
+            assert_eq!(guard.pressed_count(), 0);
+        }
+    }
+
+    #[test]
+    fn has_shortcut_modifier_tracks_explicit_left_and_right_modifiers() {
+        let mut guard = PressedKeyGuard::new();
+        let mut out = Vec::new();
+        assert!(!guard.has_shortcut_modifier());
+        for usage in [
+            hid::LEFT_CTRL,
+            hid::RIGHT_CTRL,
+            hid::LEFT_ALT,
+            hid::RIGHT_ALT,
+            hid::LEFT_GUI,
+            hid::RIGHT_GUI,
+        ] {
+            assert!(guard.press(usage as u16, Modifiers::default(), &mut out));
+            assert!(
+                guard.has_shortcut_modifier(),
+                "modifier {usage:#x} must count as shortcut"
+            );
+            out.clear();
+            assert!(guard.release(usage as u16, &mut out));
+            assert!(!guard.has_shortcut_modifier());
+            assert_eq!(guard.pressed_count(), 0);
+        }
+        // Shift is not a shortcut modifier for Unicode IME filtering.
+        assert!(guard.press(hid::LEFT_SHIFT as u16, Modifiers::default(), &mut out));
+        assert!(!guard.has_shortcut_modifier());
     }
 
     #[test]

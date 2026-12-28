@@ -16,13 +16,13 @@ use windows::Win32::UI::Controls::{
     POINTER_FEEDBACK_NONE, POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSE_EVENT_FLAGS, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
 };
 use windows::Win32::UI::Input::Pointer::{
-    InjectSyntheticPointerInput, InjectTouchInput, InitializeTouchInjection, POINTER_FLAG_CANCELED,
+    InitializeTouchInjection, InjectSyntheticPointerInput, InjectTouchInput, POINTER_FLAG_CANCELED,
     POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT, POINTER_FLAG_INRANGE, POINTER_FLAG_PRIMARY,
     POINTER_FLAG_UP, POINTER_FLAG_UPDATE, POINTER_FLAGS, POINTER_INFO, POINTER_PEN_INFO,
     POINTER_TOUCH_INFO, TOUCH_FEEDBACK_NONE,
@@ -221,9 +221,10 @@ fn ensure_touch_injection() -> Result<(), HostError> {
         InitializeTouchInjection(MAX_TOUCH_CONTACTS, TOUCH_FEEDBACK_NONE)
             .map_err(|err| err.to_string())
     });
-    TOUCH_INIT.as_ref().map(|_| ()).map_err(|err| {
-        HostError::Input(format!("Windows touch injection unavailable: {err}"))
-    })
+    TOUCH_INIT
+        .as_ref()
+        .map(|_| ())
+        .map_err(|err| HostError::Input(format!("Windows touch injection unavailable: {err}")))
 }
 
 /// Submit a complete synthetic touch frame. Every currently active contact
@@ -236,6 +237,134 @@ pub fn inject_touch_frame(contacts: &[POINTER_TOUCH_INFO]) -> Result<(), HostErr
     ensure_touch_injection()?;
     unsafe { InjectTouchInput(contacts)? };
     Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActiveTouch {
+    pixel_x: i32,
+    pixel_y: i32,
+}
+
+/// Tracks active synthetic touch contacts so every injected frame contains all
+/// active contacts, `Up`/`Cancel` reuse the last contact coordinates, and
+/// `release_all` can cancel any contacts left down.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TouchState {
+    active: BTreeMap<u32, ActiveTouch>,
+}
+
+impl TouchState {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.active.len()
+    }
+
+    #[must_use]
+    pub fn is_active(&self, contact_id: u32) -> bool {
+        self.active.contains_key(&contact_id)
+    }
+
+    /// Apply one contact event and return the complete frame to inject.
+    /// Returns an empty frame for idempotent/duplicate events.
+    pub fn frame_for(
+        &mut self,
+        contact_id: u32,
+        phase: TouchPhase,
+        pixel_x: i32,
+        pixel_y: i32,
+    ) -> Result<Vec<POINTER_TOUCH_INFO>, HostError> {
+        if contact_id >= MAX_TOUCH_CONTACTS {
+            return Err(HostError::Input(format!(
+                "touch contact id {contact_id} exceeds {}",
+                MAX_TOUCH_CONTACTS - 1
+            )));
+        }
+        match phase {
+            TouchPhase::Down => {
+                if self.active.contains_key(&contact_id) {
+                    return Ok(Vec::new());
+                }
+                if self.active.len() >= MAX_TOUCH_CONTACTS as usize {
+                    return Err(HostError::Input(format!(
+                        "touch contact count exceeds {MAX_TOUCH_CONTACTS}"
+                    )));
+                }
+                self.active
+                    .insert(contact_id, ActiveTouch { pixel_x, pixel_y });
+                Ok(self.frame(Some((contact_id, phase, pixel_x, pixel_y))))
+            }
+            TouchPhase::Move => {
+                let Some(contact) = self.active.get_mut(&contact_id) else {
+                    return Ok(Vec::new());
+                };
+                contact.pixel_x = pixel_x;
+                contact.pixel_y = pixel_y;
+                Ok(self.frame(Some((contact_id, phase, pixel_x, pixel_y))))
+            }
+            TouchPhase::Up | TouchPhase::Cancel => {
+                let Some(contact) = self.active.get(&contact_id).copied() else {
+                    return Ok(Vec::new());
+                };
+                // Up/Cancel must repeat the contact's last pixel coordinates.
+                let frame = self.frame(Some((contact_id, phase, contact.pixel_x, contact.pixel_y)));
+                self.active.remove(&contact_id);
+                Ok(frame)
+            }
+        }
+    }
+
+    /// Build a `Cancel` frame for every active contact and clear the state.
+    /// Returns an empty frame when no contacts are active.
+    pub fn cancel_all_frame(&mut self) -> Vec<POINTER_TOUCH_INFO> {
+        if self.active.is_empty() {
+            return Vec::new();
+        }
+        let frame = self
+            .active
+            .iter()
+            .map(|(&contact_id, contact)| {
+                build_touch_contact(
+                    contact_id,
+                    TouchPhase::Cancel,
+                    contact.pixel_x,
+                    contact.pixel_y,
+                    0,
+                )
+            })
+            .collect();
+        self.active.clear();
+        frame
+    }
+
+    fn frame(&self, special: Option<(u32, TouchPhase, i32, i32)>) -> Vec<POINTER_TOUCH_INFO> {
+        self.active
+            .iter()
+            .map(|(&contact_id, contact)| {
+                if let Some((special_id, phase, pixel_x, pixel_y)) = special
+                    && contact_id == special_id
+                {
+                    let pressure = match phase {
+                        TouchPhase::Up | TouchPhase::Cancel => 0,
+                        TouchPhase::Down | TouchPhase::Move => TOUCH_PRESSURE_DEFAULT,
+                    };
+                    build_touch_contact(contact_id, phase, pixel_x, pixel_y, pressure)
+                } else {
+                    build_touch_contact(
+                        contact_id,
+                        TouchPhase::Move,
+                        contact.pixel_x,
+                        contact.pixel_y,
+                        TOUCH_PRESSURE_DEFAULT,
+                    )
+                }
+            })
+            .collect()
+    }
 }
 
 /// Build a `POINTER_PEN_INFO` wrapped in `POINTER_TYPE_INFO` for
@@ -270,8 +399,7 @@ pub struct SyntheticPenInjector {
 
 impl SyntheticPenInjector {
     pub fn new() -> Result<Self, HostError> {
-        let device =
-            unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE)? };
+        let device = unsafe { CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_NONE)? };
         Ok(Self { device })
     }
 
@@ -337,15 +465,24 @@ mod tests {
         let left = mouse(&button_input(PointerButton::Left, true));
         assert_eq!(left.dwFlags, MOUSEEVENTF_LEFTDOWN);
         assert_eq!(left.mouseData, 0);
-        assert_eq!(mouse(&button_input(PointerButton::Left, false)).dwFlags, MOUSEEVENTF_LEFTUP);
+        assert_eq!(
+            mouse(&button_input(PointerButton::Left, false)).dwFlags,
+            MOUSEEVENTF_LEFTUP
+        );
 
         let right = mouse(&button_input(PointerButton::Right, true));
         assert_eq!(right.dwFlags, MOUSEEVENTF_RIGHTDOWN);
-        assert_eq!(mouse(&button_input(PointerButton::Right, false)).dwFlags, MOUSEEVENTF_RIGHTUP);
+        assert_eq!(
+            mouse(&button_input(PointerButton::Right, false)).dwFlags,
+            MOUSEEVENTF_RIGHTUP
+        );
 
         let middle = mouse(&button_input(PointerButton::Middle, true));
         assert_eq!(middle.dwFlags, MOUSEEVENTF_MIDDLEDOWN);
-        assert_eq!(mouse(&button_input(PointerButton::Middle, false)).dwFlags, MOUSEEVENTF_MIDDLEUP);
+        assert_eq!(
+            mouse(&button_input(PointerButton::Middle, false)).dwFlags,
+            MOUSEEVENTF_MIDDLEUP
+        );
 
         let back = mouse(&button_input(PointerButton::Back, true));
         assert_eq!(back.dwFlags, MOUSEEVENTF_XDOWN);
@@ -394,29 +531,177 @@ mod tests {
         let down = build_touch_contact(0, TouchPhase::Down, 100, 200, 300);
         assert_eq!(down.pointerInfo.pointerType, PT_TOUCH);
         assert_eq!(down.pointerInfo.pointerId, 0);
-        assert_eq!((down.pointerInfo.ptPixelLocation.x, down.pointerInfo.ptPixelLocation.y), (100, 200));
-        assert!((down.pointerInfo.pointerFlags & POINTER_FLAG_DOWN).0 != 0);
-        assert!(down.pointerInfo.pointerFlags.contains(POINTER_FLAG_INRANGE));
-        assert!(down.pointerInfo.pointerFlags.contains(POINTER_FLAG_INCONTACT));
-        assert!(down.pointerInfo.pointerFlags.contains(POINTER_FLAG_PRIMARY));
+        assert_eq!(
+            (
+                down.pointerInfo.ptPixelLocation.x,
+                down.pointerInfo.ptPixelLocation.y
+            ),
+            (100, 200)
+        );
+        assert_eq!(
+            down.pointerInfo.pointerFlags,
+            POINTER_FLAG_DOWN
+                | POINTER_FLAG_INRANGE
+                | POINTER_FLAG_INCONTACT
+                | POINTER_FLAG_PRIMARY
+        );
+        assert!(!down.pointerInfo.pointerFlags.contains(POINTER_FLAG_UPDATE));
         assert_eq!(down.touchMask, TOUCH_MASK_CONTACTAREA | TOUCH_MASK_PRESSURE);
         assert_eq!(down.pressure, 300);
         assert_eq!(down.rcContact.left, 98);
         assert_eq!(down.rcContact.right, 102);
 
         let secondary = build_touch_contact(1, TouchPhase::Move, 150, 250, 2000);
-        assert!(!secondary.pointerInfo.pointerFlags.contains(POINTER_FLAG_PRIMARY));
-        assert!(secondary.pointerInfo.pointerFlags.contains(POINTER_FLAG_UPDATE));
+        assert!(
+            !secondary
+                .pointerInfo
+                .pointerFlags
+                .contains(POINTER_FLAG_PRIMARY)
+        );
+        assert_eq!(
+            secondary.pointerInfo.pointerFlags,
+            POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+        );
+        assert!(
+            !secondary
+                .pointerInfo
+                .pointerFlags
+                .contains(POINTER_FLAG_DOWN)
+        );
         assert_eq!(secondary.pressure, 1024);
 
         let up = build_touch_contact(0, TouchPhase::Up, 100, 200, 0);
-        assert!(up.pointerInfo.pointerFlags.contains(POINTER_FLAG_UP));
-        assert!(!up.pointerInfo.pointerFlags.contains(POINTER_FLAG_DOWN));
+        assert_eq!(
+            up.pointerInfo.pointerFlags,
+            POINTER_FLAG_UP | POINTER_FLAG_PRIMARY
+        );
+        assert!(!up.pointerInfo.pointerFlags.contains(POINTER_FLAG_UPDATE));
+        assert!(!up.pointerInfo.pointerFlags.contains(POINTER_FLAG_INCONTACT));
         assert_eq!(up.pressure, 0);
 
         let cancel = build_touch_contact(0, TouchPhase::Cancel, 100, 200, 0);
-        assert!(cancel.pointerInfo.pointerFlags.contains(POINTER_FLAG_CANCELED));
-        assert!(cancel.pointerInfo.pointerFlags.contains(POINTER_FLAG_UP));
+        assert_eq!(
+            cancel.pointerInfo.pointerFlags,
+            POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_PRIMARY
+        );
+        assert!(
+            !cancel
+                .pointerInfo
+                .pointerFlags
+                .contains(POINTER_FLAG_UPDATE)
+        );
+        assert!(
+            !cancel
+                .pointerInfo
+                .pointerFlags
+                .contains(POINTER_FLAG_INCONTACT)
+        );
+    }
+
+    #[test]
+    fn touch_state_submits_all_contacts_and_up_reuses_last_coordinates() {
+        let mut touch = TouchState::new();
+        let first = touch.frame_for(0, TouchPhase::Down, 100, 200).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].pointerInfo.pointerId, 0);
+        assert!(
+            first[0]
+                .pointerInfo
+                .pointerFlags
+                .contains(POINTER_FLAG_DOWN)
+        );
+
+        // Second finger down: frame must include contact 0 as an UPDATE and
+        // contact 1 as DOWN together.
+        let both = touch.frame_for(1, TouchPhase::Down, 300, 400).unwrap();
+        assert_eq!(both.len(), 2);
+        assert_eq!(touch.active_count(), 2);
+        let c0 = both.iter().find(|c| c.pointerInfo.pointerId == 0).unwrap();
+        let c1 = both.iter().find(|c| c.pointerInfo.pointerId == 1).unwrap();
+        assert!(!c0.pointerInfo.pointerFlags.contains(POINTER_FLAG_DOWN));
+        assert!(c0.pointerInfo.pointerFlags.contains(POINTER_FLAG_UPDATE));
+        assert_eq!(
+            (
+                c0.pointerInfo.ptPixelLocation.x,
+                c0.pointerInfo.ptPixelLocation.y
+            ),
+            (100, 200)
+        );
+        assert!(c1.pointerInfo.pointerFlags.contains(POINTER_FLAG_DOWN));
+        assert_eq!(
+            (
+                c1.pointerInfo.ptPixelLocation.x,
+                c1.pointerInfo.ptPixelLocation.y
+            ),
+            (300, 400)
+        );
+
+        // Move contact 1; contact 0 remains included as UPDATE.
+        let moved = touch.frame_for(1, TouchPhase::Move, 320, 430).unwrap();
+        assert_eq!(moved.len(), 2);
+        let c1 = moved.iter().find(|c| c.pointerInfo.pointerId == 1).unwrap();
+        assert!(c1.pointerInfo.pointerFlags.contains(POINTER_FLAG_UPDATE));
+        assert_eq!(
+            (
+                c1.pointerInfo.ptPixelLocation.x,
+                c1.pointerInfo.ptPixelLocation.y
+            ),
+            (320, 430)
+        );
+
+        // Up carries stale wire coordinates; frame must reuse the last (320,430)
+        // and still include contact 0.
+        let up = touch.frame_for(1, TouchPhase::Up, 999, 999).unwrap();
+        assert_eq!(up.len(), 2);
+        let c1 = up.iter().find(|c| c.pointerInfo.pointerId == 1).unwrap();
+        assert_eq!(c1.pointerInfo.pointerFlags, POINTER_FLAG_UP);
+        assert_eq!(
+            (
+                c1.pointerInfo.ptPixelLocation.x,
+                c1.pointerInfo.ptPixelLocation.y
+            ),
+            (320, 430)
+        );
+        assert_eq!(touch.active_count(), 1);
+        assert!(!touch.is_active(1));
+
+        // Duplicate Down/Move/Up are idempotent while only contact 0 is active.
+        assert!(
+            touch
+                .frame_for(0, TouchPhase::Down, 0, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            touch
+                .frame_for(1, TouchPhase::Move, 0, 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(touch.frame_for(1, TouchPhase::Up, 0, 0).unwrap().is_empty());
+
+        // Cancel all lifts contact 0 at its last coordinates.
+        let cancel = touch.cancel_all_frame();
+        assert_eq!(cancel.len(), 1);
+        assert_eq!(cancel[0].pointerInfo.pointerId, 0);
+        assert_eq!(
+            cancel[0].pointerInfo.pointerFlags,
+            POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_PRIMARY
+        );
+        assert_eq!(
+            (
+                cancel[0].pointerInfo.ptPixelLocation.x,
+                cancel[0].pointerInfo.ptPixelLocation.y
+            ),
+            (100, 200)
+        );
+        assert_eq!(touch.active_count(), 0);
+        assert!(touch.cancel_all_frame().is_empty());
+
+        assert!(matches!(
+            touch.frame_for(MAX_TOUCH_CONTACTS, TouchPhase::Down, 0, 0),
+            Err(HostError::Input(_))
+        ));
     }
 
     #[test]
@@ -427,9 +712,19 @@ mod tests {
         let pen = unsafe { info.Anonymous.penInfo };
         assert_eq!(pen.pointerInfo.pointerType, PT_PEN);
         assert!(pen.pointerInfo.pointerFlags.contains(POINTER_FLAG_UPDATE));
-        assert!(pen.pointerInfo.pointerFlags.contains(POINTER_FLAG_INCONTACT));
+        assert!(
+            pen.pointerInfo
+                .pointerFlags
+                .contains(POINTER_FLAG_INCONTACT)
+        );
         assert_eq!(pen.penMask, PEN_MASK_PRESSURE);
         assert_eq!(pen.pressure, 700);
-        assert_eq!((pen.pointerInfo.ptPixelLocation.x, pen.pointerInfo.ptPixelLocation.y), (640, 480));
+        assert_eq!(
+            (
+                pen.pointerInfo.ptPixelLocation.x,
+                pen.pointerInfo.ptPixelLocation.y
+            ),
+            (640, 480)
+        );
     }
 }

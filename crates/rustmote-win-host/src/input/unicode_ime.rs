@@ -7,8 +7,8 @@
 //! mixed ASCII+VK stream to mutate their word buffer. Surrogate pairs are
 //! emitted in order as their two code units in the same batch.
 
-use rustmote_proto::control::MAX_IME_DELETE;
 use rustmote_proto::EditorAction;
+use rustmote_proto::control::MAX_IME_DELETE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, VIRTUAL_KEY, VK_BACK,
 };
@@ -25,11 +25,7 @@ pub fn unicode_text_inputs(text: &str) -> Vec<INPUT> {
     // UTF-8 length is >= UTF-16 code unit count; 2 INPUT records per unit.
     let mut inputs = Vec::with_capacity(text.len() * 2);
     for unit in text.encode_utf16() {
-        inputs.push(keyboard_input(
-            VIRTUAL_KEY(0),
-            unit,
-            KEYEVENTF_UNICODE,
-        ));
+        inputs.push(keyboard_input(VIRTUAL_KEY(0), unit, KEYEVENTF_UNICODE));
         inputs.push(keyboard_input(
             VIRTUAL_KEY(0),
             unit,
@@ -56,11 +52,10 @@ pub fn delete_backward_inputs(count: u32) -> Vec<INPUT> {
 #[must_use]
 pub fn editor_action_inputs(action: EditorAction) -> Vec<INPUT> {
     let usage = match action {
-        EditorAction::Enter
-        | EditorAction::Done
-        | EditorAction::Search
-        | EditorAction::Send => hid::ENTER,
-        EditorAction::Tab | EditorAction::Next => hid::TAB,
+        EditorAction::Enter | EditorAction::Done | EditorAction::Search | EditorAction::Send => {
+            0x28
+        } // HID Enter
+        EditorAction::Tab | EditorAction::Next => 0x2B, // HID Tab
     };
     let scan = hid_to_scancode(usage).expect("HID Enter/Tab are mapped");
     vec![scancode_input(scan, false), scancode_input(scan, true)]
@@ -202,8 +197,7 @@ mod tests {
             assert_eq!(up.wScan, expected_scan);
             assert_eq!(
                 up.dwFlags,
-                windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_SCANCODE
-                    | KEYEVENTF_KEYUP
+                windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP
             );
             assert_eq!(down.dwExtraInfo, RUSTMOTE_INJECT_TAG);
             assert_eq!(up.dwExtraInfo, RUSTMOTE_INJECT_TAG);

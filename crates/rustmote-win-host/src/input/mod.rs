@@ -14,10 +14,11 @@ pub mod unicode_ime;
 use rustmote_core::{DisplayTopology, Modifiers as CoreModifiers, PeerPermissions};
 use rustmote_proto::control::{MAX_BATCH_EVENTS, MAX_IME_DELETE};
 use rustmote_proto::{
-    ControlMsg, ImeEvent, InputEvent, MAX_IME_TEXT_BYTES, Modifiers as ProtoModifiers, PointerButton,
+    ControlMsg, ImeEvent, InputEvent, MAX_IME_TEXT_BYTES, Modifiers as ProtoModifiers,
+    PointerButton,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, SendInput, VIRTUAL_KEY,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::Input::Pointer::POINTER_TOUCH_INFO;
 
@@ -206,6 +207,56 @@ impl InputController {
         Ok(())
     }
 
+    /// Reject oversized or record-amplifying batches before injecting anything.
+    fn check_batch_budget(&self, events: &[InputEvent]) -> Result<(), HostError> {
+        if events.len() > MAX_BATCH_EVENTS {
+            return Err(HostError::Input(format!(
+                "input batch has {} events; limit is {MAX_BATCH_EVENTS}",
+                events.len()
+            )));
+        }
+        let raw_key_events = events
+            .iter()
+            .filter(|event| matches!(event, InputEvent::RawKey { .. }))
+            .count();
+        let max_pressed = self
+            .guard
+            .pressed_count()
+            .saturating_add(raw_key_events.saturating_mul(5));
+        let mut total = 0usize;
+        for event in events {
+            let cost = match event {
+                InputEvent::PointerMoveNormalized { .. } | InputEvent::PointerButton { .. } => 1,
+                InputEvent::Scroll { .. } => 2,
+                InputEvent::Touch { .. } => 0,
+                InputEvent::RawKey { scancode, .. } => {
+                    let is_modifier = u16::try_from(*scancode)
+                        .ok()
+                        .is_some_and(scancode::is_modifier_usage);
+                    if is_modifier { 1 } else { 5 }
+                }
+                InputEvent::Ime(ImeEvent::Preedit { .. }) => 0,
+                InputEvent::Ime(ImeEvent::Commit { text }) => {
+                    let units = text.encode_utf16().count();
+                    max_pressed.saturating_add(units.saturating_mul(2))
+                }
+                InputEvent::Ime(ImeEvent::DeleteBackward { count }) => max_pressed.saturating_add(
+                    usize::try_from(*count)
+                        .unwrap_or(usize::MAX)
+                        .saturating_mul(2),
+                ),
+                InputEvent::Ime(ImeEvent::EditorAction(_)) => max_pressed.saturating_add(2),
+            };
+            total = total.saturating_add(cost);
+            if total > MAX_BATCH_INPUT_RECORDS {
+                return Err(HostError::Input(format!(
+                    "input batch requires more than {MAX_BATCH_INPUT_RECORDS} INPUT records"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Inject a relative pointer delta (trackpad / FPS-drag mode), gated by
     /// `CONTROL_INPUT`.
     pub fn inject_relative_move(&mut self, dx: i32, dy: i32) -> Result<(), HostError> {
@@ -324,14 +375,16 @@ impl InputController {
                 u,
                 v,
             } => {
-                let monitor = coords::resolve_monitor(&self.topology, *monitor_id).ok_or_else(
-                    || HostError::Input(format!("monitor id {monitor_id} is not in topology")),
-                )?;
-                let (pixel_x, pixel_y) = monitor.bounds_px.denormalize(*u, *v).ok_or_else(|| {
-                    HostError::Input(format!(
-                        "monitor id {monitor_id} has degenerate bounds for touch"
-                    ))
-                })?;
+                let monitor =
+                    coords::resolve_monitor(&self.topology, *monitor_id).ok_or_else(|| {
+                        HostError::Input(format!("monitor id {monitor_id} is not in topology"))
+                    })?;
+                let (pixel_x, pixel_y) =
+                    monitor.bounds_px.denormalize(*u, *v).ok_or_else(|| {
+                        HostError::Input(format!(
+                            "monitor id {monitor_id} has degenerate bounds for touch"
+                        ))
+                    })?;
                 let frame = self.touch.frame_for(*id, *phase, pixel_x, pixel_y)?;
                 if !frame.is_empty() {
                     self.sink.send_touch(&frame)?;
@@ -506,14 +559,25 @@ mod tests {
         }
     }
 
-    fn controller(
-        permissions: PeerPermissions,
-    ) -> (InputController, Arc<Mutex<Vec<Vec<INPUT>>>>) {
+    fn controller(permissions: PeerPermissions) -> (InputController, Arc<Mutex<Vec<Vec<INPUT>>>>) {
         let sink = RecordingSink::default();
         let batches = Arc::clone(&sink.batches);
         let mut controller = InputController::with_sink(topology(), Box::new(sink));
         controller.set_permissions(permissions).unwrap();
         (controller, batches)
+    }
+
+    fn controller_recorded(permissions: PeerPermissions) -> (InputController, RecordingSink) {
+        let sink = RecordingSink::default();
+        let mut controller = InputController::with_sink(topology(), Box::new(sink.clone()));
+        controller.set_permissions(permissions).unwrap();
+        (controller, sink)
+    }
+
+    fn all_touch_frames(
+        frames: &Arc<Mutex<Vec<Vec<RecordedContact>>>>,
+    ) -> Vec<Vec<RecordedContact>> {
+        frames.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn key(input: &INPUT) -> KEYBDINPUT {
@@ -567,7 +631,11 @@ mod tests {
             Err(HostError::PermissionDenied("CLIPBOARD"))
         ));
         assert!(batches.lock().unwrap().is_empty());
-        assert!(controller.handle_control(&ControlMsg::Heartbeat { ts_us: 1 }).is_ok());
+        assert!(
+            controller
+                .handle_control(&ControlMsg::Heartbeat { ts_us: 1 })
+                .is_ok()
+        );
         assert!(controller.start_clipboard_watcher().is_err());
         assert!(controller.poll_clipboard().is_none());
     }
@@ -587,7 +655,7 @@ mod tests {
 
         controller
             .inject_events(&[InputEvent::Ime(ImeEvent::Commit {
-                text: "A🚀".into(),
+                text: "A🚀".into()
             })])
             .unwrap();
         let batch = last_batch(&batches);
@@ -677,7 +745,10 @@ mod tests {
             }])
             .unwrap();
         let plain_up = last_batch(&batches);
-        assert_eq!(key(&plain_up[0]).dwFlags, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP);
+        assert_eq!(
+            key(&plain_up[0]).dwFlags,
+            KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP
+        );
     }
 
     #[test]
@@ -702,9 +773,8 @@ mod tests {
 
     #[test]
     fn disconnect_and_permission_revoke_release_stuck_keys_and_mouse_buttons() {
-        let (mut controller, batches) = controller(
-            PeerPermissions::VIEW_SCREEN | PeerPermissions::CONTROL_INPUT,
-        );
+        let (mut controller, batches) =
+            controller(PeerPermissions::VIEW_SCREEN | PeerPermissions::CONTROL_INPUT);
         controller
             .inject_events(&[
                 InputEvent::RawKey {
@@ -736,7 +806,10 @@ mod tests {
         let ctrl_up = key(&release[1]);
         assert_eq!(ctrl_up.wScan, 0x1D);
         assert!(ctrl_up.dwFlags.contains(KEYEVENTF_KEYUP));
-        assert_eq!(release[2].r#type, windows::Win32::UI::Input::KeyboardAndMouse::INPUT_MOUSE);
+        assert_eq!(
+            release[2].r#type,
+            windows::Win32::UI::Input::KeyboardAndMouse::INPUT_MOUSE
+        );
         // SAFETY: the third record is the left mouse-button release.
         let left_up = unsafe { release[2].Anonymous.mi };
         assert_eq!(
@@ -797,7 +870,10 @@ mod tests {
         assert_eq!(editor.len(), 2);
         assert_eq!(key(&editor[0]).wScan, 0x0F);
         assert_eq!(key(&editor[0]).dwFlags, KEYEVENTF_SCANCODE);
-        assert_eq!(key(&editor[1]).dwFlags, KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP);
+        assert_eq!(
+            key(&editor[1]).dwFlags,
+            KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP
+        );
 
         batches.lock().unwrap().clear();
         controller
@@ -969,17 +1045,261 @@ mod tests {
         let recorded = all_batches(&batches);
         let arrow = key(&recorded[0][0]);
         assert_eq!(arrow.wScan, 0x4B);
-        assert_eq!(
-            arrow.dwFlags,
-            KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY
-        );
+        assert_eq!(arrow.dwFlags, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY);
         let win = key(&recorded[1][0]);
         assert_eq!(win.wScan, 0x5C);
-        assert_eq!(
-            win.dwFlags,
-            KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY
-        );
+        assert_eq!(win.dwFlags, KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY);
         let touch = pointer::build_touch_contact(0, TouchPhase::Down, 10, 20, 512);
         assert_eq!(touch.pointerInfo.pointerId, 0);
+    }
+
+    #[test]
+    fn unicode_ime_explicit_modifiers_are_recognized_and_right_modifier_avoids_left_auto() {
+        // Explicit LEFT_CTRL followed by C with no modifier bits must inject C.
+        let (mut left_controller, left_batches) = controller(PeerPermissions::CONTROL_INPUT);
+        left_controller
+            .inject_events(&[InputEvent::RawKey {
+                scancode: scancode::hid::LEFT_CTRL,
+                pressed: true,
+                modifiers: modifiers(false, false, false, false),
+            }])
+            .unwrap();
+        left_batches.lock().unwrap().clear();
+        left_controller
+            .inject_events(&[InputEvent::RawKey {
+                scancode: scancode::hid::C,
+                pressed: true,
+                modifiers: modifiers(false, false, false, false),
+            }])
+            .unwrap();
+        let c_down = last_batch(&left_batches);
+        assert_eq!(c_down.len(), 1);
+        assert_eq!(key(&c_down[0]).wScan, 0x2E);
+        assert_eq!(key(&c_down[0]).dwFlags, KEYEVENTF_SCANCODE);
+
+        // Explicit RIGHT_CTRL + C with ctrl bit must not auto-press left Ctrl.
+        let (mut right_controller, right_batches) = controller(PeerPermissions::CONTROL_INPUT);
+        right_controller
+            .inject_events(&[InputEvent::RawKey {
+                scancode: scancode::hid::RIGHT_CTRL,
+                pressed: true,
+                modifiers: modifiers(false, false, false, false),
+            }])
+            .unwrap();
+        right_batches.lock().unwrap().clear();
+        right_controller
+            .inject_events(&[InputEvent::RawKey {
+                scancode: scancode::hid::C,
+                pressed: true,
+                modifiers: modifiers(true, false, false, false),
+            }])
+            .unwrap();
+        let right_batch = last_batch(&right_batches);
+        assert_eq!(right_batch.len(), 1);
+        assert_eq!(key(&right_batch[0]).wScan, 0x2E);
+        assert!(!key(&right_batch[0]).dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+
+        right_batches.lock().unwrap().clear();
+        right_controller
+            .inject_events(&[InputEvent::RawKey {
+                scancode: scancode::hid::C,
+                pressed: false,
+                modifiers: modifiers(false, false, false, false),
+            }])
+            .unwrap();
+        assert_eq!(last_batch(&right_batches).len(), 1);
+        right_batches.lock().unwrap().clear();
+        right_controller
+            .inject_events(&[InputEvent::RawKey {
+                scancode: scancode::hid::RIGHT_CTRL,
+                pressed: false,
+                modifiers: modifiers(false, false, false, false),
+            }])
+            .unwrap();
+        let ctrl_up = last_batch(&right_batches);
+        assert_eq!(ctrl_up.len(), 1);
+        let ctrl_up_key = key(&ctrl_up[0]);
+        assert_eq!(ctrl_up_key.wScan, 0x1D);
+        assert!(ctrl_up_key.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+        assert!(ctrl_up_key.dwFlags.contains(KEYEVENTF_KEYUP));
+    }
+
+    #[test]
+    fn input_batch_enforces_event_and_record_budgets_before_sending() {
+        let (mut controller, batches) = controller(PeerPermissions::CONTROL_INPUT);
+
+        let too_many_events = vec![
+            InputEvent::Ime(ImeEvent::Preedit {
+                text: String::new(),
+                cursor: 0,
+            });
+            MAX_BATCH_EVENTS + 1
+        ];
+        assert!(matches!(
+            controller.inject_events(&too_many_events),
+            Err(HostError::Input(_))
+        ));
+        assert!(batches.lock().unwrap().is_empty());
+
+        // A single protocol-valid delete of 4096 emits 8192 records: bounded.
+        assert!(matches!(
+            controller.inject_events(&[InputEvent::Ime(ImeEvent::DeleteBackward {
+                count: MAX_IME_DELETE
+            })]),
+            Err(HostError::Input(_))
+        ));
+        assert!(batches.lock().unwrap().is_empty());
+
+        // Aggregate across a batch: 1025 + 1025 backspaces = 4100 records.
+        assert!(matches!(
+            controller.inject_events(&[
+                InputEvent::Ime(ImeEvent::DeleteBackward { count: 1025 }),
+                InputEvent::Ime(ImeEvent::DeleteBackward { count: 1025 }),
+            ]),
+            Err(HostError::Input(_))
+        ));
+        assert!(batches.lock().unwrap().is_empty());
+
+        // Exactly at the 4096-record budget is accepted.
+        controller
+            .inject_events(&[
+                InputEvent::Ime(ImeEvent::DeleteBackward { count: 1024 }),
+                InputEvent::Ime(ImeEvent::DeleteBackward { count: 1024 }),
+            ])
+            .unwrap();
+        let accepted_records: usize = all_batches(&batches).iter().map(Vec::len).sum();
+        assert_eq!(accepted_records, MAX_BATCH_INPUT_RECORDS);
+
+        // Commit amplification shares the same budget: 2048 ASCII chars = 4096
+        // records accepted, 2049 chars = 4098 records rejected before SendInput.
+        batches.lock().unwrap().clear();
+        controller
+            .inject_events(&[InputEvent::Ime(ImeEvent::Commit {
+                text: "a".repeat(2048),
+            })])
+            .unwrap();
+        assert_eq!(all_batches(&batches)[0].len(), MAX_BATCH_INPUT_RECORDS);
+        batches.lock().unwrap().clear();
+        assert!(matches!(
+            controller.inject_events(&[InputEvent::Ime(ImeEvent::Commit {
+                text: "a".repeat(2049),
+            })]),
+            Err(HostError::Input(_))
+        ));
+        assert!(batches.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn touch_events_submit_complete_multi_contact_frames_and_revoke_cancels() {
+        let (mut controller, sink) = controller_recorded(PeerPermissions::CONTROL_INPUT);
+        let touch = |id: u32, phase: TouchPhase, u: f32, v: f32| InputEvent::Touch {
+            id,
+            phase,
+            monitor_id: 0,
+            u,
+            v,
+        };
+
+        controller
+            .inject_events(&[touch(0, TouchPhase::Down, 0.25, 0.25)])
+            .unwrap();
+        controller
+            .inject_events(&[touch(0, TouchPhase::Move, 0.5, 0.5)])
+            .unwrap();
+        controller
+            .inject_events(&[touch(1, TouchPhase::Down, 0.75, 0.75)])
+            .unwrap();
+        controller
+            .inject_events(&[touch(1, TouchPhase::Up, 0.1, 0.1)])
+            .unwrap();
+        assert_eq!(controller.touch.active_count(), 1);
+
+        controller
+            .set_permissions(PeerPermissions::VIEW_SCREEN)
+            .unwrap();
+        assert_eq!(controller.touch.active_count(), 0);
+
+        let frames = all_touch_frames(&sink.touch_frames);
+        assert_eq!(frames.len(), 5);
+        assert!(sink.batches.lock().unwrap().is_empty());
+
+        // 0: first contact down.
+        assert_eq!(frames[0].len(), 1);
+        let c0 = &frames[0][0];
+        assert_eq!(c0.id, 0);
+        assert!(c0.flags.contains(POINTER_FLAG_DOWN));
+        assert!(!c0.flags.contains(POINTER_FLAG_UPDATE));
+        assert_eq!((c0.pixel_x, c0.pixel_y), (480, 270));
+
+        // 1: first contact move.
+        assert_eq!(frames[1].len(), 1);
+        let c0 = &frames[1][0];
+        assert!(c0.flags.contains(POINTER_FLAG_UPDATE));
+        assert!(!c0.flags.contains(POINTER_FLAG_DOWN));
+        assert_eq!((c0.pixel_x, c0.pixel_y), (960, 540));
+
+        // 2: second contact down includes contact 0 as UPDATE in the same frame.
+        assert_eq!(frames[2].len(), 2);
+        let c0 = &frames[2][0];
+        let c1 = &frames[2][1];
+        assert_eq!(c0.id, 0);
+        assert!(c0.flags.contains(POINTER_FLAG_UPDATE));
+        assert_eq!((c0.pixel_x, c0.pixel_y), (960, 540));
+        assert_eq!(c1.id, 1);
+        assert!(c1.flags.contains(POINTER_FLAG_DOWN));
+        assert!(!c1.flags.contains(POINTER_FLAG_UPDATE));
+        assert_eq!((c1.pixel_x, c1.pixel_y), (1439, 809));
+
+        // 3: Up reuses the last (1439,809) and still includes contact 0.
+        assert_eq!(frames[3].len(), 2);
+        let c0 = &frames[3][0];
+        let c1 = &frames[3][1];
+        assert!(c0.flags.contains(POINTER_FLAG_UPDATE));
+        assert_eq!((c0.pixel_x, c0.pixel_y), (960, 540));
+        assert_eq!(c1.id, 1);
+        assert_eq!(c1.flags, POINTER_FLAG_UP);
+        assert_eq!((c1.pixel_x, c1.pixel_y), (1439, 809));
+
+        // 4: permission revocation cancels the remaining contact at its last position.
+        assert_eq!(frames[4].len(), 1);
+        let c0 = &frames[4][0];
+        assert_eq!(c0.id, 0);
+        assert_eq!(
+            c0.flags,
+            POINTER_FLAG_UP | POINTER_FLAG_CANCELED | POINTER_FLAG_PRIMARY
+        );
+        assert_eq!((c0.pixel_x, c0.pixel_y), (960, 540));
+    }
+
+    #[test]
+    fn failed_release_preserves_guard_state_and_mode_for_retry() {
+        let (mut controller, sink) = controller_recorded(PeerPermissions::CONTROL_INPUT);
+        controller.set_mode(InputMode::RawScancode).unwrap();
+        controller
+            .inject_events(&[InputEvent::RawKey {
+                scancode: scancode::hid::LEFT_CTRL,
+                pressed: true,
+                modifiers: modifiers(false, false, false, false),
+            }])
+            .unwrap();
+        sink.batches.lock().unwrap().clear();
+
+        sink.fail_send.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            controller.set_mode(InputMode::UnicodeIme),
+            Err(HostError::Input(_))
+        ));
+        assert_eq!(controller.mode(), InputMode::RawScancode);
+        assert!(controller.guard.is_pressed(scancode::hid::LEFT_CTRL as u16));
+        assert!(sink.batches.lock().unwrap().is_empty());
+
+        sink.fail_send.store(false, Ordering::Relaxed);
+        controller.set_mode(InputMode::UnicodeIme).unwrap();
+        let release = last_batch(&sink.batches);
+        assert_eq!(release.len(), 1);
+        assert_eq!(key(&release[0]).wScan, 0x1D);
+        assert!(key(&release[0]).dwFlags.contains(KEYEVENTF_KEYUP));
+        assert_eq!(controller.mode(), InputMode::UnicodeIme);
+        assert!(!controller.guard.is_pressed(scancode::hid::LEFT_CTRL as u16));
     }
 }
