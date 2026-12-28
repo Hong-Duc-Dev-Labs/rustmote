@@ -81,11 +81,10 @@ class BridgeProtocolTest {
             record(EventKind.BITRATE, Rec().u8(1).i32(4000).i32(12_000).i32(500)),
             record(EventKind.CLIPBOARD, Rec().i64(5).str("xin chào")),
             record(EventKind.VIDEO_CONFIG, Rec().u8(1).u8(2).u16(2400).u16(1080)),
-            record(EventKind.VIDEO_FRAME, Rec().u8(1).u8(2).i32(99).u8(3).i64(123_456).i32(4096)),
             record(EventKind.ERROR, Rec().i32(7).str("boom")),
             record(EventKind.SESSION, Rec().u8(SessionKind.CONNECTED).str("PC")),
         )
-        assertEquals(16, events.size)
+        assertEquals(15, events.size)
         assertEquals(BridgeEvent.State(BridgeState.HOSTING, "hosting"), events[0])
         assertEquals(BridgeEvent.PairingWindow("endpoint", "{\"qr\":1}", "123456"), events[1])
         assertEquals(BridgeEvent.PairSas(4207, 1), events[2])
@@ -114,9 +113,18 @@ class BridgeProtocolTest {
         assertEquals(BridgeEvent.Bitrate(1, 4000, 12_000, 500), events[10])
         assertEquals(BridgeEvent.Clipboard(5, "xin chào"), events[11])
         assertEquals(BridgeEvent.VideoConfig(1, 2, 2400, 1080), events[12])
-        assertEquals(BridgeEvent.VideoFrame(1, 2, 99, 3, 123_456, 4096), events[13])
-        assertEquals(BridgeEvent.Error(7, "boom"), events[14])
-        assertEquals(BridgeEvent.Session(SessionKind.CONNECTED, "PC"), events[15])
+        assertEquals(BridgeEvent.Error(7, "boom"), events[13])
+        assertEquals(BridgeEvent.Session(SessionKind.CONNECTED, "PC"), events[14])
+    }
+
+    @Test
+    fun pollBufferCanHoldTheLargestPossibleEventRecord() {
+        // 3-byte record header + u16::MAX payload = 65_538 bytes; the pump
+        // buffer must exceed this so a max-size Clipboard event never wedges
+        // the event queue head-of-line.
+        assertEquals(3 + 65_535, BridgeProtocol.MAX_EVENT_RECORD_BYTES)
+        assertTrue(RustmoteBridge.POLL_BUFFER_BYTES >= BridgeProtocol.MAX_EVENT_RECORD_BYTES)
+        assertEquals(128 * 1024, RustmoteBridge.POLL_BUFFER_BYTES)
     }
 
     @Test

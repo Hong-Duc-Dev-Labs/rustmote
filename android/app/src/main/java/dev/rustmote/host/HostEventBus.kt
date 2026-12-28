@@ -9,7 +9,6 @@ import dev.rustmote.bridge.BridgeEvent
 import dev.rustmote.bridge.InputEvent
 import dev.rustmote.bridge.RustmoteBridge
 import dev.rustmote.bridge.SessionKind
-import java.util.concurrent.CopyOnWriteArrayList
 
 /** Tracks foreground activities for Android 14+ background FGS launch checks. */
 object AppVisibility {
@@ -25,6 +24,24 @@ object AppVisibility {
     }
 
     fun isForeground(): Boolean = resumed > 0
+}
+
+/** Tracks whether a host session is currently connected (pure JVM-testable). */
+object SessionGate {
+    @Volatile
+    var active = false
+        private set
+
+    fun onSession(kind: Int): Boolean {
+        active = kind == SessionKind.CONNECTED
+        return active
+    }
+
+    fun reset() {
+        active = false
+    }
+
+    fun allowsInput(): Boolean = active
 }
 
 /**
@@ -51,21 +68,12 @@ object HostEventBus : RustmoteBridge.Listener {
 
     private var appContext: Context? = null
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val uiListeners = CopyOnWriteArrayList<(BridgeEvent) -> Unit>()
 
     @Synchronized
     fun attach(context: Context) {
         if (attached) return
         appContext = context.applicationContext
         attached = true
-    }
-
-    fun addUiListener(listener: (BridgeEvent) -> Unit) {
-        if (!uiListeners.contains(listener)) uiListeners.add(listener)
-    }
-
-    fun removeUiListener(listener: (BridgeEvent) -> Unit) {
-        uiListeners.remove(listener)
     }
 
     override fun onBridgeEvent(event: BridgeEvent) {
@@ -88,6 +96,7 @@ object HostEventBus : RustmoteBridge.Listener {
                 }
             }
             is BridgeEvent.InputBatch -> {
+                if (!SessionGate.allowsInput()) return
                 val pointerEvents = event.events.filter { it !is InputEvent.Ime }
                 if (pointerEvents.isNotEmpty()) accessibility?.onInputEvents(pointerEvents)
                 val imeEvents = event.events.filterIsInstance<InputEvent.Ime>()
@@ -96,22 +105,24 @@ object HostEventBus : RustmoteBridge.Listener {
             is BridgeEvent.Pli -> ScreenCaptureService.requestSyncFrame()
             is BridgeEvent.Bitrate -> ScreenCaptureService.setBitrate(event.targetKbps)
             is BridgeEvent.Session -> {
-                if (event.kind == SessionKind.CONNECTED) {
+                val connected = SessionGate.onSession(event.kind)
+                if (connected) {
                     reportCurrentDisplay()
-                } else if (event.kind == SessionKind.DISCONNECTED) {
+                } else {
                     captureActive = false
                     pendingCapture = null
                     ScreenCaptureService.stopCapture()
-                    ime?.restorePreviousInputMethod()
+                    val dropInput = Runnable {
+                        accessibility?.onSessionDisconnected()
+                        ime?.onSessionDisconnected()
+                    }
+                    if (Looper.myLooper() == Looper.getMainLooper()) dropInput.run() else mainHandler.post(dropInput)
                 }
             }
             is BridgeEvent.Error -> {
                 lastError = event.detail
             }
             else -> Unit
-        }
-        for (listener in uiListeners) {
-            runCatching { listener(event) }
         }
     }
 

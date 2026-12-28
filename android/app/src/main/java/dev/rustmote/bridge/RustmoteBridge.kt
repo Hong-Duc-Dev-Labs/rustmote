@@ -22,6 +22,10 @@ class VideoPacket(
  * listener fan-out (UI + in-process host services), and paired-host prefs.
  */
 object RustmoteBridge {
+    /** Must exceed the largest event record (`BridgeProtocol.MAX_EVENT_RECORD_BYTES`). */
+    const val POLL_BUFFER_BYTES = 128 * 1024
+    private const val INITIAL_FRAME_BUFFER_BYTES = 4 * 1024 * 1024
+    private const val MAX_FRAME_BUFFER_BYTES = 64 * 1024 * 1024
     private const val PREFS = "rustmote_ui"
     private const val PREF_PAIRED_HOST = "paired_host_endpoint_id"
 
@@ -43,7 +47,15 @@ object RustmoteBridge {
     @Volatile
     var videoConsumer: ((VideoPacket) -> Unit)? = null
 
-    private val inputBuffer: ByteBuffer = ByteBuffer.allocateDirect(8 * 1024)
+    /**
+     * Called synchronously on the pump thread for `VideoConfig` before any
+     * frame of that epoch is delivered, so decoder reconfiguration can never
+     * race with (and drop) the IDR that triggered it.
+     */
+    @Volatile
+    var videoConfigConsumer: ((BridgeEvent.VideoConfig) -> Unit)? = null
+
+    private var inputBuffer: ByteBuffer = ByteBuffer.allocateDirect(8 * 1024)
     private val inputLock = Any()
 
     @Synchronized
@@ -107,11 +119,12 @@ object RustmoteBridge {
 
     fun disconnect() = callVoid { RustmoteNative.nativeDisconnect() }
 
+    /** Revokes the peer from the Keystore-backed ACL and closes any session with it. */
+    fun revokePeer(peerEndpointId: String): Boolean =
+        call { RustmoteNative.nativeRevokePeer(peerEndpointId) } == 0
+
     fun sendIme(op: Int, text: String, arg: Int): Boolean =
         call { RustmoteNative.nativeSendIme(op, text, arg) } == 0
-
-    fun sendClipboard(text: String): Boolean =
-        call { RustmoteNative.nativeSendClipboard(0, text) } == 0
 
     fun sendPli(monitorId: Int, lastGoodFrameId: Int = 0): Boolean =
         call { RustmoteNative.nativeSendPli(monitorId, lastGoodFrameId) } == 0
@@ -152,6 +165,11 @@ object RustmoteBridge {
         val encoder = InputEventEncoder(512)
         build(encoder)
         if (encoder.size == 0) return true
+        if (encoder.size > inputBuffer.capacity()) {
+            var next = inputBuffer.capacity()
+            while (next < encoder.size) next *= 2
+            inputBuffer = ByteBuffer.allocateDirect(next)
+        }
         val len = encoder.copyInto(inputBuffer, 0)
         call { RustmoteNative.nativeSendInputBatch(inputBuffer, 0, len) } == 0
     }
@@ -224,7 +242,8 @@ object RustmoteBridge {
     }
 
     private fun pumpLoop() {
-        val pollBuffer = ByteBuffer.allocateDirect(64 * 1024)
+        val pollBuffer = ByteBuffer.allocateDirect(POLL_BUFFER_BYTES)
+        var frameBuffer = ByteBuffer.allocateDirect(INITIAL_FRAME_BUFFER_BYTES)
         val meta = LongArray(6)
         while (running) {
             var didWork = false
@@ -241,19 +260,26 @@ object RustmoteBridge {
             }
             val consumer = videoConsumer
             if (consumer != null) {
-                val frame = try {
-                    RustmoteNative.nativePollVideoFrame(meta)
+                val status = try {
+                    RustmoteNative.nativePollVideoFrame(meta, frameBuffer)
                 } catch (_: Throwable) {
-                    null
+                    -1
                 }
-                if (frame != null) {
+                if (status == -2) {
+                    val needed = meta[5].coerceIn(1L, MAX_FRAME_BUFFER_BYTES.toLong()).toInt()
+                    val grown = maxOf(needed, frameBuffer.capacity() * 2).coerceAtMost(MAX_FRAME_BUFFER_BYTES)
+                    if (grown > frameBuffer.capacity()) {
+                        frameBuffer = ByteBuffer.allocateDirect(grown)
+                    }
                     didWork = true
-                    val size = minOf(meta[5], frame.capacity().toLong()).toInt()
+                } else if (status == 1) {
+                    didWork = true
+                    val size = minOf(meta[5], frameBuffer.capacity().toLong()).toInt()
                     if (size > 0) {
                         val bytes = ByteArray(size)
-                        frame.position(0)
-                        frame.limit(size)
-                        frame.get(bytes)
+                        frameBuffer.position(0)
+                        frameBuffer.limit(size)
+                        frameBuffer.get(bytes)
                         consumer(
                             VideoPacket(
                                 monitorId = meta[0].toInt(),
@@ -265,7 +291,6 @@ object RustmoteBridge {
                             ),
                         )
                     }
-                    RustmoteNative.nativeReleaseVideoFrame()
                 }
             }
             if (!didWork) {
@@ -279,6 +304,13 @@ object RustmoteBridge {
     }
 
     private fun dispatch(event: BridgeEvent) {
+        if (event is BridgeEvent.VideoConfig) {
+            try {
+                videoConfigConsumer?.invoke(event)
+            } catch (_: Throwable) {
+                // Decoder config failures must not kill the pump thread.
+            }
+        }
         if (event is BridgeEvent.PairResult && event.accepted) {
             val id = event.detail.trim()
             if (id.length >= 32 && id.all { it.isLetterOrDigit() }) savePairedHost(id)

@@ -46,6 +46,8 @@ class ScreenCaptureService : Service() {
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_WIDTH = "width"
         const val EXTRA_HEIGHT = "height"
+        const val EXTRA_SOURCE_WIDTH = "source_width"
+        const val EXTRA_SOURCE_HEIGHT = "source_height"
         const val EXTRA_ROTATION = "rotation"
         const val EXTRA_DPI = "dpi"
         const val EXTRA_REFRESH_MHZ = "refresh_mhz"
@@ -66,11 +68,11 @@ class ScreenCaptureService : Service() {
         }
 
         fun requestSyncFrame() {
-            instance?.requestKeyFrame()
+            instance?.mainHandler?.post { instance?.requestKeyFrameOnMain() }
         }
 
         fun setBitrate(kbps: Int) {
-            instance?.applyBitrate(kbps)
+            instance?.mainHandler?.post { instance?.applyBitrateOnMain(kbps) }
         }
 
         fun stopCapture() {
@@ -82,6 +84,8 @@ class ScreenCaptureService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
+
+    // Encoder state is owned by the main thread (setParameters/stop/release).
     private var encoder: MediaCodec? = null
     private var encoderSurface: Surface? = null
     private var encoderThread: Thread? = null
@@ -91,17 +95,18 @@ class ScreenCaptureService : Service() {
 
     private var width = 0
     private var height = 0
+
+    /** Unscaled captured-content dimensions (current orientation); never downscaled. */
     private var contentWidth = 0
     private var contentHeight = 0
     private var rotationDeg = 0
     private var encodedRotation = 0
+    private var encodedFps = CaptureGeometry.DEFAULT_FPS
     private var densityDpi = 320
     private var refreshMhz = 60_000
     private var fps = CaptureGeometry.DEFAULT_FPS
     private var maxWidth = 0
     private var maxHeight = 0
-
-    @Volatile
     private var bitrateKbps = CaptureGeometry.DEFAULT_BITRATE_KBPS
 
     private var tearingDown = false
@@ -129,6 +134,18 @@ class ScreenCaptureService : Service() {
         super.onDestroy()
     }
 
+    private fun enterForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
     private fun startCaptureFromIntent(intent: Intent) {
         if (mediaProjection != null) {
             val newMaxWidth = intent.getIntExtra(EXTRA_MAX_WIDTH, maxWidth)
@@ -150,7 +167,11 @@ class ScreenCaptureService : Service() {
             intent.getParcelableExtra(EXTRA_RESULT_DATA)
         }
         if (resultCode != Activity.RESULT_OK || resultData == null) {
-            stopSelf()
+            // The service was started with startForegroundService(): it MUST
+            // enter the foreground state before stopping or Android 12-16
+            // throws ForegroundServiceDidNotStartInTimeException.
+            runCatching { enterForeground(buildNotification("Screen sharing could not start")) }
+            stopEverything()
             return
         }
         val w = CaptureGeometry.even(intent.getIntExtra(EXTRA_WIDTH, 1080))
@@ -165,16 +186,7 @@ class ScreenCaptureService : Service() {
         // Android 14-16: foreground service type MUST be active before
         // getMediaProjection(), and the notification must exist first.
         try {
-            val notification = buildNotification("Sharing screen with paired PC")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-                )
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            enterForeground(buildNotification("Sharing screen with paired PC"))
         } catch (t: Throwable) {
             HostEventBus.lastError = "startForeground failed: ${t.message}"
             stopSelf()
@@ -216,9 +228,12 @@ class ScreenCaptureService : Service() {
         encoderSurface = surface
         width = w
         height = h
-        contentWidth = w
-        contentHeight = h
+        val sourceW = intent.getIntExtra(EXTRA_SOURCE_WIDTH, 0).takeIf { it > 0 } ?: w
+        val sourceH = intent.getIntExtra(EXTRA_SOURCE_HEIGHT, 0).takeIf { it > 0 } ?: h
+        contentWidth = sourceW
+        contentHeight = sourceH
         encodedRotation = rotationDeg
+        encodedFps = fps
         startEncoderThread(codec, w, h, rotationDeg)
 
         val display = try {
@@ -288,9 +303,9 @@ class ScreenCaptureService : Service() {
             configure(lowLatency = true, extras = true)
         } catch (_: Throwable) {
             try {
-                configure(lowLatency = false, extras = false)
-            } catch (_: Throwable) {
                 configure(lowLatency = false, extras = true)
+            } catch (_: Throwable) {
+                configure(lowLatency = false, extras = false)
             }
         }
     }
@@ -338,7 +353,8 @@ class ScreenCaptureService : Service() {
                         }
                         target.clear()
                         target.put(out)
-                        RustmoteNative.nativeSendAccessUnit(
+                        val flags = info.flags
+                        var sent = RustmoteNative.nativeSendAccessUnit(
                             target,
                             0,
                             info.size,
@@ -346,8 +362,27 @@ class ScreenCaptureService : Service() {
                             h,
                             rotation,
                             info.presentationTimeUs,
-                            info.flags,
+                            flags,
                         )
+                        if (sent != 0 && flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) {
+                            // Rust caches CSD when the frame channel is full; retry once
+                            // so a config sample is never silently lost on a race.
+                            runCatching { Thread.sleep(5) }
+                            sent = RustmoteNative.nativeSendAccessUnit(
+                                target,
+                                0,
+                                info.size,
+                                w,
+                                h,
+                                rotation,
+                                info.presentationTimeUs,
+                                flags,
+                            )
+                        }
+                        if (sent != 0) {
+                            // Non-config frame dropped (slow viewer / no session); the
+                            // next IDR requested by the viewer recovers the stream.
+                        }
                     }
                 }
             } catch (_: Throwable) {
@@ -358,7 +393,8 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun requestKeyFrame() {
+    /** Main thread only. */
+    private fun requestKeyFrameOnMain() {
         val codec = encoder ?: return
         runCatching {
             codec.setParameters(
@@ -367,7 +403,8 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun applyBitrate(kbps: Int) {
+    /** Main thread only. */
+    private fun applyBitrateOnMain(kbps: Int) {
         bitrateKbps = CaptureGeometry.clampBitrate(kbps)
         val codec = encoder ?: return
         runCatching {
@@ -459,36 +496,58 @@ class ScreenCaptureService : Service() {
     private fun performReconfigure(sourceWidth: Int, sourceHeight: Int) {
         if (tearingDown || mediaProjection == null) return
         val (newW, newH) = CaptureGeometry.fitMax(sourceWidth, sourceHeight, maxWidth, maxHeight)
-        if (newW == width && newH == height && rotationDeg == encodedRotation) return
-        stopEncoder()
-        val codec = try {
+        if (newW == width && newH == height && rotationDeg == encodedRotation && fps == encodedFps) return
+
+        val newCodec = try {
             buildEncoder(newW, newH, fps, bitrateKbps)
         } catch (t: Throwable) {
             HostEventBus.lastError = "encoder reconfigure failed: ${t.message}"
+            teardownInternal(closeSession = true)
             return
         }
-        val surface = try {
-            codec.createInputSurface().also { codec.start() }
+        val newSurface = try {
+            newCodec.createInputSurface().also { newCodec.start() }
         } catch (t: Throwable) {
-            runCatching { codec.release() }
+            runCatching { newCodec.release() }
             HostEventBus.lastError = "encoder surface failed: ${t.message}"
+            teardownInternal(closeSession = true)
             return
         }
-        encoder = codec
-        encoderSurface = surface
+        val display = virtualDisplay
+        if (display == null) {
+            teardownInternal(closeSession = true)
+            runCatching { newCodec.stop() }
+            runCatching { newCodec.release() }
+            runCatching { newSurface.release() }
+            return
+        }
+        // Attach the replacement surface BEFORE stopping/releasing the old
+        // encoder surface: the VirtualDisplay must never target a freed Surface.
+        val attached = runCatching {
+            display.setSurface(newSurface)
+            display.resize(newW, newH, densityDpi)
+        }.isSuccess
+        if (!attached) {
+            HostEventBus.lastError = "VirtualDisplay reconfigure failed"
+            teardownInternal(closeSession = true)
+            runCatching { newCodec.stop() }
+            runCatching { newCodec.release() }
+            runCatching { newSurface.release() }
+            return
+        }
+        // Old surface is no longer the display target; safe to stop/release it.
+        stopEncoder()
+        encoder = newCodec
+        encoderSurface = newSurface
         width = newW
         height = newH
-        contentWidth = newW
-        contentHeight = newH
+        contentWidth = sourceWidth
+        contentHeight = sourceHeight
         encodedRotation = rotationDeg
-        // Same VirtualDisplay instance (Android 14 allows one createVirtualDisplay per token).
-        runCatching {
-            virtualDisplay?.setSurface(surface)
-            virtualDisplay?.resize(newW, newH, densityDpi)
-        }
-        startEncoderThread(codec, newW, newH, rotationDeg)
+        encodedFps = fps
+        startEncoderThread(newCodec, newW, newH, rotationDeg)
         // New dims/rotation bump stream_gen in Rust; force an IDR carrying new SPS/PPS.
-        requestKeyFrame()
+        requestKeyFrameOnMain()
         RustmoteBridge.reportDisplay(
             newW,
             newH,
@@ -498,6 +557,7 @@ class ScreenCaptureService : Service() {
         )
     }
 
+    /** Main thread only: stops the encoder thread and releases its codec/surface. */
     private fun stopEncoder() {
         encoding = false
         val thread = encoderThread
@@ -518,7 +578,6 @@ class ScreenCaptureService : Service() {
         if (tearingDown) return
         tearingDown = true
         try {
-            stopEncoder()
             if (displayRegistered) {
                 runCatching {
                     getSystemService(DisplayManager::class.java)
@@ -526,8 +585,14 @@ class ScreenCaptureService : Service() {
                 }
                 displayRegistered = false
             }
-            runCatching { virtualDisplay?.release() }
+            val display = virtualDisplay
             virtualDisplay = null
+            if (display != null) {
+                // Detach the display surface before the encoder surface is released.
+                runCatching { display.setSurface(null) }
+                runCatching { display.release() }
+            }
+            stopEncoder()
             val projection = mediaProjection
             mediaProjection = null
             if (projection != null) {
@@ -574,5 +639,4 @@ class ScreenCaptureService : Service() {
             ),
         )
     }
-
 }

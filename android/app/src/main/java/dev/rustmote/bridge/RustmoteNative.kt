@@ -12,7 +12,6 @@ object RustmoteNative {
     }
 
     @JvmStatic external fun nativeInit(deviceName: String, secretStore: Any): Int
-    @JvmStatic external fun nativeShutdown()
     @JvmStatic external fun nativeGetLastError(): String
     @JvmStatic external fun nativeGetEndpointId(): String
 
@@ -21,6 +20,7 @@ object RustmoteNative {
     @JvmStatic external fun nativeOpenPairingWindow(): Int
     @JvmStatic external fun nativeClosePairingWindow()
     @JvmStatic external fun nativeApprovePairing(requestId: Long, permissions: Int): Int
+    @JvmStatic external fun nativeRevokePeer(endpointId: String): Int
     @JvmStatic external fun nativeStartPairingPin(
         hostEndpointId: String,
         pin: String,
@@ -31,8 +31,13 @@ object RustmoteNative {
     @JvmStatic external fun nativeDisconnect()
 
     @JvmStatic external fun nativePollEvents(buffer: ByteBuffer, maxBytes: Int): Int
-    @JvmStatic external fun nativePollVideoFrame(meta: LongArray): ByteBuffer?
-    @JvmStatic external fun nativeReleaseVideoFrame()
+
+    /**
+     * Copies the pending view frame into [buffer] (caller-owned, capacity >= frame).
+     * Returns 1 on copy (meta filled, `meta[5]` = byte length), 0 when none pending,
+     * -2 when [buffer] is too small (`meta[5]` = required size; frame stays pending).
+     */
+    @JvmStatic external fun nativePollVideoFrame(meta: LongArray, buffer: ByteBuffer): Int
 
     @JvmStatic external fun nativeSendAccessUnit(
         buffer: ByteBuffer,
@@ -59,13 +64,6 @@ object RustmoteNative {
         targetFps: Int,
     ): Int
     @JvmStatic external fun nativeSendPli(monitorId: Int, lastGoodFrameId: Int): Int
-    @JvmStatic external fun nativeSendBitrateHint(
-        monitorId: Int,
-        targetKbps: Int,
-        rttUs: Int,
-        lossPpm: Int,
-    ): Int
-    @JvmStatic external fun nativeSendClipboard(seq: Long, text: String): Int
     @JvmStatic external fun nativeReportDisplay(
         width: Int,
         height: Int,

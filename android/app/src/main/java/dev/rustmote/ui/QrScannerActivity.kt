@@ -97,26 +97,36 @@ class QrScannerActivity : Activity(), SurfaceHolder.Callback {
             val bufferSize = size.width * size.height * 3 / 2
             cam.addCallbackBuffer(ByteArray(bufferSize))
             cam.setPreviewCallbackWithBuffer { data, _ ->
-                if (finished || data == null) return@setPreviewCallbackWithBuffer
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastAttemptAt.get() < 250L) return@setPreviewCallbackWithBuffer
-                if (!decoding.compareAndSet(false, true)) return@setPreviewCallbackWithBuffer
-                lastAttemptAt.set(now)
-                val width = size.width
-                val height = size.height
-                val luminance = data.copyOfRange(0, minOf(width * height, data.size))
-                decoderExecutor.execute {
-                    try {
-                        val text = QrUtil.decodeLuminance(luminance, width, height)
-                        if (text != null && !finished) {
-                            finished = true
-                            mainHandler.post {
-                                setResult(RESULT_OK, Intent().putExtra(EXTRA_QR_RESULT, text))
-                                finish()
+                val camRef = camera
+                try {
+                    if (data == null || camRef == null || finished) return@setPreviewCallbackWithBuffer
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastAttemptAt.get() < 250L) return@setPreviewCallbackWithBuffer
+                    if (!decoding.compareAndSet(false, true)) return@setPreviewCallbackWithBuffer
+                    lastAttemptAt.set(now)
+                    val width = size.width
+                    val height = size.height
+                    // Copy the luminance plane before returning the buffer to the camera.
+                    val luminance = data.copyOfRange(0, minOf(width * height, data.size))
+                    decoderExecutor.execute {
+                        try {
+                            val text = QrUtil.decodeLuminance(luminance, width, height)
+                            if (text != null && !finished) {
+                                finished = true
+                                mainHandler.post {
+                                    setResult(RESULT_OK, Intent().putExtra(EXTRA_QR_RESULT, text))
+                                    finish()
+                                }
                             }
+                        } finally {
+                            decoding.set(false)
                         }
-                    } finally {
-                        decoding.set(false)
+                    }
+                } finally {
+                    // Camera1 delivers exactly one frame per queued callback buffer:
+                    // without re-adding it, live scanning stops after the first frame.
+                    if (data != null && camRef != null && camera === camRef) {
+                        runCatching { camRef.addCallbackBuffer(data) }
                     }
                 }
             }

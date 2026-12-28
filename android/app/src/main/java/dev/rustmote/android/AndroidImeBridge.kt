@@ -15,6 +15,7 @@ sealed class AndroidRemoteEvent {
         val alt: Boolean,
         val meta: Boolean,
     ) : AndroidRemoteEvent()
+    data class EditorAction(val action: Int) : AndroidRemoteEvent()
 }
 
 class AndroidImeBridge {
@@ -22,17 +23,24 @@ class AndroidImeBridge {
     var altSticky: Boolean = false
     var metaSticky: Boolean = false
 
-    private val emitted = mutableListOf<AndroidRemoteEvent>()
+    private val emitted = ArrayDeque<AndroidRemoteEvent>()
     private val committed = StringBuilder()
     private var preedit: String = ""
 
-    fun events(): List<AndroidRemoteEvent> = emitted.toList()
+    /** Returns and clears all events emitted since the previous drain. */
+    fun drainEvents(): List<AndroidRemoteEvent> {
+        if (emitted.isEmpty()) return emptyList()
+        val out = ArrayList<AndroidRemoteEvent>(emitted.size)
+        while (emitted.isNotEmpty()) out.add(emitted.removeFirst())
+        return out
+    }
+
     fun committedText(): String = committed.toString()
     fun preeditText(): String = preedit
 
     fun onSetComposingText(text: CharSequence) {
         preedit = text.toString()
-        emitted += AndroidRemoteEvent.Preedit(preedit, preedit.length)
+        emitted.addLast(AndroidRemoteEvent.Preedit(preedit, preedit.length))
     }
 
     fun onCommitText(text: CharSequence) {
@@ -41,11 +49,13 @@ class AndroidImeBridge {
 
         // If an on-screen modifier toggle is active for a single-letter shortcut, emit RawShortcut.
         if ((ctrlSticky || altSticky || metaSticky) && str.length == 1) {
-            emitted += AndroidRemoteEvent.RawShortcut(
-                key = str.uppercase(),
-                ctrl = ctrlSticky,
-                alt = altSticky,
-                meta = metaSticky,
+            emitted.addLast(
+                AndroidRemoteEvent.RawShortcut(
+                    key = str.uppercase(),
+                    ctrl = ctrlSticky,
+                    alt = altSticky,
+                    meta = metaSticky,
+                ),
             )
             ctrlSticky = false
             altSticky = false
@@ -55,12 +65,15 @@ class AndroidImeBridge {
 
         preedit = ""
         committed.append(str)
-        emitted += AndroidRemoteEvent.Commit(str)
+        if (committed.length > MAX_COMMITTED_CHARS) {
+            committed.delete(0, committed.length - MAX_COMMITTED_CHARS)
+        }
+        emitted.addLast(AndroidRemoteEvent.Commit(str))
     }
 
     fun onDeleteSurroundingText(beforeLength: Int) {
         if (beforeLength <= 0) return
-        emitted += AndroidRemoteEvent.DeleteBackward(beforeLength)
+        emitted.addLast(AndroidRemoteEvent.DeleteBackward(beforeLength))
         var remaining = beforeLength
         while (remaining > 0 && preedit.isNotEmpty()) {
             preedit = preedit.dropLast(1)
@@ -70,5 +83,15 @@ class AndroidImeBridge {
             committed.deleteCharAt(committed.length - 1)
             remaining -= 1
         }
+    }
+
+    /** Soft-keyboard Enter / editor action (e.g. `IME_ACTION_DONE`). */
+    fun onEditorAction(action: Int) {
+        preedit = ""
+        emitted.addLast(AndroidRemoteEvent.EditorAction(action))
+    }
+
+    companion object {
+        private const val MAX_COMMITTED_CHARS = 4096
     }
 }

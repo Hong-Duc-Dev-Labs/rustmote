@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -29,7 +30,9 @@ import dev.rustmote.bridge.MonitorInfo
 import dev.rustmote.bridge.PointerButton
 import dev.rustmote.bridge.RustmoteBridge
 import dev.rustmote.bridge.SessionKind
+import dev.rustmote.media.DecoderConfig
 import dev.rustmote.media.RemoteViewportSurface
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -70,6 +73,28 @@ class ViewerViewportSurface(
                 onImeDirty?.invoke()
                 return true
             }
+
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                return when (val mapped = ViewerImeMapper.forKeyEvent(event.keyCode, event.action)) {
+                    is ViewerImeMapper.Action.Delete -> {
+                        imeBridge.onDeleteSurroundingText(1)
+                        onImeDirty?.invoke()
+                        true
+                    }
+                    is ViewerImeMapper.Action.EditorAction -> {
+                        imeBridge.onEditorAction(mapped.imeAction)
+                        onImeDirty?.invoke()
+                        true
+                    }
+                    ViewerImeMapper.Action.None -> false
+                }
+            }
+
+            override fun performEditorAction(action: Int): Boolean {
+                imeBridge.onEditorAction(ViewerImeMapper.forEditorAction(action))
+                onImeDirty?.invoke()
+                return true
+            }
         }
     }
 }
@@ -97,7 +122,6 @@ class ViewerScreen(
     private val winButton = Button(activity)
     private val imeBridge = AndroidImeBridge()
 
-    private var imeConsumed = 0
     private var monitors: List<MonitorInfo> = emptyList()
     private var activeMonitorId = 1
     private var inputMode = InputMode.DIRECT
@@ -105,8 +129,10 @@ class ViewerScreen(
     private var zoom = 1f
     private var shown = false
     private var connected = false
-    private var framesInWindow = 0
+    private val framesInWindow = AtomicInteger(0)
     private var windowStartNs = System.nanoTime()
+
+    @Volatile
     private var lastDecodeMs = 0.0
 
     // Touch state.
@@ -136,7 +162,10 @@ class ViewerScreen(
     init {
         viewport = ViewerViewportSurface(activity, imeBridge)
         viewport.onRequestKeyframe = { RustmoteBridge.sendPli(activeMonitorId, 0) }
-        viewport.onFrameRendered = { decodeMs -> lastDecodeMs = decodeMs; framesInWindow += 1 }
+        viewport.onFrameRendered = { decodeMs ->
+            lastDecodeMs = decodeMs
+            framesInWindow.incrementAndGet()
+        }
         viewport.onImeDirty = { drainIme() }
 
         root = FrameLayout(activity).apply { setBackgroundColor(Color.BLACK) }
@@ -234,8 +263,18 @@ class ViewerScreen(
         shown = true
         root.removeCallbacks(statsTicker)
         root.postDelayed(statsTicker, 1000L)
+        // VideoConfig and frames are both consumed on the bridge pump thread,
+        // config synchronously before the frame of that epoch (no UI-thread race).
+        RustmoteBridge.videoConfigConsumer = { config ->
+            viewport.onVideoConfig(config.width, config.height, config.streamGen)
+        }
         RustmoteBridge.videoConsumer = { packet ->
-            viewport.submitAccessUnit(packet.bytes, packet.captureTsUs, packet.flags)
+            viewport.submitAccessUnit(
+                packet.bytes,
+                packet.captureTsUs,
+                DecoderConfig.mediaCodecFlags(packet.flags),
+                packet.streamGen,
+            )
         }
         statusText.text = "Connecting to $hostEndpointId…"
         RustmoteBridge.connect(hostEndpointId)
@@ -245,6 +284,7 @@ class ViewerScreen(
         shown = false
         root.removeCallbacks(statsTicker)
         if (RustmoteBridge.videoConsumer != null) RustmoteBridge.videoConsumer = null
+        if (RustmoteBridge.videoConfigConsumer != null) RustmoteBridge.videoConfigConsumer = null
         viewport.releaseDecoder()
         hideKeyboard()
         RustmoteBridge.disconnect()
@@ -263,7 +303,7 @@ class ViewerScreen(
                 RustmoteBridge.sendSelectMonitor(activity, activeMonitorId)
             }
             is BridgeEvent.VideoConfig -> {
-                viewport.onVideoConfig(event.width, event.height, event.streamGen)
+                // Decoder was already reconfigured synchronously on the pump thread.
                 statusText.text = if (event.width > 0) {
                     "gen ${event.streamGen} · ${event.width}x${event.height}"
                 } else {
@@ -284,7 +324,7 @@ class ViewerScreen(
                     val name = event.detail.ifBlank { "PC" }
                     statusText.text = "Connected to $name"
                     windowStartNs = System.nanoTime()
-                    framesInWindow = 0
+                    framesInWindow.set(0)
                     if (monitors.isEmpty()) RustmoteBridge.sendSelectMonitor(activity, activeMonitorId)
                 } else {
                     connected = false
@@ -312,8 +352,8 @@ class ViewerScreen(
         val now = System.nanoTime()
         val elapsedNs = now - windowStartNs
         if (elapsedNs < 500_000_000L) return
-        val fps = framesInWindow * 1_000_000_000.0 / elapsedNs
-        framesInWindow = 0
+        val frames = framesInWindow.getAndSet(0)
+        val fps = frames * 1_000_000_000.0 / elapsedNs
         windowStartNs = now
         if (connected) {
             val monitorLabel = monitors.firstOrNull { it.monitorId == activeMonitorId }?.name ?: "MON $activeMonitorId"
@@ -357,15 +397,15 @@ class ViewerScreen(
     }
 
     private fun drainIme() {
-        val events = imeBridge.events()
-        while (imeConsumed < events.size) {
-            when (val event = events[imeConsumed++]) {
+        for (event in imeBridge.drainEvents()) {
+            when (event) {
                 is AndroidRemoteEvent.Preedit -> RustmoteBridge.sendIme(ImeOp.PREEDIT, event.text, event.cursor)
                 is AndroidRemoteEvent.Commit -> {
                     if (rawScancode && event.text.length == 1) {
-                        val usage = HidUsage.forChar(event.text[0])
+                        val ch = event.text[0]
+                        val usage = HidUsage.forChar(ch)
                         if (usage != null) {
-                            sendRawKey(usage, false, false, false, false)
+                            sendRawKey(usage, false, false, ch.isUpperCase(), false)
                         } else {
                             RustmoteBridge.sendIme(ImeOp.COMMIT, event.text, 0)
                         }
@@ -379,6 +419,8 @@ class ViewerScreen(
                     val usage = HidUsage.forChar(event.key.firstOrNull() ?: ' ')
                     if (usage != null) sendRawKey(usage, event.ctrl, event.alt, false, event.meta)
                 }
+                is AndroidRemoteEvent.EditorAction ->
+                    RustmoteBridge.sendIme(ImeOp.EDITOR_ACTION, "", event.action)
             }
         }
         refreshModifierLabels()

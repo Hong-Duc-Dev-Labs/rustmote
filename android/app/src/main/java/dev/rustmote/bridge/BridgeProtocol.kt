@@ -18,7 +18,6 @@ object EventKind {
     const val BITRATE = 11
     const val CLIPBOARD = 12
     const val VIDEO_CONFIG = 13
-    const val VIDEO_FRAME = 14
     const val ERROR = 15
     const val SESSION = 16
 }
@@ -129,14 +128,6 @@ sealed class BridgeEvent {
         val width: Int,
         val height: Int,
     ) : BridgeEvent()
-    data class VideoFrame(
-        val monitorId: Int,
-        val streamGen: Int,
-        val frameId: Long,
-        val flags: Int,
-        val captureTsUs: Long,
-        val size: Int,
-    ) : BridgeEvent()
     data class Error(val code: Int, val detail: String) : BridgeEvent()
     data class Session(val kind: Int, val detail: String) : BridgeEvent()
     data class Unknown(val kind: Int) : BridgeEvent()
@@ -166,7 +157,9 @@ sealed class InputEvent {
 
 /** Decodes the polled Rust event buffer. Layout is pinned by Rust + Kotlin tests. */
 object BridgeProtocol {
+    private const val EVENT_RECORD_OVERHEAD = 3
     private const val MAX_STRING_BYTES = 65_535
+    const val MAX_EVENT_RECORD_BYTES = EVENT_RECORD_OVERHEAD + MAX_STRING_BYTES
     private const val MAX_MONITORS = 64
     private const val MAX_INPUT_EVENTS = 256
 
@@ -294,15 +287,6 @@ object BridgeProtocol {
                 val w = buf.getShort(pos).toInt() and 0xFFFF
                 val h = buf.getShort(pos + 2).toInt() and 0xFFFF
                 BridgeEvent.VideoConfig(monitorId, gen, w, h)
-            }
-            EventKind.VIDEO_FRAME -> {
-                val monitorId = u8()
-                val gen = u8()
-                val frameId = u32()
-                val flags = u8()
-                val ts = u64()
-                val size = u32().toInt()
-                BridgeEvent.VideoFrame(monitorId, gen, frameId, flags, ts, size)
             }
             EventKind.ERROR -> {
                 val code = i32()

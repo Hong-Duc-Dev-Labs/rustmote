@@ -14,6 +14,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import dev.rustmote.android.BuildConfig
 import dev.rustmote.bridge.BridgeEvent
 import dev.rustmote.bridge.RustmoteBridge
 import dev.rustmote.bridge.SessionKind
@@ -41,11 +42,12 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (intent?.getBooleanExtra("loopback", false) == true) {
+        // Diagnostic extras are debug-only; release builds never expose them.
+        if (BuildConfig.DEBUG && intent?.getBooleanExtra("loopback", false) == true) {
             showLoopbackCheck()
             return
         }
-        if (intent?.getBooleanExtra("selfcheck", false) == true) {
+        if (BuildConfig.DEBUG && intent?.getBooleanExtra("selfcheck", false) == true) {
             showSelfCheck()
             return
         }
@@ -362,9 +364,19 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 text = "Forget paired host on this phone"
                 isAllCaps = false
                 setOnClickListener {
-                    RustmoteBridge.clearPairedHost(this@MainActivity)
-                    homeHostId?.setText("")
-                    toast("Cleared saved host endpoint")
+                    val id = homeHostId?.text?.toString()?.trim().orEmpty()
+                    Thread({
+                        val revoked = id.isEmpty() || RustmoteBridge.revokePeer(id)
+                        runOnUiThread {
+                            if (revoked) {
+                                RustmoteBridge.clearPairedHost(this@MainActivity)
+                                homeHostId?.setText("")
+                                toast("Forgot paired host and revoked its access")
+                            } else {
+                                toast("Forget failed: ${RustmoteBridge.lastError}")
+                            }
+                        }
+                    }, "rustmote-forget").apply { isDaemon = true }.start()
                 }
             },
             wideParams(),

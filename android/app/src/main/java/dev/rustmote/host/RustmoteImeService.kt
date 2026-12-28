@@ -4,19 +4,26 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.inputmethodservice.InputMethodService
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.text.InputType
 import android.view.Gravity
-import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
 import android.widget.LinearLayout
 import android.widget.TextView
-import dev.rustmote.bridge.ImeAction
 import dev.rustmote.bridge.ImeOp
 import dev.rustmote.bridge.InputEvent
+
+/** Runs [block] immediately on the main thread, or posts it through [post]. */
+object MainThreadDispatcher {
+    fun dispatch(isMainThread: Boolean, post: (() -> Unit) -> Unit, block: () -> Unit) {
+        if (isMainThread) block() else post(block)
+    }
+}
 
 /** Onboarding helpers for the Rustmote virtual IME. */
 object ImeSetup {
@@ -71,7 +78,42 @@ class RustmoteImeService : InputMethodService() {
             private set
     }
 
-    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingRestore: Runnable? = null
+
+    private val target = object : ImeTarget {
+        override fun setComposingText(text: String) {
+            currentInputConnection?.setComposingText(text, 1)
+        }
+
+        override fun finishComposingText() {
+            currentInputConnection?.finishComposingText()
+        }
+
+        override fun commitText(text: String) {
+            currentInputConnection?.commitText(text, 1)
+        }
+
+        override fun deleteSurroundingText(units: Int) {
+            currentInputConnection?.deleteSurroundingText(units, 0)
+        }
+
+        override fun performEditorAction(action: Int): Boolean =
+            currentInputConnection?.performEditorAction(action) == true
+
+        override fun sendKeyEvent(action: Int, keyCode: Int) {
+            currentInputConnection?.sendKeyEvent(android.view.KeyEvent(action, keyCode))
+        }
+
+        override fun textBeforeCursor(maxChars: Int): String? = runCatching {
+            currentInputConnection?.getTextBeforeCursor(maxChars, 0)?.toString()
+        }.getOrNull()
+    }
+
+    private val controller = ImeController(
+        target = { currentInputConnection?.let { target } },
+        editorOptions = { currentInputEditorInfo?.imeOptions ?: EditorInfo.IME_ACTION_NONE },
+    )
 
     override fun onCreate() {
         super.onCreate()
@@ -108,65 +150,26 @@ class RustmoteImeService : InputMethodService() {
     /** Entry point from `HostEventBus` (bridge pump thread). */
     fun onImeEvents(events: List<InputEvent.Ime>) {
         if (events.isEmpty()) return
-        mainHandler.post { for (event in events) applyImeEvent(event) }
+        mainHandler.post { for (event in events) controller.apply(event) }
     }
 
-    private fun applyImeEvent(event: InputEvent.Ime) {
-        val connection: InputConnection = currentInputConnection ?: return
-        when (event.op) {
-            ImeOp.PREEDIT -> {
-                if (event.text.isEmpty()) {
-                    connection.finishComposingText()
-                } else {
-                    connection.setComposingText(event.text, 1)
-                }
-            }
-            ImeOp.COMMIT -> {
-                if (event.text.isNotEmpty()) connection.commitText(event.text, 1)
-            }
-            ImeOp.DELETE -> deleteBackward(connection, event.arg)
-            ImeOp.EDITOR_ACTION -> performEditorAction(connection, event.arg)
-        }
-    }
-
-    private fun deleteBackward(connection: InputConnection, count: Int) {
-        if (count <= 0) return
-        val before = runCatching {
-            connection.getTextBeforeCursor(minOf(count * 3 + 8, 256), 0)?.toString()
-        }.getOrNull()
-        val units = if (before != null) {
-            ImeTextOps.utf16UnitsToDelete(before, count)
-        } else {
-            ImeTextOps.fallbackUnits(count)
-        }
-        if (units > 0) {
-            connection.deleteSurroundingText(units, 0)
-        } else {
-            connection.deleteSurroundingText(count, 0)
-        }
-    }
-
-    private fun performEditorAction(connection: InputConnection, action: Int) {
-        when (action) {
-            ImeAction.ENTER -> {
-                if (!connection.performEditorAction(EditorInfo.IME_ACTION_NONE)) {
-                    connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-                    connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-                }
-            }
-            ImeAction.TAB -> connection.commitText("\t", 1)
-            ImeAction.DONE ->
-                if (!connection.performEditorAction(EditorInfo.IME_ACTION_DONE)) {
-                    connection.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-                }
-            ImeAction.NEXT -> connection.performEditorAction(EditorInfo.IME_ACTION_NEXT)
-            ImeAction.SEARCH -> connection.performEditorAction(EditorInfo.IME_ACTION_SEARCH)
-            ImeAction.SEND -> connection.performEditorAction(EditorInfo.IME_ACTION_SEND)
-        }
+    /** Drop queued input and restore the user's keyboard on session end. */
+    fun onSessionDisconnected() {
+        mainHandler.removeCallbacksAndMessages(null)
+        pendingRestore = null
+        restorePreviousInputMethod()
     }
 
     /** Restore the user's previous keyboard (Gboard/Labankey) on session end. */
     fun restorePreviousInputMethod() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            pendingRestore?.let(mainHandler::removeCallbacks)
+            val runnable = Runnable { restorePreviousInputMethod() }
+            pendingRestore = runnable
+            mainHandler.post(runnable)
+            return
+        }
+        pendingRestore = null
         val token = window?.window?.attributes?.token ?: return
         val manager = getSystemService(InputMethodManager::class.java) ?: return
         runCatching { manager.switchToLastInputMethod(token) }

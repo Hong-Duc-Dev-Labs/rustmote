@@ -7,7 +7,6 @@ import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.util.DisplayMetrics
 import android.widget.Toast
-import dev.rustmote.bridge.BridgeEvent
 
 /**
  * Foreground consent activity for Android 14-16 MediaProjection rules.
@@ -18,7 +17,6 @@ import dev.rustmote.bridge.BridgeEvent
  */
 class HostConsentActivity : Activity() {
     companion object {
-        const val EXTRA_SOURCE = "source"
         private const val REQUEST_PROJECTION = 7001
 
         fun launch(context: Context) {
@@ -63,24 +61,32 @@ class HostConsentActivity : Activity() {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQUEST_PROJECTION) return
         HostRequestNotifier.cancel(this)
+        val request = HostEventBus.pendingCapture
+        if (request == null) {
+            // The PC disconnected while the consent dialog was up: starting a
+            // foreground capture now would record into a dead session.
+            Toast.makeText(this, "Screen sharing request was cancelled", Toast.LENGTH_SHORT).show()
+            finish()
+            return
+        }
         if (resultCode != RESULT_OK || data == null) {
             HostEventBus.pendingCapture = null
             Toast.makeText(this, "Screen sharing was not allowed", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
-        val request = HostEventBus.pendingCapture
-            ?: BridgeEvent.CaptureRequest(1, 0, 0, CaptureGeometry.DEFAULT_FPS)
 
         val metrics = DisplayMetrics()
         @Suppress("DEPRECATION")
         val display = windowManager.defaultDisplay
         @Suppress("DEPRECATION")
         display.getRealMetrics(metrics)
+        val sourceW = metrics.widthPixels.coerceAtLeast(2)
+        val sourceH = metrics.heightPixels.coerceAtLeast(2)
         val rotationDeg = CaptureGeometry.rotationDegrees(display.rotation)
         val (targetW, targetH) = CaptureGeometry.fitMax(
-            metrics.widthPixels,
-            metrics.heightPixels,
+            sourceW,
+            sourceH,
             request.maxWidth,
             request.maxHeight,
         )
@@ -90,6 +96,8 @@ class HostConsentActivity : Activity() {
             .putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
             .putExtra(ScreenCaptureService.EXTRA_WIDTH, targetW)
             .putExtra(ScreenCaptureService.EXTRA_HEIGHT, targetH)
+            .putExtra(ScreenCaptureService.EXTRA_SOURCE_WIDTH, sourceW)
+            .putExtra(ScreenCaptureService.EXTRA_SOURCE_HEIGHT, sourceH)
             .putExtra(ScreenCaptureService.EXTRA_ROTATION, rotationDeg)
             .putExtra(ScreenCaptureService.EXTRA_DPI, metrics.densityDpi)
             .putExtra(

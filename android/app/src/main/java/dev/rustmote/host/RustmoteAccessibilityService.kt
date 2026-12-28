@@ -7,9 +7,11 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import dev.rustmote.bridge.InputEvent
@@ -91,34 +93,19 @@ class RustmoteAccessibilityService : AccessibilityService() {
         mainHandler.post { injector?.apply(events) }
     }
 
+    /** Entry point from `HostEventBus`: release any held pointer on disconnect. */
+    fun onSessionDisconnected() {
+        mainHandler.post { injector?.onSessionDisconnected() }
+    }
+
     private inner class GestureInjector {
+        private val state = TouchStateMachine()
         private var virtualU = 0.5f
         private var virtualV = 0.5f
-        private var activeId: Int? = null
         private var activeLast = GesturePlanner.Pixel(0f, 0f)
         private var strokeEnd = GesturePlanner.Pixel(0f, 0f)
         private var currentStroke: GestureDescription.StrokeDescription? = null
-        private var gestureInFlight = false
-        private var endRequested = false
-        private var finalInFlight = false
-        private val pendingPoints = ArrayList<GesturePlanner.Pixel>(8)
-
-        private val callback = object : GestureResultCallback() {
-            override fun onCompleted(gestureDescription: GestureDescription?) {
-                gestureInFlight = false
-                if (finalInFlight) {
-                    finalInFlight = false
-                    finishTouch()
-                    return
-                }
-                pump()
-            }
-
-            override fun onCancelled(gestureDescription: GestureDescription?) {
-                gestureInFlight = false
-                finishTouch()
-            }
-        }
+        private var pendingStartPoint: GesturePlanner.Pixel? = null
 
         fun apply(events: List<InputEvent>) {
             for (event in events) {
@@ -126,7 +113,7 @@ class RustmoteAccessibilityService : AccessibilityService() {
                     is InputEvent.PointerMoveNormalized -> {
                         virtualU = if (event.u.isFinite()) event.u.coerceIn(0f, 1f) else 0f
                         virtualV = if (event.v.isFinite()) event.v.coerceIn(0f, 1f) else 0f
-                        if (activeId != null) appendMove(currentCursorPixels())
+                        if (state.activeTouchId != null) appendMove(currentCursorPixels())
                     }
                     is InputEvent.PointerButton -> onPointerButton(event)
                     is InputEvent.Scroll -> onScroll(event.dx, event.dy)
@@ -137,14 +124,22 @@ class RustmoteAccessibilityService : AccessibilityService() {
             }
         }
 
+        fun onSessionDisconnected() {
+            pendingStartPoint = null
+            handle(state.cancel(dropPending = true))
+        }
+
         private fun screenSize(): Pair<Int, Int> {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                val bounds = getSystemService(WindowManager::class.java)?.maximumWindowMetrics?.bounds
+            val wm = getSystemService(WindowManager::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = wm?.maximumWindowMetrics?.bounds
                 if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
                     return bounds.width() to bounds.height()
                 }
             }
-            val dm = resources.displayMetrics
+            val dm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm?.defaultDisplay?.getRealMetrics(dm)
             return maxOf(dm.widthPixels, 1) to maxOf(dm.heightPixels, 1)
         }
 
@@ -169,8 +164,8 @@ class RustmoteAccessibilityService : AccessibilityService() {
             val point = GesturePlanner.toPixels(event.u, event.v, w, h)
             when (event.phase) {
                 TouchPhase.DOWN -> beginTouch(event.id, point)
-                TouchPhase.MOVE -> if (activeId == event.id) appendMove(point)
-                TouchPhase.UP -> if (activeId == event.id) endTouch(event.id, point)
+                TouchPhase.MOVE -> if (state.activeTouchId == event.id) appendMove(point)
+                TouchPhase.UP -> if (state.activeTouchId == event.id) endTouch(event.id, point)
                 TouchPhase.CANCEL -> cancelTouch()
             }
         }
@@ -195,9 +190,9 @@ class RustmoteAccessibilityService : AccessibilityService() {
         }
 
         private fun onScroll(dx: Float, dy: Float) {
-            if (activeId != null) cancelTouch()
             val (w, h) = screenSize()
-            val points = GesturePlanner.scrollPath(w, h, dx, dy)
+            val points = GesturePlanner.scrollPath(w, h, dx, dy) ?: return
+            if (state.activeTouchId != null) cancelTouch()
             val path = Path().apply {
                 moveTo(points[0].x, points[0].y)
                 lineTo(points[1].x, points[1].y)
@@ -215,117 +210,88 @@ class RustmoteAccessibilityService : AccessibilityService() {
         }
 
         private fun beginTouch(id: Int, point: GesturePlanner.Pixel) {
-            if (activeId != null) {
-                if (activeId == id) return
-                cancelTouch()
-            }
-            activeId = id
-            activeLast = point
-            strokeEnd = point
-            pendingPoints.clear()
-            endRequested = false
-            finalInFlight = false
-            val path = Path().apply {
-                moveTo(point.x, point.y)
-                lineTo(point.x + 0.5f, point.y)
-            }
-            val stroke = GestureDescription.StrokeDescription(path, 0, 1L, true)
-            currentStroke = stroke
-            gestureInFlight = true
-            val dispatched = runCatching {
-                dispatchGesture(
-                    GestureDescription.Builder().addStroke(stroke).build(),
-                    callback,
-                    mainHandler,
-                )
-            }.getOrDefault(false)
-            if (!dispatched) finishTouch()
+            pendingStartPoint = point
+            handle(state.begin(id))
         }
 
         private fun appendMove(point: GesturePlanner.Pixel) {
+            val id = state.activeTouchId ?: return
             activeLast = point
-            pendingPoints.add(point)
-            if (pendingPoints.size > 8) pendingPoints.removeAt(0)
-            pump()
+            handle(state.move(id))
         }
 
         private fun endTouch(id: Int, point: GesturePlanner.Pixel) {
-            if (activeId != id) return
+            if (state.activeTouchId != id) return
             activeLast = point
-            endRequested = true
-            pump()
+            handle(state.end(id))
         }
 
         private fun cancelTouch() {
-            if (activeId == null) return
-            activeId = null
-            endRequested = false
-            pendingPoints.clear()
-            val stroke = currentStroke
-            if (!gestureInFlight && stroke != null) {
-                val path = Path().apply {
-                    moveTo(strokeEnd.x, strokeEnd.y)
-                    lineTo(strokeEnd.x, strokeEnd.y)
-                }
-                val end = runCatching { stroke.continueStroke(path, 0, 1L, false) }.getOrNull()
-                currentStroke = null
-                if (end != null) {
-                    finalInFlight = true
-                    gestureInFlight = true
-                    runCatching {
-                        dispatchGesture(
-                            GestureDescription.Builder().addStroke(end).build(),
-                            callback,
-                            mainHandler,
-                        )
+            handle(state.cancel(dropPending = false))
+        }
+
+        private fun handle(next: TouchStateMachine.Next) {
+            when (next) {
+                is TouchStateMachine.Next.None -> Unit
+                is TouchStateMachine.Next.Start -> {
+                    val point = pendingStartPoint ?: activeLast
+                    pendingStartPoint = null
+                    activeLast = point
+                    strokeEnd = point
+                    val path = Path().apply {
+                        moveTo(point.x, point.y)
+                        lineTo(point.x + 0.5f, point.y)
                     }
+                    val stroke = GestureDescription.StrokeDescription(path, 0, 1L, true)
+                    currentStroke = stroke
+                    dispatch(next.token, stroke)
                 }
-            } else {
-                finishTouch()
+                is TouchStateMachine.Next.Continue -> {
+                    val endPoint = activeLast
+                    val path = when (next.kind) {
+                        TouchStateMachine.Kind.MOVE, TouchStateMachine.Kind.END -> Path().apply {
+                            moveTo(strokeEnd.x, strokeEnd.y)
+                            lineTo(endPoint.x, endPoint.y)
+                        }
+                        TouchStateMachine.Kind.LIFT -> Path().apply {
+                            moveTo(strokeEnd.x, strokeEnd.y)
+                            lineTo(strokeEnd.x, strokeEnd.y)
+                        }
+                    }
+                    val willContinue = next.kind == TouchStateMachine.Kind.MOVE
+                    val duration = when (next.kind) {
+                        TouchStateMachine.Kind.MOVE -> 20L
+                        TouchStateMachine.Kind.END -> 16L
+                        TouchStateMachine.Kind.LIFT -> 1L
+                    }
+                    val continued = currentStroke?.let {
+                        runCatching { it.continueStroke(path, 0, duration, willContinue) }.getOrNull()
+                    }
+                    if (continued == null && next.kind == TouchStateMachine.Kind.LIFT) {
+                        // Cannot continue the old stroke; do not synthesize an accidental tap.
+                        currentStroke = null
+                        handle(state.onGestureDone(next.token, false))
+                        return
+                    }
+                    val stroke = continued
+                        ?: GestureDescription.StrokeDescription(path, 0, duration, willContinue)
+                    if (next.kind != TouchStateMachine.Kind.LIFT) strokeEnd = endPoint
+                    currentStroke = if (willContinue) stroke else null
+                    dispatch(next.token, stroke)
+                }
             }
         }
 
-        private fun pump() {
-            if (activeId == null || gestureInFlight) return
-            val stroke = currentStroke
-            if (endRequested) {
-                endRequested = false
-                val endPoint = activeLast
-                val path = Path().apply {
-                    moveTo(strokeEnd.x, strokeEnd.y)
-                    lineTo(endPoint.x, endPoint.y)
+        private fun dispatch(token: Long, stroke: GestureDescription.StrokeDescription) {
+            val callback = object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    handle(state.onGestureDone(token, true))
                 }
-                val continued = stroke?.let {
-                    runCatching { it.continueStroke(path, 0, 16L, false) }.getOrNull()
-                }
-                val next = continued ?: GestureDescription.StrokeDescription(path, 0, 16L, false)
-                strokeEnd = endPoint
-                dispatchContinuation(next, final = true)
-                return
-            }
-            if (pendingPoints.isNotEmpty()) {
-                val nextPoint = pendingPoints.last()
-                pendingPoints.clear()
-                val path = Path().apply {
-                    moveTo(strokeEnd.x, strokeEnd.y)
-                    lineTo(nextPoint.x, nextPoint.y)
-                }
-                val continued = stroke?.let {
-                    runCatching { it.continueStroke(path, 0, 20L, true) }.getOrNull()
-                }
-                val next = continued ?: GestureDescription.StrokeDescription(path, 0, 20L, true)
-                strokeEnd = nextPoint
-                dispatchContinuation(next, final = false)
-            }
-        }
 
-        private fun dispatchContinuation(
-            stroke: GestureDescription.StrokeDescription,
-            final: Boolean,
-        ) {
-            gestureInFlight = true
-            finalInFlight = final
-            currentStroke = if (final) null else stroke
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    handle(state.onGestureDone(token, false))
+                }
+            }
             val dispatched = runCatching {
                 dispatchGesture(
                     GestureDescription.Builder().addStroke(stroke).build(),
@@ -333,16 +299,10 @@ class RustmoteAccessibilityService : AccessibilityService() {
                     mainHandler,
                 )
             }.getOrDefault(false)
-            if (!dispatched) finishTouch()
-        }
-
-        private fun finishTouch() {
-            activeId = null
-            currentStroke = null
-            gestureInFlight = false
-            endRequested = false
-            finalInFlight = false
-            pendingPoints.clear()
+            if (!dispatched) {
+                currentStroke = null
+                handle(state.onGestureDone(token, false))
+            }
         }
     }
 }

@@ -2,6 +2,7 @@ package dev.rustmote.host
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -80,16 +81,6 @@ class GesturePlannerTest {
     }
 
     @Test
-    fun tapAndLongPressThresholds() {
-        assertTrue(GesturePlanner.isTap(120, 4f))
-        assertFalse(GesturePlanner.isTap(300, 4f))
-        assertFalse(GesturePlanner.isTap(100, 40f))
-        assertTrue(GesturePlanner.isLongPress(600, 2f))
-        assertFalse(GesturePlanner.isLongPress(200, 2f))
-        assertFalse(GesturePlanner.isLongPress(600, 40f))
-    }
-
-    @Test
     fun altShortcutsMapToAndroidGlobalActions() {
         assertEquals(
             GesturePlanner.GlobalAction.BACK,
@@ -120,13 +111,16 @@ class GesturePlannerTest {
     fun scrollPathSwipesOppositeTheWheelDirectionAndClamps() {
         val down = GesturePlanner.scrollPath(1080, 2400, 0f, 1f)
         // Wheel down (dy > 0) -> finger travels upward.
-        assertTrue(down[1].y < down[0].y)
+        assertNotNull(down)
+        assertTrue(down!![1].y < down[0].y)
         val horizontal = GesturePlanner.scrollPath(1080, 2400, 1f, 0f)
-        assertTrue(horizontal[1].x < horizontal[0].x)
+        assertNotNull(horizontal)
+        assertTrue(horizontal!![1].x < horizontal[0].x)
         val huge = GesturePlanner.scrollPath(1080, 2400, 1000f, 1000f)
-        assertTrue(huge.all { it.x in 0f..1079f && it.y in 0f..2399f })
-        val zero = GesturePlanner.scrollPath(1080, 2400, Float.NaN, Float.NaN)
-        assertEquals(zero[0], zero[1])
+        assertNotNull(huge)
+        assertTrue(huge!!.all { it.x in 0f..1079f && it.y in 0f..2399f })
+        // Non-finite deltas are rejected instead of dispatching a center tap.
+        assertNull(GesturePlanner.scrollPath(1080, 2400, Float.NaN, Float.NaN))
     }
 }
 

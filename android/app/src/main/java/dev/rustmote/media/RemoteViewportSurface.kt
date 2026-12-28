@@ -15,15 +15,20 @@ open class RemoteViewportSurface @JvmOverloads constructor(
     attrs: AttributeSet? = null,
 ) : SurfaceView(context, attrs), SurfaceHolder.Callback {
 
+    @Volatile
     protected var decoder: HardwareDecoder? = null
         private set
 
     var onRequestKeyframe: (() -> Unit)? = null
     var onFrameRendered: ((Double) -> Unit)? = null
-    var onDecoderError: ((String) -> Unit)? = null
 
+    @Volatile
     private var pendingWidth = 0
+
+    @Volatile
     private var pendingHeight = 0
+
+    @Volatile
     private var pendingGen = -1
 
     init {
@@ -40,6 +45,8 @@ open class RemoteViewportSurface @JvmOverloads constructor(
         created.start(holder.surface)
         if (pendingWidth > 0 && pendingHeight > 0) {
             created.configure(pendingWidth, pendingHeight, pendingGen)
+            // The surface (re)appeared after configuration: ask for a fresh IDR.
+            runCatching { onRequestKeyframe?.invoke() }
         } else if (pendingGen >= 0) {
             created.reset(pendingGen)
         }
@@ -52,7 +59,10 @@ open class RemoteViewportSurface @JvmOverloads constructor(
         decoder = null
     }
 
-    /** Called from `BridgeEvent.VideoConfig`; `width == 0` flushes on epoch change. */
+    /**
+     * Called synchronously on the bridge pump thread on `VideoConfig`, before
+     * frames of that epoch are submitted. `width == 0` flushes on epoch change.
+     */
     fun onVideoConfig(width: Int, height: Int, streamGen: Int) {
         pendingWidth = width
         pendingHeight = height
@@ -65,8 +75,9 @@ open class RemoteViewportSurface @JvmOverloads constructor(
         }
     }
 
-    fun submitAccessUnit(data: ByteArray, ptsUs: Long, flags: Int) {
-        decoder?.submit(data, ptsUs, flags)
+    /** [flags] are `MediaCodec.BUFFER_FLAG_*` (see [DecoderConfig.mediaCodecFlags]). */
+    fun submitAccessUnit(data: ByteArray, ptsUs: Long, flags: Int, streamGen: Int) {
+        decoder?.submit(data, ptsUs, flags, streamGen)
     }
 
     fun releaseDecoder() {

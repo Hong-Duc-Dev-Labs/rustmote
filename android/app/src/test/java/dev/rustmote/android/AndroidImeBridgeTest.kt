@@ -1,5 +1,6 @@
 package dev.rustmote.android
 
+import dev.rustmote.bridge.ImeAction
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
@@ -23,7 +24,22 @@ class AndroidImeBridgeTest {
         assertEquals("Tiếng Việt có dấu ă â đ ê ô ơ ư", bridge.committedText())
         assertEquals(
             AndroidRemoteEvent.RawShortcut(key = "C", ctrl = true, alt = false, meta = false),
-            bridge.events().last(),
+            bridge.drainEvents().last(),
         )
+    }
+
+    @Test
+    fun drainEventsClearsConsumedEventsAndForwardsEditorActions() {
+        val bridge = AndroidImeBridge()
+        bridge.onCommitText("a")
+        bridge.onEditorAction(ImeAction.ENTER)
+        val drained = bridge.drainEvents()
+        assertEquals(
+            listOf(AndroidRemoteEvent.Commit("a"), AndroidRemoteEvent.EditorAction(ImeAction.ENTER)),
+            drained,
+        )
+        // A second drain must not replay already-delivered events.
+        assertEquals(emptyList<AndroidRemoteEvent>(), bridge.drainEvents())
+        assertEquals("a", bridge.committedText())
     }
 }

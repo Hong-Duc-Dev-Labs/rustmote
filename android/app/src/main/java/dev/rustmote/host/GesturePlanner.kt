@@ -2,9 +2,6 @@ package dev.rustmote.host
 
 /** Pure gesture/navigation planning helpers for the AccessibilityService host. */
 object GesturePlanner {
-    const val TAP_MAX_MS = 220L
-    const val TAP_SLOP_PX = 12f
-    const val LONG_PRESS_MS = 500L
     const val SCROLL_DURATION_MS = 150L
 
     data class Pixel(val x: Float, val y: Float)
@@ -25,18 +22,6 @@ object GesturePlanner {
         val cv = if (v.isFinite()) v.coerceIn(0f, 1f) else 0f
         return Pixel(cu * maxX, cv * maxY)
     }
-
-    fun distance(a: Pixel, b: Pixel): Float {
-        val dx = a.x - b.x
-        val dy = a.y - b.y
-        return kotlin.math.sqrt(dx * dx + dy * dy)
-    }
-
-    fun isTap(durationMs: Long, movementPx: Float): Boolean =
-        durationMs <= TAP_MAX_MS && movementPx <= TAP_SLOP_PX
-
-    fun isLongPress(durationMs: Long, movementPx: Float): Boolean =
-        durationMs >= LONG_PRESS_MS && movementPx <= TAP_SLOP_PX
 
     /**
      * PC navigation shortcuts (HID usages, Phase 4 Raw Scancode): Alt+Left ->
@@ -64,8 +49,13 @@ object GesturePlanner {
     /**
      * Two-point swipe path simulating a wheel scroll: positive `dy` scrolls
      * content down (finger travels upward). `dx`/`dy` are in HID wheel notches.
+     *
+     * Returns `null` for non-finite or zero deltas so a no-op scroll never turns
+     * into an accidental 150 ms tap at the center of the screen.
      */
-    fun scrollPath(width: Int, height: Int, dx: Float, dy: Float): List<Pixel> {
+    fun scrollPath(width: Int, height: Int, dx: Float, dy: Float): List<Pixel>? {
+        if (!dx.isFinite() || !dy.isFinite()) return null
+        if (dx == 0f && dy == 0f) return null
         val w = maxOf(width, 1).toFloat()
         val h = maxOf(height, 1).toFloat()
         val cx = w / 2f
@@ -73,10 +63,11 @@ object GesturePlanner {
         val maxTravelX = w * 0.35f
         val maxTravelY = h * 0.35f
         val perNotch = minOf(w, h) * 0.09f
-        val travelX = (-(if (dx.isFinite()) dx else 0f) * perNotch).coerceIn(-maxTravelX, maxTravelX)
-        val travelY = (-(if (dy.isFinite()) dy else 0f) * perNotch).coerceIn(-maxTravelY, maxTravelY)
+        val travelX = (-dx * perNotch).coerceIn(-maxTravelX, maxTravelX)
+        val travelY = (-dy * perNotch).coerceIn(-maxTravelY, maxTravelY)
         val start = Pixel((cx - travelX / 2f).coerceIn(0f, w - 1f), (cy - travelY / 2f).coerceIn(0f, h - 1f))
         val end = Pixel((cx + travelX / 2f).coerceIn(0f, w - 1f), (cy + travelY / 2f).coerceIn(0f, h - 1f))
+        if (start == end) return null
         return listOf(start, end)
     }
 }

@@ -31,7 +31,6 @@ object HostRequestNotifier {
         ensureChannel(context)
         val intent = Intent(context, HostConsentActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            .putExtra(HostConsentActivity.EXTRA_SOURCE, "notification")
         val pending = PendingIntent.getActivity(
             context,
             1,
