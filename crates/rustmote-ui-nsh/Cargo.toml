@@ -7,6 +7,13 @@ publish = false
 
 [dependencies]
 rustmote-core = { path = "../rustmote-core" }
+rustmote-proto = { path = "../rustmote-proto" }
+rustmote-media = { path = "../rustmote-media" }
+rustmote-transport = { path = "../rustmote-transport" }
+bytes = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+iroh = "1.7"
+qrcode = { version = "0.14", default-features = false }
 nsh-core = "0.10.0"
 nsh-base = "0.10.0"
 nsh-gpu = "0.10.0"
@@ -14,6 +21,7 @@ env_logger = "0.11"
 log = "0.4"
 
 [target.'cfg(target_os = "windows")'.dependencies]
+rustmote-win-host = { path = "../rustmote-win-host" }
 nsh-platform-windows = { version = "0.10.0", default-features = false, features = ["svg", "net", "shader"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -22,7 +30,10 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Ole",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",

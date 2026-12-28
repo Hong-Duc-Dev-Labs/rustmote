@@ -3788,6 +3788,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "740e594f0899d249fa3a476bb2bdb6e1854ab64aa7729113a19b16db138a0a1c"
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4260,9 +4266,13 @@ name = "rustmote-media"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "log",
+ "openh264",
  "reed-solomon-erasure",
+ "rustmote-core",
  "rustmote-proto",
  "thiserror 2.0.27",
+ "windows",
 ]
 
 [[package]]
@@ -4299,14 +4309,22 @@ dependencies = [
 name = "rustmote-ui-nsh"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "env_logger",
+ "iroh",
  "log",
  "nsh-base",
  "nsh-core",
  "nsh-gpu",
  "nsh-platform-android",
  "nsh-platform-windows",
+ "qrcode",
  "rustmote-core",
+ "rustmote-media",
+ "rustmote-proto",
+ "rustmote-transport",
+ "rustmote-win-host",
+ "tokio",
  "windows",
 ]
 

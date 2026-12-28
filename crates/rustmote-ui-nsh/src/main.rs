@@ -1,6 +1,9 @@
 //! Runs the Rustmote NSH Phase 0 spike interactively or in automated `--spike` mode.
 
-#![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
 
 #[cfg(target_os = "windows")]
 fn main() -> std::process::ExitCode {
@@ -8,19 +11,186 @@ fn main() -> std::process::ExitCode {
     if std::env::args().any(|a| a == "--spike") {
         return run_windows_spike();
     }
+    run_gui()
+}
 
-    let _ = nsh_platform_windows::run_app(
-        nsh_platform_windows::AppSource::Rust(nsh_platform_windows::Root::of::<
-            rustmote_ui_nsh::App,
-        >()),
-        nsh_platform_windows::AppOptions {
-            title: "Rustmote Phase 0 Spike".to_owned(),
-            app_id: "dev.rustmote.spike".to_owned(),
-            size: (1280, 720),
-            fps: true,
-            ..Default::default()
-        },
-    );
+/// Main window `WM_CLOSE` subclass: while Host mode runs with "close to tray"
+/// enabled the window hides to the notification area instead of quitting.
+#[cfg(target_os = "windows")]
+struct TrayCloseGuard {
+    hwnd: windows::Win32::Foundation::HWND,
+    raw: *const rustmote_ui_nsh::app::DesktopController,
+}
+
+#[cfg(target_os = "windows")]
+impl TrayCloseGuard {
+    fn attach(
+        hwnd: windows::Win32::Foundation::HWND,
+        controller: std::sync::Arc<rustmote_ui_nsh::app::DesktopController>,
+    ) -> Option<Self> {
+        let raw = std::sync::Arc::into_raw(controller);
+        // SAFETY: `raw` stays alive until the matching RemoveWindowSubclass in Drop.
+        let ok = unsafe {
+            windows::Win32::UI::Shell::SetWindowSubclass(
+                hwnd,
+                Some(tray_close_proc),
+                0x5254_5259,
+                raw as usize,
+            )
+        };
+        if !ok.as_bool() {
+            // SAFETY: reclaim the Arc reference on failure.
+            unsafe {
+                let _ = std::sync::Arc::from_raw(raw);
+            }
+            return None;
+        }
+        Some(Self { hwnd, raw })
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for TrayCloseGuard {
+    fn drop(&mut self) {
+        // SAFETY: removes the subclass installed in `attach` and balances `Arc::into_raw`.
+        unsafe {
+            let _ = windows::Win32::UI::Shell::RemoveWindowSubclass(
+                self.hwnd,
+                Some(tray_close_proc),
+                0x5254_5259,
+            );
+            let _ = std::sync::Arc::from_raw(self.raw);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+unsafe extern "system" fn tray_close_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    _uid_subclass: usize,
+    ref_data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    const WM_CLOSE: u32 = 0x0010;
+    if msg == WM_CLOSE {
+        // SAFETY: `ref_data` is kept alive by `TrayCloseGuard` until Drop.
+        let controller = unsafe { &*(ref_data as *const rustmote_ui_nsh::app::DesktopController) };
+        if controller.handle_window_close(hwnd.0 as isize) {
+            return windows::Win32::Foundation::LRESULT(0);
+        }
+    }
+    // SAFETY: forwards unhandled messages to the next subclass/window proc.
+    unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+/// Runs the Rustmote Windows desktop app: unified Host + Viewer UI, Win32
+/// input bridge, tray icon, 8 ms input pump and the `nsh` message loop.
+#[cfg(target_os = "windows")]
+fn run_gui() -> std::process::ExitCode {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use rustmote_ui_nsh::win_ime_bridge::{BridgeState, RemoteInputBridge};
+    use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+    };
+
+    // SAFETY: process setup before any window exists (per-monitor DPI and OLE
+    // apartment for clipboard/drag-drop, matching `nsh-platform-windows`).
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = OleInitialize(None);
+    }
+
+    // Remote capture stays inactive until a viewer session connects.
+    let bridge = BridgeState::new(false);
+    let controller = match rustmote_ui_nsh::init_desktop(bridge.clone()) {
+        Ok(controller) => controller,
+        Err(err) => {
+            eprintln!("Rustmote init failed: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+
+    let options = nsh_platform_windows::AppOptions {
+        title: "Rustmote".to_owned(),
+        app_id: "dev.rustmote.desktop".to_owned(),
+        size: (1440, 900),
+        notifications: true,
+        ..Default::default()
+    };
+    let view = match nsh_platform_windows::AppView::new(None, options) {
+        Ok(view) => view,
+        Err(err) => {
+            eprintln!("Rustmote window failed: {err}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    view.load(nsh_platform_windows::App::Rust(
+        nsh_platform_windows::Root::of::<rustmote_ui_nsh::App>(),
+    ));
+    rustmote_ui_nsh::set_main_hwnd(view.hwnd().0 as isize);
+    let input_bridge = match RemoteInputBridge::attach(view.hwnd(), bridge.clone()) {
+        Ok(bridge) => bridge,
+        Err(err) => {
+            eprintln!("Rustmote input bridge failed: {err}");
+            view.stop();
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let close_guard = TrayCloseGuard::attach(view.hwnd(), controller.clone());
+    view.show();
+
+    // 8 ms input pump: drains EVKey/IMM32/raw keys/pointer events from the
+    // subclass and forwards coalesced InputBatch/control updates.
+    let pump_stop = Arc::new(AtomicBool::new(false));
+    let pump = {
+        let pump_stop = pump_stop.clone();
+        let pump_bridge = bridge.clone();
+        let pump_controller = controller.clone();
+        std::thread::Builder::new()
+            .name("rustmote-input-pump".to_owned())
+            .spawn(move || {
+                while !pump_stop.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(8));
+                    let events = pump_bridge.drain_events();
+                    if !events.is_empty() {
+                        pump_controller.pump_input(&events);
+                    }
+                    pump_controller.tick();
+                }
+            })
+    };
+
+    let mut msg = MSG::default();
+    // SAFETY: standard Win32 message loop for the main UI thread.
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    pump_stop.store(true, Ordering::Release);
+    controller.shutdown();
+    view.stop();
+    if let Ok(pump) = pump {
+        let _ = pump.join();
+    }
+    drop(close_guard);
+    drop(input_bridge);
+    drop(view);
+    // SAFETY: pairs the OleInitialize above.
+    unsafe {
+        OleUninitialize();
+    }
     std::process::ExitCode::SUCCESS
 }
 
@@ -69,7 +239,9 @@ fn run_windows_spike() -> std::process::ExitCode {
     use rustmote_core::{
         DecodedFrame, FrameMeta, FrameRotation, MonitorId, NativeFrameHandle, VideoSink,
     };
-    use rustmote_ui_nsh::gpu_spike::{D3d11SharedProducer, FRAME_HEIGHT, FRAME_WIDTH, NshVideoSink};
+    use rustmote_ui_nsh::gpu_spike::{
+        D3d11SharedProducer, FRAME_HEIGHT, FRAME_WIDTH, NshVideoSink,
+    };
     use rustmote_ui_nsh::win_ime_bridge::run_gate_b_probe;
     use windows::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
@@ -108,7 +280,7 @@ fn run_windows_spike() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    view.load(App::Rust(Root::of::<rustmote_ui_nsh::App>()));
+    view.load(App::Rust(Root::of::<rustmote_ui_nsh::SpikeApp>()));
     view.show();
 
     let pump_messages = || {
@@ -205,32 +377,67 @@ fn run_windows_spike() -> std::process::ExitCode {
 
     println!("=== WINDOWS PHASE 0 SPIKE RESULTS ===");
     println!("[Gate A — nsh-gpu 1080p60 Zero-Copy]");
-    println!("  D3D11 Adapter:       {} (LUID={:?})", metrics.d3d11_adapter, metrics.d3d11_luid);
-    println!("  D3D12 nsh-gpu LUID:  {:?} (match={})", metrics.d3d12_luid, metrics.adapter_luid_match);
-    println!("  Zero-copy imported:  {} (err={:?})", metrics.zero_copy_imported, metrics.zero_copy_error);
-    println!("  Surface size:        {}x{}", metrics.last_surface_dims.0, metrics.last_surface_dims.1);
-    println!("  Frames submitted:    {target_frames} | rendered: {} | on_gpu_done: {gpu_done}", metrics.frames_rendered);
-    println!("  Effective FPS:       {achieved_fps:.1} fps over {:.2}s", wall_us as f64 / 1_000_000.0);
-    println!("  Encode time (ms):    p50={p50_encode_ms:.3}  p95={p95_encode_ms:.3}  p99={p99_encode_ms:.3}");
+    println!(
+        "  D3D11 Adapter:       {} (LUID={:?})",
+        metrics.d3d11_adapter, metrics.d3d11_luid
+    );
+    println!(
+        "  D3D12 nsh-gpu LUID:  {:?} (match={})",
+        metrics.d3d12_luid, metrics.adapter_luid_match
+    );
+    println!(
+        "  Zero-copy imported:  {} (err={:?})",
+        metrics.zero_copy_imported, metrics.zero_copy_error
+    );
+    println!(
+        "  Surface size:        {}x{}",
+        metrics.last_surface_dims.0, metrics.last_surface_dims.1
+    );
+    println!(
+        "  Frames submitted:    {target_frames} | rendered: {} | on_gpu_done: {gpu_done}",
+        metrics.frames_rendered
+    );
+    println!(
+        "  Effective FPS:       {achieved_fps:.1} fps over {:.2}s",
+        wall_us as f64 / 1_000_000.0
+    );
+    println!(
+        "  Encode time (ms):    p50={p50_encode_ms:.3}  p95={p95_encode_ms:.3}  p99={p99_encode_ms:.3}"
+    );
     println!("  Frame interval (ms): p50={p50_interval_ms:.2}  p99={p99_interval_ms:.2}");
-    println!("  Process CPU usage:   {cpu_pct_total:.2}% total ({cpu_pct_single_core:.2}% of 1 core across {logical_cpus:.0} threads)");
+    println!(
+        "  Process CPU usage:   {cpu_pct_total:.2}% total ({cpu_pct_single_core:.2}% of 1 core across {logical_cpus:.0} threads)"
+    );
 
     println!("[Gate B — Windows EVKey + IMM32 + Raw Shortcuts]");
-    println!("  Unmodified gpu_view: drops WM_CHAR/WM_IME_* (verified in nsh-platform-windows text_input.rs:2749,3334)");
+    println!(
+        "  Unmodified gpu_view: drops WM_CHAR/WM_IME_* (verified in nsh-platform-windows text_input.rs:2749,3334)"
+    );
     println!("  With SetWindowSubclass bridge on AppView::hwnd():");
-    println!("    EVKey reconstructed: \"{}\" (exact_match={})", gate_b.evkey_reconstructed, gate_b.evkey_exact_match);
-    println!("    IMM32 messages seen: {} (WM_IME_SETCONTEXT/START/COMPOSITION/END)", gate_b.imm32_messages_intercepted);
-    println!("    Shortcuts captured:  {:?} (all_pass={})", gate_b.raw_shortcuts_captured, gate_b.all_shortcuts_captured);
+    println!(
+        "    EVKey reconstructed: \"{}\" (exact_match={})",
+        gate_b.evkey_reconstructed, gate_b.evkey_exact_match
+    );
+    println!(
+        "    IMM32 messages seen: {} (WM_IME_SETCONTEXT/START/COMPOSITION/END)",
+        gate_b.imm32_messages_intercepted
+    );
+    println!(
+        "    Shortcuts captured:  {:?} (all_pass={})",
+        gate_b.raw_shortcuts_captured, gate_b.all_shortcuts_captured
+    );
 
     let gate_a_pass = metrics.zero_copy_imported
         && metrics.adapter_luid_match
         && metrics.frames_rendered >= 120
         && p99_encode_ms < 16.7
         && cpu_pct_total < 5.0;
-    let gate_b_pass =
-        gate_b.evkey_exact_match && gate_b.imm32_messages_intercepted == 4 && gate_b.all_shortcuts_captured;
+    let gate_b_pass = gate_b.evkey_exact_match
+        && gate_b.imm32_messages_intercepted == 4
+        && gate_b.all_shortcuts_captured;
 
-    println!("=== VERDICT: Gate A={} | Gate B={} ===",
+    println!(
+        "=== VERDICT: Gate A={} | Gate B={} ===",
         if gate_a_pass { "PASS" } else { "FAIL" },
         if gate_b_pass { "PASS" } else { "FAIL" }
     );

@@ -5,13 +5,16 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU8, Ordering},
 };
 
-use rustmote_core::{ImeCompositionState, ImeEvent, InputEvent, Modifiers};
+use rustmote_core::{
+    ImeCompositionState, ImeEvent, InputEvent, Modifiers, MonitorId, PointerButton,
+};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
     UI::{
+        HiDpi::GetDpiForWindow,
         Input::{
             Ime::{
                 GCS_COMPSTR, GCS_RESULTSTR, IME_COMPOSITION_STRING, ISC_SHOWUICOMPOSITIONWINDOW,
@@ -24,8 +27,11 @@ use windows::Win32::{
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            SendMessageW, WM_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT,
-            WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            GetClientRect, GetCursorPos, SendMessageW, WM_CHAR, WM_IME_COMPOSITION,
+            WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+            WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
+            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
+            WM_SYSKEYUP,
         },
     },
 };
@@ -37,6 +43,16 @@ pub struct BridgeState {
     pub active: AtomicBool,
     pub events: Mutex<Vec<InputEvent>>,
     pub ime_messages_seen: Mutex<Vec<u32>>,
+    /// Raw Scancode mode: every key becomes a `RawKey` (USB HID usage after
+    /// routing) and text/IME messages are suppressed.
+    pub raw_scancode: AtomicBool,
+    /// Mouse capture inside the remote viewport (sidebar/header stay local).
+    pub pointer_capture: AtomicBool,
+    /// Wire monitor id used for normalized pointer coordinates.
+    pub active_monitor: AtomicU8,
+    /// Source video dimensions used to map pointer coordinates into the
+    /// letterboxed video rect; `(0, 0)` means no active video.
+    pub video_size: Mutex<(u32, u32)>,
     surrogate: Mutex<u16>,
     /// Optional test override for modifier keys when running automated Win32 message probes
     /// without mutating global desktop keyboard state.
@@ -50,9 +66,43 @@ impl BridgeState {
             active: AtomicBool::new(active),
             events: Mutex::new(Vec::new()),
             ime_messages_seen: Mutex::new(Vec::new()),
+            raw_scancode: AtomicBool::new(false),
+            pointer_capture: AtomicBool::new(false),
+            active_monitor: AtomicU8::new(0),
+            video_size: Mutex::new((0, 0)),
             surrogate: Mutex::new(0),
             override_modifiers: Mutex::new(None),
         })
+    }
+
+    /// Drain captured events since the last call (used by the input pump).
+    pub fn drain_events(&self) -> Vec<InputEvent> {
+        let mut guard = self.events.lock().unwrap_or_else(|p| p.into_inner());
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn set_raw_scancode(&self, enabled: bool) {
+        self.raw_scancode.store(enabled, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn raw_scancode_enabled(&self) -> bool {
+        self.raw_scancode.load(Ordering::Acquire)
+    }
+
+    /// Update the active video's source dimensions after a decoded frame,
+    /// preserving the current capture flag and monitor id.
+    pub fn update_video_size(&self, size: (u32, u32)) {
+        *self.video_size.lock().unwrap_or_else(|p| p.into_inner()) = size;
+    }
+
+    /// Configure viewport mouse capture: `enabled` gates capture; pointer
+    /// coordinates are mapped to `monitor_id` inside the letterboxed
+    /// `video_size` (source pixels, swapped for 90/270 rotation by the caller).
+    pub fn set_pointer_capture(&self, enabled: bool, monitor_id: u8, video_size: (u32, u32)) {
+        self.active_monitor.store(monitor_id, Ordering::Release);
+        *self.video_size.lock().unwrap_or_else(|p| p.into_inner()) = video_size;
+        self.pointer_capture.store(enabled, Ordering::Release);
     }
 
     fn current_modifiers(&self) -> Modifiers {
@@ -94,7 +144,12 @@ impl RemoteInputBridge {
         let raw_ptr = Arc::into_raw(Arc::clone(&state));
         // SAFETY: `raw_ptr` remains valid until `Drop` removes the subclass and reclaims the Arc.
         let ok = unsafe {
-            SetWindowSubclass(hwnd, Some(remote_subclass_proc), SUBCLASS_ID, raw_ptr as usize)
+            SetWindowSubclass(
+                hwnd,
+                Some(remote_subclass_proc),
+                SUBCLASS_ID,
+                raw_ptr as usize,
+            )
         };
         if !ok.as_bool() {
             // SAFETY: reclaim ref on failure.
@@ -143,12 +198,8 @@ unsafe fn read_imm_string(hwnd: HWND, flag: IME_COMPOSITION_STRING) -> Option<St
         let bytes = ImmGetCompositionStringW(himc, flag, None, 0);
         let result = if bytes > 0 {
             let mut buf = vec![0u16; (bytes as usize) / 2];
-            let read = ImmGetCompositionStringW(
-                himc,
-                flag,
-                Some(buf.as_mut_ptr().cast()),
-                bytes as u32,
-            );
+            let read =
+                ImmGetCompositionStringW(himc, flag, Some(buf.as_mut_ptr().cast()), bytes as u32);
             if read > 0 {
                 let len = (read as usize) / 2;
                 Some(String::from_utf16_lossy(&buf[..len]))
@@ -161,6 +212,101 @@ unsafe fn read_imm_string(hwnd: HWND, flag: IME_COMPOSITION_STRING) -> Option<St
         let _ = ImmReleaseContext(hwnd, himc);
         result
     }
+}
+
+/// Map a client-area point to normalized video coordinates inside the remote
+/// viewport (right of the sidebar, below the header, letterboxed to the
+/// source video aspect). Returns `None` when the pointer is outside the
+/// viewport or no video is active.
+fn pointer_video_point(
+    hwnd: HWND,
+    client_x: i32,
+    client_y: i32,
+    state: &BridgeState,
+) -> Option<(f32, f32)> {
+    let (src_w, src_h) = *state.video_size.lock().unwrap_or_else(|p| p.into_inner());
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    // SAFETY: valid window handle and out pointer.
+    if unsafe { GetClientRect(hwnd, &mut rect) }.is_err() {
+        return None;
+    }
+    let client_w = (rect.right - rect.left).max(0) as f32;
+    let client_h = (rect.bottom - rect.top).max(0) as f32;
+    // SAFETY: valid window handle; returns 0 on failure.
+    let raw_dpi = unsafe { GetDpiForWindow(hwnd) };
+    let dpi = if raw_dpi == 0 { 96.0 } else { raw_dpi as f32 };
+    crate::input_capture::normalize_viewport_point(
+        client_w,
+        client_h,
+        dpi,
+        client_x as f32,
+        client_y as f32,
+        src_w,
+        src_h,
+    )
+}
+
+fn pointer_client_point(hwnd: HWND, msg: u32, lparam: LPARAM) -> Option<(i32, i32)> {
+    if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+        let mut pt = windows::Win32::Foundation::POINT::default();
+        // SAFETY: valid out pointer; converts screen to client coordinates.
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+        }
+        Some((pt.x, pt.y))
+    } else {
+        let x = (lparam.0 & 0xFFFF) as u16 as i16 as i32;
+        let y = ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+        Some((x, y))
+    }
+}
+
+fn handle_pointer_message(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    state: &BridgeState,
+) -> bool {
+    let Some((x, y)) = pointer_client_point(hwnd, msg, lparam) else {
+        return false;
+    };
+    let Some((u, v)) = pointer_video_point(hwnd, x, y, state) else {
+        return false;
+    };
+    let monitor_id = MonitorId(u32::from(state.active_monitor.load(Ordering::Acquire)));
+    let move_event = InputEvent::PointerMoveNormalized { monitor_id, u, v };
+    match msg {
+        WM_MOUSEMOVE => state.push(move_event),
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
+        | WM_MBUTTONUP => {
+            // Flush a move first so the click lands at its exact position.
+            state.push(move_event);
+            let button = match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => PointerButton::Left,
+                WM_RBUTTONDOWN | WM_RBUTTONUP => PointerButton::Right,
+                _ => PointerButton::Middle,
+            };
+            let pressed = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
+            state.push(InputEvent::PointerButton { button, pressed });
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
+            let notches = delta as f32 / 120.0;
+            let (dx, dy) = if msg == WM_MOUSEHWHEEL {
+                (notches, 0.0)
+            } else {
+                (0.0, notches)
+            };
+            state.push(InputEvent::Scroll { dx, dy });
+        }
+        _ => return false,
+    }
+    true
 }
 
 unsafe extern "system" fn remote_subclass_proc(
@@ -181,8 +327,22 @@ unsafe extern "system" fn remote_subclass_proc(
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
             let pressed = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
             let vk = wparam.0 as u16;
-            let scancode = ((lparam.0 as usize >> 16) & 0xFF) as u32;
+            let base_scan = ((lparam.0 as usize >> 16) & 0xFF) as u32;
+            // Bit 24 of lparam marks E0-prefixed keys (arrows, right modifiers,
+            // Insert/Delete/Home/End/PageUp/PageDown); keep it above the 8-bit
+            // Set-1 code so the HID mapper can tell both variants apart.
+            let extended = ((lparam.0 as usize >> 24) & 1) != 0;
+            let scancode = base_scan | if extended { 0x100 } else { 0 };
             let modifiers = state.current_modifiers();
+
+            if state.raw_scancode_enabled() {
+                state.push(InputEvent::RawKey {
+                    scancode,
+                    pressed,
+                    modifiers,
+                });
+                return LRESULT(0);
+            }
 
             if pressed && vk == VK_BACK.0 && !modifiers.any_shortcut() {
                 state.push(InputEvent::Ime(ImeEvent::DeleteBackward { count: 1 }));
@@ -203,7 +363,18 @@ unsafe extern "system" fn remote_subclass_proc(
             // Suppress Alt+key system menu beep while remote viewport has focus.
             return LRESULT(0);
         }
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+        | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            if state.pointer_capture.load(Ordering::Acquire)
+                && handle_pointer_message(hwnd, msg, wparam, lparam, state)
+            {
+                return LRESULT(0);
+            }
+        }
         WM_CHAR => {
+            if state.raw_scancode_enabled() {
+                return LRESULT(0);
+            }
             let unit = wparam.0 as u16;
             if (0xD800..0xDC00).contains(&unit) {
                 if let Ok(mut s) = state.surrogate.lock() {
@@ -212,7 +383,11 @@ unsafe extern "system" fn remote_subclass_proc(
                 return LRESULT(0);
             }
             let text = if (0xDC00..0xE000).contains(&unit) {
-                let high = state.surrogate.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or(0);
+                let high = state
+                    .surrogate
+                    .lock()
+                    .map(|mut s| std::mem::take(&mut *s))
+                    .unwrap_or(0);
                 String::from_utf16_lossy(&[high, unit])
             } else {
                 String::from_utf16_lossy(&[unit])
@@ -237,6 +412,9 @@ unsafe extern "system" fn remote_subclass_proc(
             return LRESULT(0);
         }
         WM_IME_COMPOSITION => {
+            if state.raw_scancode_enabled() {
+                return LRESULT(0);
+            }
             if let Ok(mut seen) = state.ime_messages_seen.lock() {
                 seen.push(msg);
             }
@@ -255,6 +433,9 @@ unsafe extern "system" fn remote_subclass_proc(
             return LRESULT(0);
         }
         WM_IME_ENDCOMPOSITION => {
+            if state.raw_scancode_enabled() {
+                return LRESULT(0);
+            }
             if let Ok(mut seen) = state.ime_messages_seen.lock() {
                 seen.push(msg);
             }
@@ -326,14 +507,24 @@ pub fn run_gate_b_probe(hwnd: HWND) -> Result<GateBReport, &'static str> {
             Some(WPARAM(1)),
             Some(LPARAM(ISC_SHOWUICOMPOSITIONWINDOW as isize)),
         );
-        SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, Some(WPARAM(0)), Some(LPARAM(0)));
+        SendMessageW(
+            hwnd,
+            WM_IME_STARTCOMPOSITION,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        );
         SendMessageW(
             hwnd,
             WM_IME_COMPOSITION,
             Some(WPARAM(0)),
             Some(LPARAM((GCS_COMPSTR.0 | GCS_RESULTSTR.0) as isize)),
         );
-        SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, Some(WPARAM(0)), Some(LPARAM(0)));
+        SendMessageW(
+            hwnd,
+            WM_IME_ENDCOMPOSITION,
+            Some(WPARAM(0)),
+            Some(LPARAM(0)),
+        );
     }
 
     // 3. Simulate simultaneous raw shortcuts without disturbing EVKey text stream.
@@ -377,14 +568,19 @@ pub fn run_gate_b_probe(hwnd: HWND) -> Result<GateBReport, &'static str> {
         let lparam = ((scancode as usize) << 16) | 1;
         // SAFETY: live keydown dispatched through the subclassed AppView HWND.
         unsafe {
-            SendMessageW(hwnd, msg, Some(WPARAM(vk as usize)), Some(LPARAM(lparam as isize)));
+            SendMessageW(
+                hwnd,
+                msg,
+                Some(WPARAM(vk as usize)),
+                Some(LPARAM(lparam as isize)),
+            );
         }
     }
     *state.override_modifiers.lock().expect("lock") = None;
 
     let mut ime_state = ImeCompositionState::default();
     let mut captured_shortcuts = Vec::new();
-    for ev in state.events.lock().expect("lock").iter() {
+    for ev in state.drain_events().iter() {
         match ev {
             InputEvent::Ime(ime) => ime_state.apply(ime),
             InputEvent::RawKey {
@@ -410,8 +606,8 @@ pub fn run_gate_b_probe(hwnd: HWND) -> Result<GateBReport, &'static str> {
     let evkey_reconstructed = ime_state.committed().to_string();
     let evkey_exact_match = evkey_reconstructed == expected;
     let imm32_messages_intercepted = state.ime_messages_seen.lock().expect("lock").len();
-    let all_shortcuts_captured = captured_shortcuts
-        == vec!["Ctrl+C", "Alt+F4", "Win+D", "Esc", "ArrowUp"];
+    let all_shortcuts_captured =
+        captured_shortcuts == vec!["Ctrl+C", "Alt+F4", "Win+D", "Esc", "ArrowUp"];
 
     Ok(GateBReport {
         evkey_reconstructed,
