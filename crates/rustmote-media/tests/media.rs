@@ -498,6 +498,7 @@ fn reassembler_handles_out_of_order_and_duplicates() {
     assert_eq!(frame.monitor_id, 3);
     assert_eq!(frame.capture_ts_us, 999);
     assert!(!frame.is_keyframe());
+    assert!(frame.flags.is_end_of_frame());
     assert_eq!(frame.data, au);
     assert_eq!(reassembler.last_good_frame_id(), Some(21));
 
@@ -822,13 +823,24 @@ fn six_hundred_frame_stream_survives_five_percent_loss_with_fec_and_no_pli() {
                     "frame {} emitted twice",
                     frame.frame_id
                 );
-                assert_eq!(frame.frame_id, frame_idx);
+                // Held out-of-order frames may drain while a later frame is
+                // being pushed, so validate against the frame's own id.
+                let expected_is_idr = frame.frame_id % 10 == 0;
+                let expected_au = if expected_is_idr {
+                    idr_au_with_sps_pps(60 * 1024, frame.frame_id as u8)
+                } else {
+                    p_au(2048, frame.frame_id as u8)
+                };
                 assert_eq!(frame.stream_gen, 3);
                 assert_eq!(frame.monitor_id, 1);
-                assert_eq!(frame.is_keyframe(), is_idr);
-                assert_eq!(frame.data, au, "frame {frame_idx} bytes must match exactly");
+                assert_eq!(frame.is_keyframe(), expected_is_idr);
+                assert_eq!(
+                    frame.data, expected_au,
+                    "frame {} bytes must match exactly",
+                    frame.frame_id
+                );
                 delivered += 1;
-                if is_idr {
+                if expected_is_idr {
                     idr_delivered += 1;
                 }
             }
@@ -848,12 +860,13 @@ fn six_hundred_frame_stream_survives_five_percent_loss_with_fec_and_no_pli() {
         idr_delivered, 60,
         "all 60 IDR keyframes must be recovered by FEC without PLI stalls"
     );
-    assert_eq!(
-        delivered + p_lost_frames,
-        600,
-        "every frame is either delivered or a lost non-keyframe P frame"
-    );
+    // In-order gating means a lost P frame plus P frames depending on it may be
+    // dropped until the next IDR; every IDR still arrives and recovery stays bounded.
     assert!(p_lost_frames > 0, "P frames carry no FEC, so some are lost");
+    assert!(
+        delivered >= 540 && delivered <= 600,
+        "expected bounded P-frame loss with all IDRs delivered, got {delivered}"
+    );
     assert_eq!(flushes, 0);
     assert_eq!(reassembler.pending_frames(), 0);
     // Lost P frames are superseded by the next keyframe within max_frame_age,
@@ -1079,4 +1092,337 @@ fn encoded_datagram_header_decodes_identically_through_proto() {
         assert_eq!(parsed.header, dg.header);
         assert_eq!(parsed.payload, dg.payload);
     }
+}
+
+#[test]
+fn assembled_flags_are_order_independent_and_include_end_of_frame() {
+    let mut packetizer = VideoPacketizer::new();
+    packetizer.set_fec_mode(FecMode::Disabled);
+    let au = p_au(5000, 12);
+    let dgs = packetizer.packetize_access_unit(&au, 0, 0, 30, 42).unwrap();
+    assert!(dgs.len() >= 4);
+
+    let base = Instant::now();
+    let mut forward = FrameReassembler::new(ReassemblerConfig::wan());
+    let mut forward_flags = None;
+    for dg in &dgs {
+        let out = forward.push(
+            Datagram::parse(dg.encode().unwrap()).unwrap(),
+            base + Duration::from_millis(1),
+        );
+        if let Some(frame) = out.frame {
+            forward_flags = Some(frame.flags);
+        }
+    }
+    let mut reversed = FrameReassembler::new(ReassemblerConfig::wan());
+    let mut reversed_flags = None;
+    let mut reversed_frame = None;
+    for dg in dgs.iter().rev() {
+        let out = reversed.push(
+            Datagram::parse(dg.encode().unwrap()).unwrap(),
+            base + Duration::from_millis(1),
+        );
+        if let Some(frame) = out.frame {
+            reversed_flags = Some(frame.flags);
+            reversed_frame = Some(frame);
+        }
+    }
+    let forward_flags = forward_flags.expect("forward frame");
+    let reversed_flags = reversed_flags.expect("reversed frame");
+    assert_eq!(forward_flags, reversed_flags);
+    assert!(forward_flags.is_end_of_frame());
+    assert!(!forward_flags.is_idr());
+    assert_eq!(reversed_frame.unwrap().data, au);
+}
+
+#[test]
+fn out_of_order_p_frame_is_held_until_earlier_inflight_frame_emits() {
+    let mut packetizer = VideoPacketizer::new();
+    packetizer.set_fec_mode(FecMode::Disabled);
+    let frame_n = p_au(9000, 1);
+    let frame_n1 = p_au(600, 2);
+    let dgs_n = packetizer
+        .packetize_access_unit(&frame_n, 1, 0, 40, 100)
+        .unwrap();
+    let dgs_n1 = packetizer
+        .packetize_access_unit(&frame_n1, 1, 0, 41, 116)
+        .unwrap();
+    assert!(dgs_n.len() > 2);
+    assert_eq!(dgs_n1.len(), 1);
+
+    let mut reassembler = FrameReassembler::new(ReassemblerConfig::wan());
+    let base = Instant::now();
+
+    // Start frame N (in-flight) by delivering only its first chunk.
+    let first = reassembler.push(
+        Datagram::parse(dgs_n[0].encode().unwrap()).unwrap(),
+        base,
+    );
+    assert!(first.frame.is_none());
+
+    // Frame N+1 completes before N: must be held, not emitted out of order.
+    let n1_out = reassembler.push(
+        Datagram::parse(dgs_n1[0].encode().unwrap()).unwrap(),
+        base + Duration::from_millis(2),
+    );
+    assert!(
+        n1_out.frame.is_none(),
+        "N+1 must not be emitted ahead of in-flight N"
+    );
+    assert!(n1_out.dropped.is_none());
+    assert!(n1_out.pli.is_none());
+    assert_eq!(reassembler.pending_frames(), 2);
+
+    // Remaining chunks of N complete it: N emits first, N+1 stays queued.
+    let mut n_frame = None;
+    for dg in &dgs_n[1..] {
+        let out = reassembler.push(
+            Datagram::parse(dg.encode().unwrap()).unwrap(),
+            base + Duration::from_millis(4),
+        );
+        assert!(out.dropped.is_none(), "unexpected drop: {:?}", out.dropped);
+        if let Some(frame) = out.frame {
+            assert!(n_frame.is_none(), "emitted twice");
+            n_frame = Some(frame);
+        }
+    }
+    let n_frame = n_frame.expect("earlier frame N must emit");
+    assert_eq!(n_frame.frame_id, 40);
+    assert_eq!(n_frame.data, frame_n);
+    assert_eq!(reassembler.pending_frames(), 1);
+
+    // Next poll drains the in-order N+1 frame without any stale drop or PLI.
+    let drained = reassembler.poll(base + Duration::from_millis(10));
+    assert!(drained.pli.is_none());
+    assert!(drained.dropped.is_none());
+    let n1_frame = drained.frame.expect("held N+1 must emit after N");
+    assert_eq!(n1_frame.frame_id, 41);
+    assert_eq!(n1_frame.data, frame_n1);
+    assert_eq!(reassembler.pending_frames(), 0);
+}
+
+#[test]
+fn duplicate_video_chunk_is_ignored_without_corrupting_byte_accounting() {
+    let config = ReassemblerConfig {
+        max_frame_bytes: 200,
+        ..ReassemblerConfig::wan()
+    };
+    let mut reassembler = FrameReassembler::new(config);
+    let base = Instant::now();
+
+    let make = |chunk_idx: u16, chunk_count: u16, flags: DatagramFlags, payload: Vec<u8>| {
+        let header = DatagramHeader {
+            kind: DatagramKind::VideoChunk,
+            monitor_id: 0,
+            flags,
+            stream_gen: 0,
+            frame_id: 5,
+            chunk_idx,
+            chunk_count,
+            capture_ts_us: 1,
+        };
+        Datagram::parse(Datagram::encode(&header, &payload).unwrap()).unwrap()
+    };
+
+    let first = make(0, 2, DatagramFlags::EMPTY, vec![0xAA; 100]);
+    let out = reassembler.push(first, base);
+    assert!(out.dropped.is_none());
+
+    // Duplicate chunk 0 with a larger payload: must be ignored BEFORE the
+    // max_frame_bytes check (old code wrongly raised FrameTooLarge or desynced).
+    let duplicate = make(0, 2, DatagramFlags::EMPTY, vec![0xBB; 150]);
+    let out = reassembler.push(duplicate, base + Duration::from_millis(1));
+    assert!(
+        out.dropped.is_none(),
+        "duplicate chunk must not fail accounting: {:?}",
+        out.dropped
+    );
+
+    let last = make(1, 2, DatagramFlags::END_OF_FRAME, vec![0xCC; 100]);
+    let out = reassembler.push(last, base + Duration::from_millis(2));
+    assert!(out.dropped.is_none(), "unexpected drop: {:?}", out.dropped);
+    let frame = out.frame.expect("frame must assemble");
+    let mut expected = vec![0xAA; 100];
+    expected.extend_from_slice(&[0xCC; 100]);
+    assert_eq!(frame.data, expected);
+    assert!(frame.flags.is_end_of_frame());
+}
+
+#[test]
+fn fec_parity_bytes_are_bounded_by_max_frame_bytes_and_recovery_workspace() {
+    let base = Instant::now();
+    let make_video_chunk = |frame_id: u32, idx: u16, count: u16, payload: Vec<u8>| {
+        let header = DatagramHeader {
+            kind: DatagramKind::VideoChunk,
+            monitor_id: 0,
+            flags: DatagramFlags::EMPTY,
+            stream_gen: 0,
+            frame_id,
+            chunk_idx: idx,
+            chunk_count: count,
+            capture_ts_us: 1,
+        };
+        Datagram::parse(Datagram::encode(&header, &payload).unwrap()).unwrap()
+    };
+    let make_fec = |frame_id: u32, idx: u16, total: u16, meta: FecMeta, shard: Vec<u8>| {
+        let mut payload = meta.encode().to_vec();
+        payload.extend_from_slice(&shard);
+        let header = DatagramHeader {
+            kind: DatagramKind::VideoFec,
+            monitor_id: 0,
+            flags: DatagramFlags::IDR,
+            stream_gen: 0,
+            frame_id,
+            chunk_idx: idx,
+            chunk_count: total,
+            capture_ts_us: 1,
+        };
+        Datagram::parse(Datagram::encode(&header, &payload).unwrap()).unwrap()
+    };
+
+    // Part A: many parity shards must count toward pending.bytes / max_frame_bytes.
+    let mut reassembler = FrameReassembler::new(ReassemblerConfig {
+        max_frame_bytes: 5000,
+        ..ReassemblerConfig::wan()
+    });
+    let meta_a = FecMeta {
+        frame_len: 5000,
+        data_count: MAX_FEC_DATA_SHARDS as u16,
+        parity_count: 55,
+    };
+    let total_a = MAX_FEC_DATA_SHARDS as u16 + 55;
+    assert_eq!(meta_a.encode().len(), FEC_META_LEN);
+    let out = reassembler.push(
+        make_video_chunk(
+            60,
+            0,
+            MAX_FEC_DATA_SHARDS as u16,
+            vec![0x11; 1000],
+        ),
+        base,
+    );
+    assert!(out.dropped.is_none());
+    // 1000 data + 4 * 1000 parity = 5000 bytes (at the cap, accepted).
+    for parity_idx in 0..4u16 {
+        let out = reassembler.push(
+            make_fec(60, parity_idx, total_a, meta_a, vec![0x22; 1000]),
+            base + Duration::from_millis(1),
+        );
+        assert!(out.dropped.is_none(), "unexpected drop: {:?}", out.dropped);
+    }
+    assert_eq!(reassembler.pending_frames(), 1);
+    // 5th parity shard would push buffered bytes to 6000 > 5000: hard drop.
+    let out = reassembler.push(
+        make_fec(60, 4, total_a, meta_a, vec![0x22; 1000]),
+        base + Duration::from_millis(2),
+    );
+    assert_eq!(out.dropped, Some(DropReason::FrameTooLarge));
+    assert!(out.frame.is_none());
+    assert_eq!(reassembler.pending_frames(), 0);
+
+    // Part B: recovery allocation workspace ((data+parity) * shard_len) is
+    // bounded by max_frame_bytes before allocating padded shards.
+    let mut reassembler = FrameReassembler::new(ReassemblerConfig {
+        max_frame_bytes: 5200,
+        ..ReassemblerConfig::wan()
+    });
+    let meta_b = FecMeta {
+        frame_len: 5000,
+        data_count: 10,
+        parity_count: 1,
+    };
+    for idx in 0..10u16 {
+        if idx == 5 {
+            continue; // one missing data shard to trigger FEC recovery
+        }
+        let out = reassembler.push(
+            make_video_chunk(61, idx, 10, vec![0x33; 500]),
+            base,
+        );
+        assert!(out.dropped.is_none());
+    }
+    // 4500 data + 500 parity = 5000 <= 5200 accounting passes, but the padded
+    // 11-shard recovery workspace (5500 bytes) exceeds the cap.
+    let out = reassembler.push(
+        make_fec(61, 0, 11, meta_b, vec![0x44; 500]),
+        base + Duration::from_millis(1),
+    );
+    assert_eq!(out.dropped, Some(DropReason::FrameTooLarge));
+    assert!(out.frame.is_none());
+    assert_eq!(reassembler.pending_frames(), 0);
+}
+
+#[test]
+fn partial_in_band_sps_pps_is_not_treated_as_complete_and_cache_fills_missing_pps() {
+    let mut packetizer = VideoPacketizer::new();
+    packetizer.set_fec_mode(FecMode::Disabled);
+    // Warm cache with a full in-band SPS+PPS IDR.
+    let full = idr_au_with_sps_pps(2048, 1);
+    packetizer
+        .packetize_access_unit(&full, 0, 0, 1, 10)
+        .unwrap();
+    assert!(packetizer.sps_pps_cache().is_complete());
+
+    // Next IDR carries SPS + IDR slice but omits PPS.
+    let sps = sps_nal();
+    let idr = idr_nal(2048, 2);
+    let partial = join_annex_b([sps.as_slice(), idr.as_slice()]);
+    let dgs = packetizer
+        .packetize_access_unit(&partial, 0, 0, 2, 20)
+        .unwrap();
+    assert!(dgs.iter().all(|d| d.header.flags.has_sps_pps()));
+    let frame = reassemble_stream(&dgs, Instant::now())
+        .into_iter()
+        .find_map(|o| o.frame)
+        .expect("frame");
+    let nals = split_annex_b(&frame.data);
+    assert!(nals
+        .iter()
+        .any(|nal| nal_unit_type(nal) == Some(NAL_TYPE_SPS)));
+    assert!(
+        nals.iter()
+            .any(|nal| nal_unit_type(nal) == Some(NAL_TYPE_PPS)),
+        "cached PPS must be prepended when in-band SPS/PPS is partial"
+    );
+
+    // Fresh packetizer with no cache: partial SPS-only IDR must not claim HAS_SPS_PPS.
+    let mut cold = VideoPacketizer::new();
+    cold.set_fec_mode(FecMode::Disabled);
+    let dgs = cold
+        .packetize_access_unit(&partial, 0, 0, 3, 30)
+        .unwrap();
+    assert!(dgs.iter().all(|d| !d.header.flags.has_sps_pps()));
+    let frame = reassemble_stream(&dgs, Instant::now())
+        .into_iter()
+        .find_map(|o| o.frame)
+        .expect("frame");
+    assert_eq!(frame.data, partial);
+}
+
+#[test]
+fn bitrate_controller_large_max_fps_does_not_overflow() {
+    let mut ctl = BitrateController::new(LinkProfile::Lan, 60_000);
+    assert_eq!(ctl.target_fps(), 60_000);
+    let d = ctl.on_feedback(BitrateFeedback {
+        rtt_us: 10_000,
+        loss_ppm: 30_000, // mild congestion
+        queue_delay_us: 0,
+    });
+    assert_eq!(d.target_fps, 45_000);
+
+    let d = ctl.on_feedback(BitrateFeedback {
+        rtt_us: 10_000,
+        loss_ppm: 100_000, // severe congestion
+        queue_delay_us: 0,
+    });
+    assert_eq!(d.target_fps, 30_000);
+
+    for _ in 0..10_000 {
+        ctl.on_feedback(BitrateFeedback {
+            rtt_us: 10_000,
+            loss_ppm: 0,
+            queue_delay_us: 0,
+        });
+    }
+    assert_eq!(ctl.target_fps(), 60_000);
 }

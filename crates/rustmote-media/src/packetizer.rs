@@ -107,9 +107,13 @@ impl VideoPacketizer {
         self.sps_pps.observe(&nals);
 
         let idr = is_keyframe(&nals);
-        let in_band_sps_pps = nals.iter().any(|nal| {
-            matches!(nal_unit_type(nal), Some(NAL_TYPE_SPS) | Some(NAL_TYPE_PPS))
-        });
+        let has_sps = nals
+            .iter()
+            .any(|nal| nal_unit_type(nal) == Some(NAL_TYPE_SPS));
+        let has_pps = nals
+            .iter()
+            .any(|nal| nal_unit_type(nal) == Some(NAL_TYPE_PPS));
+        let in_band_sps_pps = has_sps && has_pps;
 
         let mut flags = if idr {
             DatagramFlags::IDR
@@ -137,31 +141,29 @@ impl VideoPacketizer {
         // FEC parity payloads carry `FEC_META_LEN` extra bytes, so an IDR
         // frame using FEC sizes its data shards 8 bytes smaller to keep the
         // parity datagram within the same MTU budget.
-        let ratio = self.fec_mode.ratio();
-        let plain_count = frame_len.div_ceil(payload_cap);
-        let (cap, parity_count) = if idr && ratio > 0.0 && plain_count <= MAX_FEC_DATA_SHARDS
+        let mut cap = payload_cap;
+        let mut parity_count = 0usize;
+        if idr
             && let Some(fec_cap) = payload_cap
                 .checked_sub(FEC_META_LEN)
                 .filter(|cap| *cap > 0)
         {
             let count = frame_len.div_ceil(fec_cap);
             if count <= MAX_FEC_DATA_SHARDS {
-                let parity = ((count as f32) * ratio).ceil() as usize;
-                let parity = parity.clamp(1, 255 - count);
-                (fec_cap, parity)
-            } else {
-                (payload_cap, 0)
+                let parity = self.fec_mode.parity_count(count);
+                if parity > 0 {
+                    cap = fec_cap;
+                    parity_count = parity;
+                }
             }
-        } else {
-            (payload_cap, 0)
-        };
+        }
         let data_count = frame_len.div_ceil(cap);
         if data_count > u16::MAX as usize {
             return Err(MediaError::FrameTooLarge);
         }
         let chunk_count = u16::try_from(data_count).map_err(|_| MediaError::FrameTooLarge)?;
 
-        let mut datagrams = Vec::with_capacity(data_count * 2);
+        let mut datagrams = Vec::with_capacity(data_count + parity_count);
 
         let mut data_refs: Vec<&[u8]> = Vec::with_capacity(data_count);
         for idx in 0..data_count {

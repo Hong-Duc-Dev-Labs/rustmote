@@ -135,7 +135,8 @@ impl BitrateController {
             let fps = if severe {
                 (self.max_fps / 2).max(self.min_fps)
             } else {
-                (self.max_fps * 3 / 4).max(self.min_fps)
+                ((u32::from(self.max_fps) * 3 / 4).min(u32::from(u16::MAX)) as u16)
+                    .max(self.min_fps)
             };
             self.target_fps = fps.min(self.target_fps).max(self.min_fps);
             return self.decision();

@@ -22,6 +22,8 @@ pub struct ReassemblerConfig {
     pub pli_min_interval: Duration,
     pub max_pending_frames: usize,
     pub max_chunks_per_frame: usize,
+    /// Cap on total buffered bytes per frame (data chunks + FEC parity shards),
+    /// and on shard-storage allocation during FEC recovery.
     pub max_frame_bytes: usize,
 }
 
@@ -119,10 +121,21 @@ struct PendingFrame {
     first_seen: Instant,
     data_count: Option<u16>,
     data: BTreeMap<u16, Bytes>,
+    /// Total buffered bytes across `data` and `parity`.
     bytes: usize,
     end_of_frame: bool,
     fec_meta: Option<FecMeta>,
     parity: BTreeMap<u16, Bytes>,
+}
+
+impl PendingFrame {
+    fn assembled_flags(&self) -> DatagramFlags {
+        let mut flags = self.flags;
+        if self.end_of_frame {
+            flags.insert(DatagramFlags::END_OF_FRAME);
+        }
+        flags
+    }
 }
 
 enum EmitPlan {
@@ -178,10 +191,12 @@ impl FrameReassembler {
         self.pending.len()
     }
 
-    /// Expire stale partial frames and emit a rate-limited PLI if needed.
+    /// Expire stale partial frames, emit a rate-limited PLI if needed, and
+    /// drain the next ready in-order frame.
     pub fn poll(&mut self, now: Instant) -> PushOutcome {
         let mut outcome = PushOutcome::default();
         self.expire(now, &mut outcome);
+        self.try_emit_next_ready(now, &mut outcome);
         outcome
     }
 
@@ -263,7 +278,7 @@ impl FrameReassembler {
                     monitor_id: header.monitor_id,
                     stream_gen: header.stream_gen,
                     frame_id: header.frame_id,
-                    flags: header.flags,
+                    flags: DatagramFlags::EMPTY,
                     capture_ts_us: header.capture_ts_us,
                     first_seen: now,
                     data_count: None,
@@ -300,13 +315,13 @@ impl FrameReassembler {
                             pending.end_of_frame = true;
                         }
                         let payload_len = datagram.payload.len();
-                        if pending.bytes + payload_len > self.config.max_frame_bytes {
+                        if pending.data.contains_key(&header.chunk_idx) {
+                            // Duplicate chunk: keep the first copy and do not
+                            // alter byte accounting or fail near the cap.
+                        } else if pending.bytes + payload_len > self.config.max_frame_bytes {
                             fatal = Some(DropReason::FrameTooLarge);
-                        } else if pending
-                            .data
-                            .insert(header.chunk_idx, datagram.payload)
-                            .is_none()
-                        {
+                        } else {
+                            pending.data.insert(header.chunk_idx, datagram.payload);
                             pending.bytes += payload_len;
                         }
                     }
@@ -336,6 +351,12 @@ impl FrameReassembler {
                             } else if meta.frame_len as usize > self.config.max_frame_bytes {
                                 fatal = Some(DropReason::FrameTooLarge);
                             } else {
+                                if header.flags.is_idr() {
+                                    pending.flags.insert(DatagramFlags::IDR);
+                                }
+                                if header.flags.has_sps_pps() {
+                                    pending.flags.insert(DatagramFlags::HAS_SPS_PPS);
+                                }
                                 pending.data_count = Some(meta.data_count);
                                 pending.fec_meta = Some(meta);
                                 let parity_shard = datagram.payload.slice(FEC_META_LEN..);
@@ -343,7 +364,14 @@ impl FrameReassembler {
                                     fatal = Some(DropReason::InconsistentChunk(
                                         "empty parity shard",
                                     ));
+                                } else if pending.parity.contains_key(&header.chunk_idx) {
+                                    // Duplicate parity shard: keep the first copy.
+                                } else if pending.bytes + parity_shard.len()
+                                    > self.config.max_frame_bytes
+                                {
+                                    fatal = Some(DropReason::FrameTooLarge);
                                 } else {
+                                    pending.bytes += parity_shard.len();
                                     pending.parity.insert(header.chunk_idx, parity_shard);
                                 }
                             }
@@ -370,6 +398,11 @@ impl FrameReassembler {
                 outcome.dropped = Some(reason);
             }
         }
+        // If the current datagram did not emit, an older frame may now be the
+        // oldest ready frame (e.g. after eviction/expiry of a blocker).
+        if outcome.frame.is_none() {
+            self.try_emit_next_ready(now, &mut outcome);
+        }
         outcome
     }
 
@@ -384,6 +417,24 @@ impl FrameReassembler {
         for frame_id in stale {
             if let Some(frame) = self.pending.remove(&frame_id) {
                 self.note_loss(frame.monitor_id, now, outcome);
+            }
+        }
+    }
+
+    /// Attempt to emit the oldest pending frame if it is complete and in order.
+    fn try_emit_next_ready(&mut self, now: Instant, outcome: &mut PushOutcome) {
+        if outcome.frame.is_some() {
+            return;
+        }
+        let Some((&oldest, first)) = self.pending.iter().next() else {
+            return;
+        };
+        let monitor_id = first.monitor_id;
+        if let Err(reason) = self.try_emit(oldest, outcome) {
+            self.pending.remove(&oldest);
+            self.note_loss(monitor_id, now, outcome);
+            if outcome.dropped.is_none() {
+                outcome.dropped = Some(reason);
             }
         }
     }
@@ -412,9 +463,17 @@ impl FrameReassembler {
         let Some(data_count) = pending.data_count else {
             return EmitPlan::Wait;
         };
+        // Gate P-frame emission on in-order frame_id delivery: a completed frame
+        // must not jump ahead of an older in-flight frame (H.264 reference order).
+        let blocked_by_older =
+            !pending.flags.is_idr() && self.pending.range(..frame_id).next().is_some();
         let n = data_count as usize;
         if pending.data.len() == n && pending.end_of_frame {
-            return EmitPlan::DataReady;
+            return if blocked_by_older {
+                EmitPlan::Wait
+            } else {
+                EmitPlan::DataReady
+            };
         }
         let Some(meta) = pending.fec_meta else {
             return EmitPlan::Wait;
@@ -469,6 +528,17 @@ impl FrameReassembler {
                 "frame_len exceeds shard capacity",
             ));
         }
+        // Reject recovery plans whose padded shard workspace would exceed the
+        // per-frame memory budget before allocating it.
+        let Some(shard_workspace) = (n + parity_count).checked_mul(shard_len) else {
+            return EmitPlan::Fail(DropReason::FrameTooLarge);
+        };
+        if shard_workspace > self.config.max_frame_bytes {
+            return EmitPlan::Fail(DropReason::FrameTooLarge);
+        }
+        if blocked_by_older {
+            return EmitPlan::Wait;
+        }
         EmitPlan::FecRecover {
             data_count: n,
             parity_count,
@@ -503,7 +573,7 @@ impl FrameReassembler {
                     monitor_id: pending.monitor_id,
                     stream_gen: pending.stream_gen,
                     frame_id: pending.frame_id,
-                    flags: pending.flags,
+                    flags: pending.assembled_flags(),
                     capture_ts_us: pending.capture_ts_us,
                     data,
                 };
@@ -548,7 +618,7 @@ impl FrameReassembler {
                     monitor_id: pending.monitor_id,
                     stream_gen: pending.stream_gen,
                     frame_id: pending.frame_id,
-                    flags: pending.flags,
+                    flags: pending.assembled_flags(),
                     capture_ts_us: pending.capture_ts_us,
                     data,
                 };
