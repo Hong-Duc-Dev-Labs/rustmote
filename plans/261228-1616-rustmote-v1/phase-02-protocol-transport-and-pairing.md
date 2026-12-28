@@ -1,7 +1,7 @@
 ---
 phase: 2
 title: "Phase 2: Wire Protocol, QUIC (iroh) Transport, Packetization & Device Pairing"
-status: pending
+status: completed
 priority: P1
 effort: "4-5d"
 dependencies: [1]
@@ -94,11 +94,11 @@ Datagram Binary Header (fixed 20 bytes, little-endian):
    - Spin up two local `iroh` endpoints in `cargo test`, pair via SPAKE2 + QR token, reject an unpaired third endpoint, stream 600 synthetic H.264 frames (including 60 KB IDRs) under simulated 5% random datagram drop, and assert FEC recovers IDRs and reassembler emits valid frames without deadlock.
 
 ## Todo
-- [ ] Implement `rustmote-proto` control + datagram codecs with strict bounds validation
-- [ ] Implement `rustmote-media` H.264 NAL splitter, MTU packetizer, IDR FEC, reassembler & bitrate controller
-- [ ] Implement `rustmote-transport` on `iroh` 1.x with `QuicTransportConfig`, mDNS LAN/USB discovery, and relay fallback
-- [ ] Implement `rustmote/pair/1` (QR ephemeral nonce + 6-digit PIN SPAKE2 + SAS + rate limit) and `rustmote/session/1` ACL gate
-- [ ] Add loopback integration tests (pairing, ACL rejection, 5% loss FEC recovery, PLI throttle, bitrate ramp)
+- [x] Implement `rustmote-proto` control + datagram codecs with strict bounds validation
+- [x] Implement `rustmote-media` H.264 NAL splitter, MTU packetizer, IDR FEC, reassembler & bitrate controller
+- [x] Implement `rustmote-transport` on `iroh` 1.x with `QuicTransportConfig`, mDNS LAN/USB discovery, and relay fallback
+- [x] Implement `rustmote/pair/1` (QR ephemeral nonce + 6-digit PIN SPAKE2 + SAS + rate limit) and `rustmote/session/1` ACL gate
+- [x] Add loopback integration tests (pairing, ACL rejection, 5% loss FEC recovery, PLI throttle, bitrate ramp)
 
 ## Verification
 - `cargo test -p rustmote-proto -p rustmote-media -p rustmote-transport` passes locally (plain `cargo`).
@@ -114,3 +114,33 @@ Datagram Binary Header (fixed 20 bytes, little-endian):
 - **High — QUIC datagram MTU shrinkage on relay / mobile LTE paths**: Some cellular carriers clamp UDP MTU to ~1200 bytes (effective QUIC datagram payload ~1100 bytes). *Signal*: `send_datagram` returns `SendDatagramError::TooLarge`. *Mitigation*: Query `conn.max_datagram_size()` dynamically per frame and clamp chunk payload to `min(max_datagram_size, 1150) - 20`.
 - **Medium — `iroh` 1.x relay throttling or public relay outage**: `presets::N0` uses n0's public relays by default. *Mitigation*: Keep `RelayMap` configurable so self-hosted `iroh-relay` URLs can be supplied in settings without protocol changes, and prioritize direct LAN/RNDIS paths first.
 - **Medium — SPAKE2 brute-force on public relay**: Exposing a 6-digit PIN over a globally reachable `EndpointId` invites online guessing if unthrottled. *Mitigation*: Pairing mode is **opt-in & time-boxed (120s window)** only while the Pairing modal is open, enforces max 3 attempts with 60s lockout, and always requires host user click-to-approve with SAS match.
+
+## Completion Notes (2026-12-29)
+
+**Status**: Completed.
+
+### Implemented Crates
+- **`rustmote-proto`**: versioned control framing (`[u32 len][u8 version=1][postcard(ControlMsg)]`, 1 MiB cap, 256 KiB clipboard cap, monitor/event/IME bounds) for all 11 `ControlMsg` variants, `HostCapabilities` bitflags, fixed 20-byte little-endian `DatagramHeader` with `stream_gen`, `kind = 5` audio slot reserved for v1.1, zero-copy `Bytes` datagram parsing, cursor payload helpers, and fuzz-style malformed-input rejection tests.
+- **`rustmote-media`**: Annex-B NAL splitter + SPS/PPS cache (prepended to every IDR), MTU-aware `VideoPacketizer` with dynamic `conn.max_datagram_size()` clamping (1150 B hard clamp, `FEC_META_LEN` headroom), systematic Reed-Solomon IDR FEC with loss-dependent 10/15/20% parity plus a plain-XOR single-parity fast path, `FrameReassembler` with `stream_gen` epoch flush, bounded pending frames, out-of-order assembly, full-data/FEC recovery, stale-frame eviction and 250 ms rate-limited PLI, and AIMD/GCC-lite `BitrateController` (800 kbps floor, 40 Mbps LAN / 15 Mbps WAN ceilings, loss/queue-delay cuts, FPS clamp).
+- **`rustmote-transport`**: `iroh` 1.7 endpoint builder (`presets::N0`/relay config, `QuicTransportConfig` with 512 KiB datagram send buffer, 1 MiB receive buffer, 2 s keepalive, 10 s idle timeout), `iroh-mdns-address-lookup` LAN/USB-RNDIS discovery, explicit direct-address hinting, `rustmote/pair/1` (QR 128-bit single-use nonce 60 s TTL, 6-digit PIN SPAKE2, 4-digit SAS, transcript-bound key confirmation, host approval channel, 120 s opt-in window, 3-failure → 60 s lockout with automatic PIN/nonce rotation), persistent atomic `AclStore`, `SecretStore` trait + in-memory mock + device key loader, and `rustmote/session/1` ACL-before-stream gate, Hello handshake, live permission updates, active connection registry and instant revocation.
+- **`rustmote-core`**: pure `session.rs` state machine (Host/Viewer handshake, heartbeat actions/ack echo validation, handshake/heartbeat timeouts), `PeerPermissions`, `VirtualDisplayGovernor` (`PERM_EXTENDED_DISPLAY`, 1 display per peer, 2 host-wide, 500 ms mode-update rate limit) and `PairingRateLimiter`.
+
+### BloodDesk Lessons Folded In
+1. **Bounded session/handshake state-machine invariants** (`crates/rustmote-core/src/session.rs`): clock-injected `SessionState::step` with no pre-auth application traffic, duplicate/invalid Hello rejection, heartbeat monotonicity/ack echo validation, and a bounded model test enumerating every event sequence up to length 3 for both roles (1,458 steps) asserting safety invariants.
+2. **Bounded frame queues** (`crates/rustmote-media/src/reassembler.rs`): capped pending frame count with oldest-partial eviction, per-frame byte/chunk caps and max frame age.
+3. **Lightweight XOR/parity FEC for IDR recovery** (`crates/rustmote-media/src/fec.rs`, `packetizer.rs`): explicit XOR fast path when one parity shard suffices (single-loss recovery in 0 RTT without RS table work), scaled up to 10–20% Reed-Solomon parity under measured loss for 5% WAN loss, with keyframe-only cleanup and rate-limited PLI on unrecoverable bursts.
+
+### Verification Evidence
+- `cargo test --workspace` on Windows MSVC: see table below.
+- `cargo check -p rustmote-proto -p rustmote-media -p rustmote-core -p rustmote-transport --all-targets`: clean (0 warnings).
+- `ANDROID_NDK_HOME=D:\Android\Sdk\ndk\28.2.13676358 cargo ndk -t arm64-v8a check -p rustmote-proto -p rustmote-media -p rustmote-core -p rustmote-transport`: clean (51.4 s).
+- Disk unchanged/healthy (`C:` 89 GB free, `D:` 152 GB free); no temporary files left in the repo.
+
+| Suite | Tests | Result |
+|---|---|---|
+| `rustmote-core` lib + `session_state` | 4 + 8 | 12 passed |
+| `rustmote-proto` `wire` | 12 | 12 passed |
+| `rustmote-media` `media` | 18 | 18 passed |
+| `rustmote-transport` `pairing_and_acl` | 10 | 10 passed |
+| `rustmote-ui-nsh` lib (pre-existing) | 1 | 1 passed |
+| **Total (`cargo test --workspace`)** | **53** | **53 passed, 0 failed** |
