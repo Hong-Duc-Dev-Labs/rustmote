@@ -15,6 +15,7 @@ pub mod gpu;
 pub mod input;
 pub mod monitors;
 pub mod pipeline;
+pub mod secret_store;
 
 pub use capture::{CaptureBackendKind, CaptureError, CapturedFrame, FrameSource, PointerUpdate};
 pub use clipboard::{ClipboardSync, ClipboardWatcher, EchoGuard, hash_clipboard_text};
@@ -39,6 +40,7 @@ pub use pipeline::{
     CaptureState, DatagramSink, LatencySummary, PauseReason, PipelineConfig, PipelineEvent,
     PipelineManager, PipelineStatsSnapshot, StreamSelection, SubscriptionTable, ViewerId,
 };
+pub use secret_store::{DATA_DIR_NAME, DpapiSecretStore, default_data_dir};
 
 use std::sync::LazyLock;
 use std::time::Instant;
