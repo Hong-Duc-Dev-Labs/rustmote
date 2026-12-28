@@ -83,6 +83,15 @@ impl VideoPacketizer {
         &self.sps_pps
     }
 
+    /// Observe SPS/PPS NALs in an access unit that will not itself be
+    /// packetized (for example a parameter-set-only encoder sample emitted
+    /// before the first IDR). The cached parameter sets are prepended to later
+    /// IDR access units that lack them in-band.
+    pub fn observe_access_unit(&mut self, access_unit: &[u8]) {
+        let nals = split_annex_b(access_unit);
+        self.sps_pps.observe(&nals);
+    }
+
     /// Packetize one Annex-B access unit.
     ///
     /// IDR access units are prefixed with cached SPS/PPS when the access unit

@@ -10,7 +10,7 @@
 use bytes::Bytes;
 use rustmote_core::RectPx;
 use rustmote_proto::{
-    CursorPosPayload, DatagramFlags, DatagramHeader, DatagramKind, Datagram,
+    CursorPosPayload, DATAGRAM_HEADER_LEN, DatagramFlags, DatagramHeader, DatagramKind, Datagram,
 };
 
 use crate::error::HostError;
@@ -82,10 +82,25 @@ impl CursorShape {
             || height == 0
             || width > u32::from(u16::MAX)
             || height > u32::from(u16::MAX)
+            || pitch == 0
             || pitch > u32::from(u16::MAX)
         {
             return Err(HostError::Capture(format!(
                 "invalid cursor shape dimensions {width}x{height} pitch {pitch}"
+            )));
+        }
+        if i16::try_from(hotspot_x).is_err() || i16::try_from(hotspot_y).is_err() {
+            return Err(HostError::Capture(format!(
+                "cursor hotspot out of range: ({hotspot_x}, {hotspot_y})"
+            )));
+        }
+        let minimum_bytes = (pitch as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| HostError::Capture("cursor bitmap size overflow".into()))?;
+        if bitmap.len() < minimum_bytes {
+            return Err(HostError::Capture(format!(
+                "cursor bitmap truncated: {} < {minimum_bytes}",
+                bitmap.len()
             )));
         }
         if bitmap.len() > MAX_CURSOR_BITMAP_BYTES {
@@ -111,13 +126,31 @@ impl CursorShape {
     pub fn encode_payload(&self) -> Result<Bytes, HostError> {
         let mut out = Vec::with_capacity(CURSOR_SHAPE_HEADER_LEN + self.bitmap.len());
         out.push(CURSOR_SHAPE_PAYLOAD_VERSION);
-        out.push(u8::try_from(self.shape_type).unwrap_or(0));
+        out.push(u8::try_from(self.shape_type).map_err(|_| {
+            HostError::Capture(format!("cursor shape type out of range: {}", self.shape_type))
+        })?);
         out.extend_from_slice(&[0, 0]);
-        out.extend_from_slice(&i16::try_from(self.hotspot_x).unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(&i16::try_from(self.hotspot_y).unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(&u16::try_from(self.width).unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(&u16::try_from(self.height).unwrap_or(0).to_le_bytes());
-        out.extend_from_slice(&u16::try_from(self.pitch).unwrap_or(0).to_le_bytes());
+        let hotspot_x = i16::try_from(self.hotspot_x)
+            .map_err(|_| HostError::Capture(format!("cursor hotspot x out of range: {}", self.hotspot_x)))?;
+        let hotspot_y = i16::try_from(self.hotspot_y)
+            .map_err(|_| HostError::Capture(format!("cursor hotspot y out of range: {}", self.hotspot_y)))?;
+        out.extend_from_slice(&hotspot_x.to_le_bytes());
+        out.extend_from_slice(&hotspot_y.to_le_bytes());
+        out.extend_from_slice(
+            &u16::try_from(self.width)
+                .map_err(|_| HostError::Capture("cursor width out of range".into()))?
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &u16::try_from(self.height)
+                .map_err(|_| HostError::Capture("cursor height out of range".into()))?
+                .to_le_bytes(),
+        );
+        out.extend_from_slice(
+            &u16::try_from(self.pitch)
+                .map_err(|_| HostError::Capture("cursor pitch out of range".into()))?
+                .to_le_bytes(),
+        );
         out.extend_from_slice(&[0, 0]);
         out.extend_from_slice(&self.bitmap);
         Ok(Bytes::from(out))
@@ -167,7 +200,6 @@ pub struct CursorTracker {
     stream_gen: u8,
     last_shape: Option<CursorShape>,
     last_pos: Option<(bool, u32, u32)>,
-    updates_emitted: u64,
 }
 
 impl CursorTracker {
@@ -179,7 +211,6 @@ impl CursorTracker {
             stream_gen,
             last_shape: None,
             last_pos: None,
-            updates_emitted: 0,
         }
     }
 
@@ -189,27 +220,108 @@ impl CursorTracker {
         self.last_pos = None;
     }
 
-    /// Invalidate cached shape/position state when the stream epoch changes.
-    pub fn set_stream_gen(&mut self, stream_gen: u8) {
-        if self.stream_gen != stream_gen {
-            self.stream_gen = stream_gen;
-            self.last_pos = None;
-        }
-    }
-
-    #[must_use]
-    pub fn stream_gen(&self) -> u8 {
-        self.stream_gen
-    }
-
     #[must_use]
     pub fn shape_hash(&self) -> u32 {
         self.last_shape.as_ref().map_or(0, |s| s.hash)
     }
 
+    fn shape_datagrams(
+        &self,
+        shape: &CursorShape,
+        stream_gen: u8,
+        capture_ts_us: u64,
+        mtu_bytes: usize,
+    ) -> Vec<CursorDatagram> {
+        let payload = match shape.encode_payload() {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::warn!(error = %err, "cursor shape encode failed");
+                return Vec::new();
+            }
+        };
+        let max_payload = mtu_bytes
+            .max(DATAGRAM_HEADER_LEN)
+            .saturating_sub(DATAGRAM_HEADER_LEN)
+            .max(1);
+        let chunk_count = payload.len().div_ceil(max_payload).max(1);
+        let Ok(chunk_count_u16) = u16::try_from(chunk_count) else {
+            tracing::warn!(chunk_count, "cursor shape requires too many chunks");
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(chunk_count);
+        for index in 0..chunk_count {
+            let start = index * max_payload;
+            let end = (start + max_payload).min(payload.len());
+            out.push(CursorDatagram {
+                header: DatagramHeader {
+                    kind: DatagramKind::CursorShape,
+                    monitor_id: self.monitor_id,
+                    flags: DatagramFlags::EMPTY,
+                    stream_gen,
+                    frame_id: shape.hash,
+                    chunk_idx: index as u16,
+                    chunk_count: chunk_count_u16,
+                    capture_ts_us,
+                },
+                payload: payload.slice(start..end),
+            });
+        }
+        out
+    }
+
+    fn pos_datagram(
+        &self,
+        stream_gen: u8,
+        capture_ts_us: u64,
+        visible: bool,
+        u: f32,
+        v: f32,
+    ) -> CursorDatagram {
+        let payload = CursorPosPayload {
+            x_norm: u,
+            y_norm: v,
+        }
+        .encode()
+        .map(|arr| Bytes::copy_from_slice(&arr))
+        .unwrap_or_default();
+        CursorDatagram {
+            header: DatagramHeader {
+                kind: DatagramKind::CursorPos,
+                monitor_id: self.monitor_id,
+                flags: DatagramFlags::EMPTY,
+                stream_gen,
+                frame_id: self.shape_hash(),
+                chunk_idx: u16::from(visible),
+                chunk_count: 1,
+                capture_ts_us,
+            },
+            payload,
+        }
+    }
+
+    /// Re-emit cached shape and position datagrams (e.g. for a new subscriber)
+    /// chunked to the current MTU.
     #[must_use]
-    pub fn updates_emitted(&self) -> u64 {
-        self.updates_emitted
+    pub fn resend_current(
+        &self,
+        stream_gen: u8,
+        capture_ts_us: u64,
+        mtu_bytes: usize,
+    ) -> Vec<CursorDatagram> {
+        let mut out = Vec::new();
+        if let Some(shape) = &self.last_shape {
+            out.extend(self.shape_datagrams(shape, stream_gen, capture_ts_us, mtu_bytes));
+        }
+        if let Some((visible, u_bits, v_bits)) = self.last_pos {
+            out.push(self.pos_datagram(
+                stream_gen,
+                capture_ts_us,
+                visible,
+                f32::from_bits(u_bits),
+                f32::from_bits(v_bits),
+            ));
+        }
+        out
     }
 
     /// Feed one pointer update from the capture layer.
@@ -224,6 +336,7 @@ impl CursorTracker {
         shape: Option<&CursorShape>,
         position: (i32, i32),
         visible: bool,
+        mtu_bytes: usize,
     ) -> Vec<CursorDatagram> {
         let mut out = Vec::new();
         let mut epoch_changed = false;
@@ -246,49 +359,16 @@ impl CursorTracker {
         }
         let resend_shape = shape_changed || (epoch_changed && self.last_shape.is_some());
         if resend_shape && let Some(shape) = &self.last_shape {
-            let payload = shape.encode_payload().unwrap_or_default();
-            out.push(CursorDatagram {
-                header: DatagramHeader {
-                    kind: DatagramKind::CursorShape,
-                    monitor_id: self.monitor_id,
-                    flags: DatagramFlags::EMPTY,
-                    stream_gen: self.stream_gen,
-                    frame_id: shape.hash,
-                    chunk_idx: 0,
-                    chunk_count: 1,
-                    capture_ts_us,
-                },
-                payload,
-            });
+            out.extend(self.shape_datagrams(shape, self.stream_gen, capture_ts_us, mtu_bytes));
         }
 
         let (u, v) = self.bounds.normalize(position.0, position.1).unwrap_or((0.0, 0.0));
         let pos_state = (visible, u.to_bits(), v.to_bits());
         if self.last_pos != Some(pos_state) || resend_shape {
             self.last_pos = Some(pos_state);
-            let payload = CursorPosPayload {
-                x_norm: u,
-                y_norm: v,
-            }
-            .encode()
-            .map(|arr| Bytes::copy_from_slice(&arr))
-            .unwrap_or_default();
-            out.push(CursorDatagram {
-                header: DatagramHeader {
-                    kind: DatagramKind::CursorPos,
-                    monitor_id: self.monitor_id,
-                    flags: DatagramFlags::EMPTY,
-                    stream_gen: self.stream_gen,
-                    frame_id: self.shape_hash(),
-                    chunk_idx: u16::from(visible),
-                    chunk_count: 1,
-                    capture_ts_us,
-                },
-                payload,
-            });
+            out.push(self.pos_datagram(self.stream_gen, capture_ts_us, visible, u, v));
         }
 
-        self.updates_emitted += out.len() as u64;
         out
     }
 }
@@ -307,7 +387,9 @@ mod tests {
     }
 
     fn shape(bitmap: &[u8]) -> CursorShape {
-        CursorShape::new(2, 2, 2, 8, 1, 1, bitmap.to_vec()).unwrap()
+        let mut padded = bitmap.to_vec();
+        padded.resize(16, 0);
+        CursorShape::new(2, 2, 2, 8, 1, 1, padded).unwrap()
     }
 
     #[test]
@@ -335,7 +417,7 @@ mod tests {
     fn tracker_dedups_shape_and_position() {
         let mut tracker = CursorTracker::new(1, bounds(), 3);
         let s = shape(&[9, 8, 7, 6]);
-        let first = tracker.on_pointer_update(3, 100, Some(&s), (960, 540), true);
+        let first = tracker.on_pointer_update(3, 100, Some(&s), (960, 540), true, 1150);
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].header.kind, DatagramKind::CursorShape);
         assert_eq!(first[0].header.frame_id, s.hash);
@@ -349,11 +431,11 @@ mod tests {
         assert!((pos.y_norm - 0.5).abs() < 0.001);
 
         // Same frame data again: nothing emitted.
-        let repeat = tracker.on_pointer_update(3, 200, None, (960, 540), true);
+        let repeat = tracker.on_pointer_update(3, 200, None, (960, 540), true, 1150);
         assert!(repeat.is_empty());
 
         // Cursor move without a shape change emits only CursorPos.
-        let moved = tracker.on_pointer_update(3, 300, None, (0, 1079), true);
+        let moved = tracker.on_pointer_update(3, 300, None, (0, 1079), true, 1150);
         assert_eq!(moved.len(), 1);
         assert_eq!(moved[0].header.kind, DatagramKind::CursorPos);
         assert_eq!(
@@ -363,13 +445,13 @@ mod tests {
 
         // New shape emits shape + pos.
         let s2 = shape(&[1, 1, 2, 2]);
-        let changed = tracker.on_pointer_update(3, 400, Some(&s2), (0, 1079), true);
+        let changed = tracker.on_pointer_update(3, 400, Some(&s2), (0, 1079), true, 1150);
         assert_eq!(changed.len(), 2);
         assert_eq!(changed[0].header.frame_id, s2.hash);
         assert_eq!(changed[1].header.frame_id, s2.hash);
 
         // Hidden flag travels in chunk_idx.
-        let hidden = tracker.on_pointer_update(3, 500, None, (100, 100), false);
+        let hidden = tracker.on_pointer_update(3, 500, None, (100, 100), false, 1150);
         assert_eq!(hidden.len(), 1);
         assert_eq!(hidden[0].header.chunk_idx, 0);
     }
@@ -378,8 +460,8 @@ mod tests {
     fn tracker_resends_state_on_new_stream_gen() {
         let mut tracker = CursorTracker::new(0, bounds(), 1);
         let s = shape(&[4, 4, 4, 4]);
-        let _ = tracker.on_pointer_update(1, 10, Some(&s), (10, 10), true);
-        let reset = tracker.on_pointer_update(2, 20, None, (10, 10), true);
+        let _ = tracker.on_pointer_update(1, 10, Some(&s), (10, 10), true, 1150);
+        let reset = tracker.on_pointer_update(2, 20, None, (10, 10), true, 1150);
         assert_eq!(reset.len(), 2);
         assert!(reset.iter().all(|d| d.header.stream_gen == 2));
         assert_eq!(reset[0].header.kind, DatagramKind::CursorShape);
@@ -388,16 +470,86 @@ mod tests {
     #[test]
     fn bounds_change_forces_position_refresh() {
         let mut tracker = CursorTracker::new(2, bounds(), 1);
-        let _ = tracker.on_pointer_update(1, 10, None, (1920, 0), true);
+        let _ = tracker.on_pointer_update(1, 10, None, (1920, 0), true, 1150);
         tracker.set_bounds(RectPx {
             x: 1920,
             y: 0,
             width: 1920,
             height: 1080,
         });
-        let updates = tracker.on_pointer_update(1, 20, None, (1920, 0), true);
+        let updates = tracker.on_pointer_update(1, 20, None, (1920, 0), true, 1150);
         assert_eq!(updates.len(), 1);
         let pos = CursorPosPayload::decode(&updates[0].payload).unwrap();
         assert_eq!(pos.x_norm, 0.0);
+    }
+
+    #[test]
+    fn color_cursor_shape_is_chunked_to_mtu_and_reassembles() {
+        let mut tracker = CursorTracker::new(0, bounds(), 1);
+        let s = CursorShape::new(2, 32, 32, 128, 2, 3, vec![0xAB; 32 * 32 * 4]).unwrap();
+        let mtu = 600usize;
+        let updates =
+            tracker.on_pointer_update(1, 100, Some(&s), (960, 540), true, mtu);
+        let chunks: Vec<&CursorDatagram> = updates
+            .iter()
+            .filter(|d| d.header.kind == DatagramKind::CursorShape)
+            .collect();
+        assert!(chunks.len() > 1, "large cursor shape must be fragmented");
+        let expected_chunks = chunks.len() as u16;
+        let mut reassembled = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            assert_eq!(chunk.header.chunk_idx, index as u16);
+            assert_eq!(chunk.header.chunk_count, expected_chunks);
+            assert_eq!(chunk.header.frame_id, s.hash);
+            let encoded = chunk.encode().unwrap();
+            assert!(
+                encoded.len() <= mtu,
+                "cursor datagram {} bytes exceeds MTU {mtu}",
+                encoded.len()
+            );
+            reassembled.extend_from_slice(&chunk.payload);
+        }
+        let decoded = CursorShape::decode_payload(&reassembled).unwrap();
+        assert_eq!(decoded, s);
+
+        // A small monochrome cursor still fits in a single chunk.
+        let small = CursorShape::new(1, 8, 4, 4, 0, 0, vec![0u8; 16]).unwrap();
+        let single = tracker.on_pointer_update(1, 200, Some(&small), (960, 540), true, mtu);
+        let shape_chunks: Vec<&CursorDatagram> = single
+            .iter()
+            .filter(|d| d.header.kind == DatagramKind::CursorShape)
+            .collect();
+        assert_eq!(shape_chunks.len(), 1);
+        assert_eq!(shape_chunks[0].header.chunk_count, 1);
+    }
+
+    #[test]
+    fn resend_current_emits_shape_and_position_at_live_mtu() {
+        let mut tracker = CursorTracker::new(1, bounds(), 4);
+        let s = CursorShape::new(2, 48, 48, 192, 1, 1, vec![7u8; 48 * 48 * 4]).unwrap();
+        let _ = tracker.on_pointer_update(4, 10, Some(&s), (960, 540), true, 1150);
+        let resent = tracker.resend_current(4, 20, 1150);
+        assert!(
+            resent
+                .iter()
+                .filter(|d| d.header.kind == DatagramKind::CursorShape)
+                .count()
+                > 1
+        );
+        assert!(
+            resent
+                .iter()
+                .any(|d| d.header.kind == DatagramKind::CursorPos && d.header.chunk_idx == 1)
+        );
+        for datagram in &resent {
+            assert!(DATAGRAM_HEADER_LEN + datagram.payload.len() <= 1150);
+            assert!(datagram.encode().is_ok());
+        }
+    }
+
+    #[test]
+    fn cursor_shape_rejects_bad_hotspot_and_truncated_bitmap() {
+        assert!(CursorShape::new(2, 4, 4, 16, 40_000, 0, vec![0; 64]).is_err());
+        assert!(CursorShape::new(2, 4, 4, 16, 0, 0, vec![0; 63]).is_err());
     }
 }

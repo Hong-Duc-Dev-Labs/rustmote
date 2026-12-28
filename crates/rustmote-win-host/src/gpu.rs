@@ -99,6 +99,22 @@ pub struct GpuDevice {
 }
 
 impl GpuDevice {
+    /// Create a device on the adapter with `luid`, or fall back to the default
+    /// hardware adapter when `luid == 0`.
+    pub fn create_for_luid(luid: u64) -> Result<Self, HostError> {
+        if luid == 0 {
+            return Self::create_default();
+        }
+        let adapters = list_adapters();
+        let found = adapters.iter().find(|adapter| adapter.luid == luid);
+        match found {
+            Some(adapter) => Self::create_for_adapter(&adapter.adapter),
+            None => Err(HostError::Capture(format!(
+                "DXGI adapter LUID {luid:#x} not found"
+            ))),
+        }
+    }
+
     pub fn create_for_adapter(adapter: &IDXGIAdapter1) -> Result<Self, HostError> {
         let desc = unsafe { adapter.GetDesc1()? };
         let luid = luid_to_u64(desc.AdapterLuid);
@@ -211,6 +227,54 @@ struct Nv12Output {
     shared_handle: Option<HANDLE>,
 }
 
+impl Drop for Nv12Output {
+    fn drop(&mut self) {
+        if let Some(handle) = self.shared_handle
+            && !handle.is_invalid()
+        {
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+/// Acquire an `IDXGIKeyedMutex` and reject `WAIT_TIMEOUT` / `WAIT_ABANDONED`.
+///
+/// The generated `AcquireSync` wrapper maps any non-negative `HRESULT` to
+/// `Ok(())`, silently accepting the two `WAIT_*` codes; this raw check keeps
+/// timeouts from being treated as lock ownership.
+fn acquire_keyed_mutex(
+    mutex: &IDXGIKeyedMutex,
+    key: u64,
+    timeout_ms: u32,
+) -> Result<(), HostError> {
+    let hr = unsafe {
+        (windows::core::Interface::vtable(mutex).AcquireSync)(
+            windows::core::Interface::as_raw(mutex),
+            key,
+            timeout_ms,
+        )
+    };
+    if hr.0 == 0 {
+        return Ok(());
+    }
+    const WAIT_ABANDONED: i32 = 0x0000_0080;
+    const WAIT_TIMEOUT: i32 = 0x0000_0102;
+    if hr.0 == WAIT_TIMEOUT {
+        return Err(HostError::Encode(format!(
+            "keyed mutex acquire key {key} timed out after {timeout_ms} ms"
+        )));
+    }
+    if hr.0 == WAIT_ABANDONED {
+        // Ownership was granted despite the abandoned state; release it before
+        // failing so the next attempt sees a consistent mutex.
+        let _ = unsafe { mutex.ReleaseSync(0) };
+        return Err(HostError::Encode(format!(
+            "keyed mutex acquire key {key} reported WAIT_ABANDONED"
+        )));
+    }
+    Err(HostError::Windows(windows::core::Error::from_hresult(hr)))
+}
+
 /// GPU-side BGRA→NV12 converter with a bounded pool of output textures.
 ///
 /// When `shared_nthandle` is set, every output texture is created with
@@ -225,11 +289,8 @@ pub struct Nv12Converter {
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     outputs: Vec<Nv12Output>,
-    shared: bool,
     dst_width: u32,
     dst_height: u32,
-    src_width: u32,
-    src_height: u32,
 }
 
 impl Nv12Converter {
@@ -349,32 +410,14 @@ impl Nv12Converter {
             enumerator,
             processor,
             outputs,
-            shared: shared_nthandle,
             dst_width,
             dst_height,
-            src_width,
-            src_height,
         })
-    }
-
-    #[must_use]
-    pub fn pool_len(&self) -> usize {
-        self.outputs.len()
     }
 
     #[must_use]
     pub fn dst_dimensions(&self) -> (u32, u32) {
         (self.dst_width, self.dst_height)
-    }
-
-    #[must_use]
-    pub fn src_dimensions(&self) -> (u32, u32) {
-        (self.src_width, self.src_height)
-    }
-
-    #[must_use]
-    pub fn is_shared(&self) -> bool {
-        self.shared
     }
 
     /// NV12 texture at `pool_index` (valid on the capture device).
@@ -385,7 +428,8 @@ impl Nv12Converter {
             .ok_or_else(|| HostError::Capture("nv12 pool index out of range".into()))
     }
 
-    /// Shared NT handles for cross-adapter consumption (must be closed by the opener).
+    /// Shared NT handles for cross-adapter consumption. The converter retains
+    /// ownership and closes them on drop; consumers must not close them.
     pub fn shared_handles(&self) -> Vec<HANDLE> {
         self.outputs
             .iter()
@@ -431,9 +475,7 @@ impl Nv12Converter {
         })?;
 
         if let Some(mutex) = &output.keyed_mutex {
-            unsafe {
-                mutex.AcquireSync(0, 1000)?;
-            }
+            acquire_keyed_mutex(mutex, 0, 1000)?;
         }
 
         let result = unsafe {
@@ -489,8 +531,6 @@ pub struct CrossAdapterBridge {
     opened: Vec<ID3D11Texture2D>,
     opened_mutex: Vec<IDXGIKeyedMutex>,
     local: Vec<ID3D11Texture2D>,
-    width: u32,
-    height: u32,
     transfers: u64,
 }
 
@@ -545,36 +585,29 @@ impl CrossAdapterBridge {
                 break;
             }
         }
-        for handle in shared_handles {
-            unsafe {
-                let _ = CloseHandle(*handle);
-            }
-        }
         result?;
         Ok(Self {
             encoder_device,
             opened,
             opened_mutex,
             local,
-            width: width.max(2) & !1,
-            height: height.max(2) & !1,
             transfers: 0,
         })
     }
 
     #[must_use]
-    pub fn pool_len(&self) -> usize {
-        self.local.len()
-    }
-
-    #[must_use]
-    pub fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
-    #[must_use]
     pub fn transfers(&self) -> u64 {
         self.transfers
+    }
+
+    /// Encoder-device NV12 texture for `pool_index`, holding the last copied
+    /// frame. Reused for static-desktop IDR refresh and PLI responses so the
+    /// keyed mutex is not acquired without a producer blit.
+    pub fn local_texture(&self, pool_index: usize) -> Result<ID3D11Texture2D, HostError> {
+        self.local
+            .get(pool_index)
+            .cloned()
+            .ok_or_else(|| HostError::Encode("cross-adapter pool index out of range".into()))
     }
 
     /// Copy the shared NV12 texture at `pool_index` into the encoder device's
@@ -593,12 +626,13 @@ impl CrossAdapterBridge {
             .get(pool_index)
             .ok_or_else(|| HostError::Encode("cross-adapter pool index out of range".into()))?
             .clone();
+        acquire_keyed_mutex(mutex, 1, 1000)?;
         unsafe {
-            mutex.AcquireSync(1, 1000)?;
             self.encoder_device.context.CopyResource(&local, opened);
             self.encoder_device.context.Flush();
-            mutex.ReleaseSync(0)?;
         }
+        let release = unsafe { mutex.ReleaseSync(0).map_err(HostError::from) };
+        release?;
         self.transfers = self.transfers.saturating_add(1);
         Ok(local)
     }
@@ -631,11 +665,6 @@ impl BgraReadback {
         })
     }
 
-    #[must_use]
-    pub fn dimensions(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
     pub fn read_bgra(
         &self,
         context: &ID3D11DeviceContext,
@@ -645,20 +674,44 @@ impl BgraReadback {
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ,
         };
+        struct UnmapGuard<'a> {
+            context: &'a ID3D11DeviceContext,
+            resource: &'a ID3D11Texture2D,
+        }
+        impl Drop for UnmapGuard<'_> {
+            fn drop(&mut self) {
+                unsafe { self.context.Unmap(self.resource, 0) };
+            }
+        }
+
         unsafe {
             context.CopyResource(&self.staging, source);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let _unmap = UnmapGuard {
+                context,
+                resource: &self.staging,
+            };
             let row_bytes = self.width as usize * 4;
+            if mapped.pData.is_null() || (mapped.RowPitch as usize) < row_bytes {
+                return Err(HostError::Capture(format!(
+                    "invalid BGRA staging map: null={} pitch={} row_bytes={row_bytes}",
+                    mapped.pData.is_null(),
+                    mapped.RowPitch
+                )));
+            }
             out.clear();
-            out.reserve(row_bytes * self.height as usize);
+            let total = row_bytes
+                .checked_mul(self.height as usize)
+                .ok_or_else(|| HostError::Capture("BGRA buffer size overflow".into()))?;
+            out.reserve(total);
             let base = mapped.pData as *const u8;
+            let pitch = mapped.RowPitch as usize;
             for row in 0..self.height as usize {
-                let src = base.add(row * mapped.RowPitch as usize);
+                let src = base.add(row * pitch);
                 let slice = std::slice::from_raw_parts(src, row_bytes);
                 out.extend_from_slice(slice);
             }
-            context.Unmap(&self.staging, 0);
         }
         Ok(())
     }

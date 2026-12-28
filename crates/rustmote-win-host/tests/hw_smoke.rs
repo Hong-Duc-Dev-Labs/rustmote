@@ -19,8 +19,8 @@ use rustmote_media::{nal_unit_type, split_annex_b};
 use rustmote_proto::{DatagramFlags, DatagramHeader, DatagramKind};
 use rustmote_win_host::{
     CaptureBackendKind, CaptureState, CursorShape, DatagramSink, EncoderKind, HostError,
-    PipelineConfig, PipelineManager, PipelineStatsSnapshot, StreamSelection, WinMonitorProvider,
-    contains_b_slice, h264_slice_types, wire_monitor_id,
+    PipelineConfig, PipelineEvent, PipelineManager, PipelineStatsSnapshot, StreamSelection,
+    WinMonitorProvider, contains_b_slice, h264_slice_types, parse_sps_dimensions, wire_monitor_id,
 };
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -53,6 +53,7 @@ struct Recorded {
 struct SinkState {
     packets: Mutex<Vec<Recorded>>,
     cv: Condvar,
+    rejected: AtomicU64,
 }
 
 impl SinkState {
@@ -60,6 +61,7 @@ impl SinkState {
         Arc::new(Self {
             packets: Mutex::new(Vec::new()),
             cv: Condvar::new(),
+            rejected: AtomicU64::new(0),
         })
     }
 
@@ -89,14 +91,32 @@ impl SinkState {
 
 struct MemorySink {
     state: Arc<SinkState>,
+    max_datagram_size: usize,
+}
+
+impl MemorySink {
+    fn new(state: Arc<SinkState>) -> Self {
+        Self {
+            state,
+            max_datagram_size: 1150,
+        }
+    }
 }
 
 impl DatagramSink for MemorySink {
     fn max_datagram_size(&self) -> Option<usize> {
-        Some(1150)
+        Some(self.max_datagram_size)
     }
 
     fn send_datagram(&self, header: &DatagramHeader, payload: &[u8]) -> Result<(), HostError> {
+        let total = rustmote_proto::DATAGRAM_HEADER_LEN + payload.len();
+        if total > self.max_datagram_size {
+            self.state.rejected.fetch_add(1, Ordering::Relaxed);
+            return Err(HostError::Capture(format!(
+                "datagram {total} bytes exceeds MTU {}",
+                self.max_datagram_size
+            )));
+        }
         self.state
             .packets
             .lock()
@@ -125,6 +145,52 @@ struct PartialFrame {
     chunks: Vec<Option<Bytes>>,
     received: usize,
     received_at: Instant,
+}
+
+fn reassemble_cursor_shapes(packets: &[Recorded]) -> Vec<(u8, u8, u32, CursorShape)> {
+    let mut partials: HashMap<(u8, u8, u32), (u16, Vec<Option<Bytes>>)> = HashMap::new();
+    for packet in packets {
+        if packet.header.kind != DatagramKind::CursorShape {
+            continue;
+        }
+        let count = packet.header.chunk_count as usize;
+        assert!(count > 0, "cursor shape chunk_count must be non-zero");
+        assert!(
+            (packet.header.chunk_idx as usize) < count,
+            "cursor shape chunk_idx out of range"
+        );
+        assert!(
+            rustmote_proto::DATAGRAM_HEADER_LEN + packet.payload.len() <= 1150,
+            "cursor shape chunk exceeds MemorySink MTU"
+        );
+        let key = (
+            packet.header.monitor_id,
+            packet.header.stream_gen,
+            packet.header.frame_id,
+        );
+        let entry = partials.entry(key).or_insert_with(|| {
+            (
+                packet.header.chunk_count,
+                vec![None; count],
+            )
+        });
+        assert_eq!(entry.0, packet.header.chunk_count);
+        entry.1[packet.header.chunk_idx as usize] = Some(packet.payload.clone());
+    }
+    let mut completed = Vec::new();
+    for ((monitor_id, stream_gen, frame_id), (_, chunks)) in partials {
+        if chunks.iter().any(Option::is_none) {
+            continue;
+        }
+        let mut payload = Vec::new();
+        for chunk in chunks.into_iter().flatten() {
+            payload.extend_from_slice(&chunk);
+        }
+        let shape = CursorShape::decode_payload(&payload).expect("decode reassembled cursor shape");
+        assert_eq!(shape.hash, frame_id);
+        completed.push((monitor_id, stream_gen, frame_id, shape));
+    }
+    completed
 }
 
 fn assemble_frames(packets: &[Recorded]) -> Vec<CompletedFrame> {
@@ -417,9 +483,12 @@ fn optimus_hardware_capture_encode_smoke() {
     .expect("pipeline manager");
 
     let sink_state = SinkState::new();
-    let sink = Arc::new(MemorySink {
-        state: sink_state.clone(),
-    });
+    let sink = Arc::new(MemorySink::new(sink_state.clone()));
+    let events: Arc<Mutex<Vec<PipelineEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let events_sink = events.clone();
+    manager.subscribe_events(Arc::new(move |event| {
+        events_sink.lock().unwrap().push(event);
+    }));
     let selection = StreamSelection::new(1920, 1080, 60);
     let (expected_w, expected_h) = selection.target_dims(
         primary.bounds_px.width.max(2),
@@ -564,7 +633,23 @@ fn optimus_hardware_capture_encode_smoke() {
         "first IDR missing SPS/PPS/IDR: {types:?}"
     );
     assert!(first_idr.flags.has_sps_pps());
-    println!("first IDR NAL types: {types:?} bytes={}", first_idr.data.len());
+    let sps_nal = nals
+        .iter()
+        .find(|nal| nal_unit_type(nal) == Some(7))
+        .expect("first IDR missing SPS");
+    let (sps_w, sps_h) = parse_sps_dimensions(sps_nal).expect("parse SPS dimensions");
+    println!(
+        "first IDR NAL types: {types:?} bytes={} SPS={}x{}",
+        first_idr.data.len(),
+        sps_w,
+        sps_h
+    );
+    assert_eq!(
+        (sps_w, sps_h),
+        (expected_w, expected_h),
+        "SPS coded dimensions must match encoded frame size"
+    );
+    assert_ne!(sps_w, sps_h, "expected a non-square landscape stream");
 
     let mut b_slice_frames = 0usize;
     let mut slice_type_histogram: HashMap<u8, usize> = HashMap::new();
@@ -594,11 +679,25 @@ fn optimus_hardware_capture_encode_smoke() {
         cursor_shapes.len()
     );
     assert!(cursor_pos_count > 0, "no CursorPos datagrams emitted");
+    assert!(!cursor_shapes.is_empty(), "no CursorShape datagrams emitted");
+    let reassembled_shapes = reassemble_cursor_shapes(&packets);
+    assert_eq!(
+        reassembled_shapes.len(),
+        {
+            let mut keys: Vec<(u8, u8, u32)> = cursor_shapes
+                .iter()
+                .map(|p| (p.header.monitor_id, p.header.stream_gen, p.header.frame_id))
+                .collect();
+            keys.sort_unstable();
+            keys.dedup();
+            keys.len()
+        },
+        "every CursorShape chunk group must reassemble and decode"
+    );
     let mut last_shape_by_stream: HashMap<(u8, u8), u32> = HashMap::new();
-    for packet in &cursor_shapes {
-        let shape = CursorShape::decode_payload(&packet.payload).expect("decode cursor shape");
-        assert_eq!(shape.hash, packet.header.frame_id);
-        let key = (packet.header.monitor_id, packet.header.stream_gen);
+    for (monitor_id, stream_gen, frame_id, shape) in &reassembled_shapes {
+        assert_eq!(shape.hash, *frame_id);
+        let key = (*monitor_id, *stream_gen);
         if let Some(previous) = last_shape_by_stream.insert(key, shape.hash) {
             assert_ne!(
                 previous, shape.hash,
@@ -606,6 +705,11 @@ fn optimus_hardware_capture_encode_smoke() {
             );
         }
     }
+    assert_eq!(
+        sink_state.rejected.load(Ordering::Relaxed),
+        0,
+        "pipeline emitted datagrams larger than the negotiated MTU"
+    );
 
     // --- Forced IDR latency -------------------------------------------------
     let latest_frame_id = sink_state
@@ -665,6 +769,23 @@ fn optimus_hardware_capture_encode_smoke() {
     assert_eq!(resized_stats.height, 720);
     assert_eq!(resized_stats.encoder_kind, Some(EncoderKind::HardwareMft));
     let new_gen = resized_stats.stream_gen;
+    {
+        let events = events.lock().unwrap();
+        let restarted = events
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                PipelineEvent::Restarted {
+                    stream_gen,
+                    width,
+                    height,
+                    ..
+                } if *stream_gen == new_gen => Some((*width, *height)),
+                _ => None,
+            })
+            .expect("missing Restarted event for resized stream");
+        assert_eq!(restarted, (1280, 720), "Restarted must report encoded dimensions");
+    }
     let first_new_frame = {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -693,9 +814,7 @@ fn optimus_hardware_capture_encode_smoke() {
 
     // --- Lazy refcount: second viewer reuses pipeline, last unsubscribe stops ---
     let second_state = SinkState::new();
-    let second_sink = Arc::new(MemorySink {
-        state: second_state.clone(),
-    });
+    let second_sink = Arc::new(MemorySink::new(second_state.clone()));
     manager
         .subscribe(
             "smoke-viewer-2".into(),
@@ -871,6 +990,11 @@ fn wgc_fallback_captures_frame() {
     let primary = topology.primary().expect("primary monitor");
     let binding = provider.binding(primary.id).expect("monitor binding");
     let mut capture = WgcCapture::new(&binding).expect("WGC capture init");
+    assert_eq!(
+        capture.adapter_luid(),
+        binding.adapter_luid,
+        "WGC must use the monitor binding's adapter"
+    );
     let frame = capture
         .acquire(3000)
         .expect("WGC acquire")

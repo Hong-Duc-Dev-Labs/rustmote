@@ -27,8 +27,6 @@ impl std::fmt::Display for CaptureBackendKind {
 
 #[derive(Debug, Error)]
 pub enum CaptureError {
-    #[error("no desktop frame before timeout")]
-    Timeout,
     #[error("desktop duplication access lost (UAC / secure desktop / mode change)")]
     AccessLost,
     #[error("display mode changed to {width}x{height}")]
@@ -57,8 +55,6 @@ pub struct CapturedFrame {
     pub height: u32,
     /// True when desktop pixels changed; false for pointer-only updates.
     pub new_desktop: bool,
-    pub dirty_rects: u32,
-    pub moved_rects: u32,
     pub capture_ts_us: u64,
     pub pointer: Option<PointerUpdate>,
 }

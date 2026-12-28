@@ -29,8 +29,8 @@ use crate::capture::{
 use crate::cursor::{CursorDatagram, CursorTracker};
 use crate::encode::sw_fallback::bgra_to_i420_scaled;
 use crate::encode::{
-    AccessUnitAssembler, EncodedAccessUnit, EncoderKind, EncoderSettings, MfH264Encoder,
-    SwH264Encoder,
+    EncodedAccessUnit, EncoderKind, EncoderSettings, MfH264Encoder, SwH264Encoder,
+    access_unit_has_vcl,
 };
 use crate::error::HostError;
 use crate::gpu::{
@@ -132,8 +132,6 @@ impl Default for PipelineConfig {
 pub enum PauseReason {
     /// `DXGI_ERROR_ACCESS_LOST`: UAC secure desktop, Ctrl+Alt+Del, mode change.
     AccessLost,
-    /// The monitor is no longer present in the topology.
-    MonitorUnavailable,
     /// Neither DXGI duplication nor WGC could be opened (retrying).
     CaptureUnavailable,
     /// No hardware/cross-adapter/software encoder could be initialized.
@@ -335,6 +333,15 @@ struct ActivePipeline {
     selection: StreamSelection,
 }
 
+impl Drop for ActivePipeline {
+    fn drop(&mut self) {
+        self.shared.stop();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
 struct ManagerState {
     table: SubscriptionTable<Subscriber>,
     pipelines: HashMap<MonitorId, ActivePipeline>,
@@ -379,6 +386,7 @@ impl StatsAccum {
 #[derive(Debug, Clone, Copy)]
 enum Command {
     ForceKeyframe,
+    ResendCursor,
     SetBitrate(u32),
 }
 
@@ -461,13 +469,17 @@ impl PipelineShared {
     }
 
     fn bump_epoch(&self) -> u8 {
-        let previous = self
-            .epoch
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                Some(next_epoch(cur))
-            })
-            .unwrap_or(0);
-        next_epoch(previous)
+        loop {
+            let current = self.epoch.load(Ordering::SeqCst);
+            let next = next_epoch(current);
+            if self
+                .epoch
+                .compare_exchange(current, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return next;
+            }
+        }
     }
 
     fn bitrate_kbps(&self) -> u32 {
@@ -480,19 +492,30 @@ impl PipelineShared {
         kbps
     }
 
-    fn mtu_bytes(&self) -> usize {
-        self.mtu.load(Ordering::SeqCst)
-    }
-
-    fn set_sinks(&self, sinks: Vec<Arc<dyn DatagramSink>>) {
-        let min_mtu = sinks
+    fn compute_mtu(sinks: &[Arc<dyn DatagramSink>]) -> usize {
+        sinks
             .iter()
             .filter_map(|s| s.max_datagram_size())
             .min()
             .map(|m| m.clamp(64, 1150))
-            .unwrap_or(1150);
+            .unwrap_or(1150)
+    }
+
+    fn set_sinks(&self, sinks: Vec<Arc<dyn DatagramSink>>) {
+        let min_mtu = Self::compute_mtu(&sinks);
         self.mtu.store(min_mtu, Ordering::SeqCst);
         *self.sinks.lock().unwrap_or_else(|e| e.into_inner()) = sinks;
+    }
+
+    /// Re-read the live QUIC datagram budget from every sink (PMTU can shrink
+    /// after the initial subscription).
+    fn refresh_mtu(&self) -> usize {
+        let min_mtu = {
+            let sinks = self.sinks.lock().unwrap_or_else(|e| e.into_inner());
+            Self::compute_mtu(&sinks)
+        };
+        self.mtu.store(min_mtu, Ordering::SeqCst);
+        min_mtu
     }
 
     fn push_command(&self, command: Command) {
@@ -622,10 +645,364 @@ impl PipelineShared {
 
 struct ManagerInner {
     provider: Arc<WinMonitorProvider>,
-    state: Mutex<ManagerState>,
-    lifecycle: Mutex<()>,
+    coordinator: PipelineCoordinator,
     listeners: EventListeners,
     config: PipelineConfig,
+}
+
+trait PipelineHost {
+    fn binding(&self, monitor: MonitorId) -> Option<MonitorBinding>;
+    fn start_pipeline(
+        &self,
+        monitor: MonitorId,
+        selection: StreamSelection,
+        epoch: u8,
+        binding: MonitorBinding,
+        sinks: Vec<Arc<dyn DatagramSink>>,
+    ) -> Result<ActivePipeline, HostError>;
+    fn emit_event(&self, event: PipelineEvent);
+}
+
+struct PipelineCoordinator {
+    state: Mutex<ManagerState>,
+    lifecycle: Mutex<()>,
+}
+
+impl PipelineCoordinator {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ManagerState {
+                table: SubscriptionTable::new(),
+                pipelines: HashMap::new(),
+                selections: HashMap::new(),
+                epochs: HashMap::new(),
+            }),
+            lifecycle: Mutex::new(()),
+        }
+    }
+
+    fn subscribe_viewer<H: PipelineHost>(
+        &self,
+        host: &H,
+        viewer: ViewerId,
+        monitor: MonitorId,
+        selection: StreamSelection,
+        sink: Arc<dyn DatagramSink>,
+    ) -> Result<(), HostError> {
+        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let binding = host
+            .binding(monitor)
+            .ok_or(HostError::MonitorNotFound(monitor))?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let action = state.table.add(
+            monitor,
+            viewer.clone(),
+            Subscriber {
+                sink: sink.clone(),
+            },
+        );
+        match action {
+            LifecycleAction::StartPipeline => {
+                state.selections.insert(monitor, selection);
+                let epoch = next_epoch(state.epochs.get(&monitor).copied().unwrap_or(0));
+                state.epochs.insert(monitor, epoch);
+                let sinks = collect_sinks(&state, monitor);
+                match host.start_pipeline(monitor, selection, epoch, binding, sinks) {
+                    Ok(pipeline) => {
+                        state.pipelines.insert(monitor, pipeline);
+                    }
+                    Err(err) => {
+                        state.table.remove(monitor, &viewer);
+                        state.selections.remove(&monitor);
+                        return Err(err);
+                    }
+                }
+            }
+            LifecycleAction::AddSubscriber => {
+                if let Some(pipeline) = state.pipelines.get(&monitor) {
+                    let sinks = collect_sinks(&state, monitor);
+                    pipeline.shared.set_sinks(sinks);
+                    // Late-joining viewers need the cached cursor state and a
+                    // fresh IDR without waiting for the next desktop change.
+                    pipeline.shared.push_command(Command::ResendCursor);
+                    pipeline.shared.push_command(Command::ForceKeyframe);
+                } else {
+                    // Defensive: subscribers existed without a live pipeline.
+                    state.selections.insert(monitor, selection);
+                    let epoch = next_epoch(state.epochs.get(&monitor).copied().unwrap_or(0));
+                    state.epochs.insert(monitor, epoch);
+                    let sinks = collect_sinks(&state, monitor);
+                    match host.start_pipeline(monitor, selection, epoch, binding, sinks) {
+                        Ok(pipeline) => {
+                            state.pipelines.insert(monitor, pipeline);
+                        }
+                        Err(err) => {
+                            state.table.remove(monitor, &viewer);
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn unsubscribe_viewer<H: PipelineHost>(
+        &self,
+        _host: &H,
+        viewer: &str,
+        monitor: MonitorId,
+    ) -> bool {
+        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let pipeline_to_stop = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let (action, removed) = state.table.remove(monitor, viewer);
+            if removed.is_none() {
+                return false;
+            }
+            match action {
+                LifecycleAction::StopPipeline => {
+                    state.selections.remove(&monitor);
+                    state.pipelines.remove(&monitor)
+                }
+                LifecycleAction::RemoveSubscriber => {
+                    if let Some(pipeline) = state.pipelines.get(&monitor) {
+                        pipeline.shared.set_sinks(collect_sinks(&state, monitor));
+                    }
+                    None
+                }
+                _ => None,
+            }
+        };
+        if let Some(pipeline) = pipeline_to_stop {
+            let final_epoch = stop_pipeline(pipeline);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.epochs.insert(monitor, final_epoch);
+        }
+        true
+    }
+
+    fn set_selection<H: PipelineHost>(
+        &self,
+        host: &H,
+        monitor: MonitorId,
+        selection: StreamSelection,
+    ) -> Result<(), HostError> {
+        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let (old_pipeline, binding, active) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(current) = state.pipelines.get(&monitor) else {
+                state.selections.insert(monitor, selection);
+                return Ok(());
+            };
+            if current.selection == selection {
+                return Ok(());
+            }
+            let binding = host
+                .binding(monitor)
+                .ok_or(HostError::MonitorNotFound(monitor))?;
+            let old = state.pipelines.remove(&monitor).expect("pipeline present");
+            state.selections.insert(monitor, selection);
+            let active = state.table.is_active(monitor);
+            (old, binding, active)
+        };
+        let final_epoch = stop_pipeline(old_pipeline);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.epochs.insert(monitor, final_epoch);
+        if active {
+            let epoch = next_epoch(final_epoch);
+            state.epochs.insert(monitor, epoch);
+            let sinks = collect_sinks(&state, monitor);
+            match host.start_pipeline(monitor, selection, epoch, binding, sinks) {
+                Ok(pipeline) => {
+                    state.pipelines.insert(monitor, pipeline);
+                }
+                Err(err) => {
+                    host.emit_event(PipelineEvent::CaptureState {
+                        monitor,
+                        state: CaptureState::Paused(PauseReason::CaptureUnavailable),
+                    });
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_topology<H: PipelineHost>(&self, host: &H, topology: &DisplayTopology) {
+        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        struct RestartTarget {
+            monitor: MonitorId,
+            selection: StreamSelection,
+        }
+        let mut stops: Vec<(MonitorId, ActivePipeline)> = Vec::new();
+        let mut restarts: Vec<RestartTarget> = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let active: Vec<MonitorId> = state.pipelines.keys().copied().collect();
+            for monitor in active {
+                let Some(info) = topology.monitor(monitor) else {
+                    state.table.remove_monitor(monitor);
+                    state.selections.remove(&monitor);
+                    if let Some(pipeline) = state.pipelines.remove(&monitor) {
+                        stops.push((monitor, pipeline));
+                    }
+                    continue;
+                };
+                let changed = state
+                    .pipelines
+                    .get(&monitor)
+                    .is_some_and(|p| p.started_info != *info);
+                if changed {
+                    let selection = state.selections.get(&monitor).copied().unwrap_or_default();
+                    if let Some(pipeline) = state.pipelines.remove(&monitor) {
+                        stops.push((monitor, pipeline));
+                    }
+                    if state.table.is_active(monitor) {
+                        restarts.push(RestartTarget {
+                            monitor,
+                            selection,
+                        });
+                    }
+                }
+            }
+        }
+        let mut final_epochs = Vec::with_capacity(stops.len());
+        for (monitor, pipeline) in stops {
+            final_epochs.push((monitor, stop_pipeline(pipeline)));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (monitor, final_epoch) in final_epochs {
+            state.epochs.insert(monitor, final_epoch);
+        }
+        for target in restarts {
+            if !state.table.is_active(target.monitor) {
+                continue;
+            }
+            let Some(binding) = host.binding(target.monitor) else {
+                tracing::warn!(
+                    monitor = ?target.monitor,
+                    "monitor binding unavailable during topology restart"
+                );
+                continue;
+            };
+            let epoch = next_epoch(state.epochs.get(&target.monitor).copied().unwrap_or(0));
+            state.epochs.insert(target.monitor, epoch);
+            let sinks = collect_sinks(&state, target.monitor);
+            match host.start_pipeline(target.monitor, target.selection, epoch, binding, sinks) {
+                Ok(pipeline) => {
+                    state.pipelines.insert(target.monitor, pipeline);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        monitor = ?target.monitor,
+                        error = %err,
+                        "failed to restart pipeline after topology change"
+                    );
+                }
+            }
+        }
+        drop(state);
+        host.emit_event(PipelineEvent::TopologyChanged(topology.clone()));
+    }
+
+    fn stop_all(&self) {
+        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+        let pipelines: Vec<(MonitorId, ActivePipeline)> = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.table = SubscriptionTable::new();
+            state.selections.clear();
+            state.pipelines.drain().collect()
+        };
+        let mut final_epochs = Vec::with_capacity(pipelines.len());
+        for (monitor, pipeline) in pipelines {
+            final_epochs.push((monitor, stop_pipeline(pipeline)));
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        for (monitor, final_epoch) in final_epochs {
+            state.epochs.insert(monitor, final_epoch);
+        }
+    }
+
+    fn force_keyframe(&self, monitor: MonitorId) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pipeline) = state.pipelines.get(&monitor) else {
+            return false;
+        };
+        pipeline.shared.push_command(Command::ForceKeyframe);
+        true
+    }
+
+    fn set_bitrate_kbps(&self, monitor: MonitorId, kbps: u32) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pipeline) = state.pipelines.get(&monitor) else {
+            return false;
+        };
+        let kbps = pipeline.shared.set_bitrate(kbps);
+        pipeline.shared.push_command(Command::SetBitrate(kbps));
+        true
+    }
+
+    fn stats(&self, monitor: MonitorId) -> Option<PipelineStatsSnapshot> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pipelines.get(&monitor).map(|p| p.shared.snapshot())
+    }
+
+    fn state(&self, monitor: MonitorId) -> Option<CaptureState> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.pipelines.get(&monitor).map(|p| p.shared.state())
+    }
+
+    fn active_monitors(&self) -> Vec<MonitorId> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut monitors: Vec<MonitorId> = state.pipelines.keys().copied().collect();
+        monitors.sort();
+        monitors
+    }
+}
+
+impl PipelineHost for ManagerInner {
+    fn binding(&self, monitor: MonitorId) -> Option<MonitorBinding> {
+        self.provider.binding(monitor)
+    }
+
+    fn start_pipeline(
+        &self,
+        monitor: MonitorId,
+        selection: StreamSelection,
+        epoch: u8,
+        binding: MonitorBinding,
+        sinks: Vec<Arc<dyn DatagramSink>>,
+    ) -> Result<ActivePipeline, HostError> {
+        let shared = Arc::new(PipelineShared::new(
+            monitor,
+            epoch,
+            self.config.default_bitrate_kbps,
+            sinks,
+            self.listeners.clone(),
+        ));
+        let ctx = shared.clone();
+        let provider = self.provider.clone();
+        let config = self.config.clone();
+        let started_info = binding.monitor.clone();
+        let join = thread::Builder::new()
+            .name(format!("rustmote-pipe-{}", monitor.0))
+            .spawn(move || {
+                run_pipeline_thread(ctx, provider, monitor, binding, selection, config);
+            })
+            .map_err(|e| HostError::Pipeline(format!("failed to spawn pipeline thread: {e}")))?;
+        Ok(ActivePipeline {
+            shared,
+            join: Some(join),
+            started_info,
+            selection,
+        })
+    }
+
+    fn emit_event(&self, event: PipelineEvent) {
+        self.emit(event);
+    }
 }
 
 fn collect_sinks(state: &ManagerState, monitor: MonitorId) -> Vec<Arc<dyn DatagramSink>> {
@@ -636,11 +1013,12 @@ fn collect_sinks(state: &ManagerState, monitor: MonitorId) -> Vec<Arc<dyn Datagr
         .collect()
 }
 
-fn stop_pipeline(pipeline: ActivePipeline) {
+fn stop_pipeline(mut pipeline: ActivePipeline) -> u8 {
     pipeline.shared.stop();
-    if let Some(join) = pipeline.join {
+    if let Some(join) = pipeline.join.take() {
         let _ = join.join();
     }
+    pipeline.shared.epoch.load(Ordering::SeqCst)
 }
 
 fn sleep_interruptible(ctx: &PipelineShared, duration_ms: u64) {
@@ -665,13 +1043,7 @@ impl PipelineManager {
     ) -> Result<Self, HostError> {
         let inner = Arc::new(ManagerInner {
             provider: provider.clone(),
-            state: Mutex::new(ManagerState {
-                table: SubscriptionTable::new(),
-                pipelines: HashMap::new(),
-                selections: HashMap::new(),
-                epochs: HashMap::new(),
-            }),
-            lifecycle: Mutex::new(()),
+            coordinator: PipelineCoordinator::new(),
             listeners: Arc::new(Mutex::new(Vec::new())),
             config,
         });
@@ -796,39 +1168,6 @@ impl ManagerInner {
         }
     }
 
-    fn start_pipeline(
-        &self,
-        monitor: MonitorId,
-        selection: StreamSelection,
-        epoch: u8,
-        binding: MonitorBinding,
-        sinks: Vec<Arc<dyn DatagramSink>>,
-    ) -> Result<ActivePipeline, HostError> {
-        let shared = Arc::new(PipelineShared::new(
-            monitor,
-            epoch,
-            self.config.default_bitrate_kbps,
-            sinks,
-            self.listeners.clone(),
-        ));
-        let ctx = shared.clone();
-        let provider = self.provider.clone();
-        let config = self.config.clone();
-        let started_info = binding.monitor.clone();
-        let join = thread::Builder::new()
-            .name(format!("rustmote-pipe-{}", monitor.0))
-            .spawn(move || {
-                run_pipeline_thread(ctx, provider, monitor, binding, selection, config);
-            })
-            .map_err(|e| HostError::Pipeline(format!("failed to spawn pipeline thread: {e}")))?;
-        Ok(ActivePipeline {
-            shared,
-            join: Some(join),
-            started_info,
-            selection,
-        })
-    }
-
     fn subscribe_viewer(
         &self,
         viewer: ViewerId,
@@ -836,91 +1175,12 @@ impl ManagerInner {
         selection: StreamSelection,
         sink: Arc<dyn DatagramSink>,
     ) -> Result<(), HostError> {
-        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        let binding = self
-            .provider
-            .binding(monitor)
-            .ok_or(HostError::MonitorNotFound(monitor))?;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let action = state.table.add(
-            monitor,
-            viewer.clone(),
-            Subscriber {
-                sink: sink.clone(),
-            },
-        );
-        let pipeline_exists = state.pipelines.contains_key(&monitor);
-        match action {
-            LifecycleAction::StartPipeline => {
-                state.selections.insert(monitor, selection);
-                let epoch = next_epoch(state.epochs.get(&monitor).copied().unwrap_or(0));
-                state.epochs.insert(monitor, epoch);
-                let sinks = collect_sinks(&state, monitor);
-                match self.start_pipeline(monitor, selection, epoch, binding, sinks) {
-                    Ok(pipeline) => {
-                        state.pipelines.insert(monitor, pipeline);
-                    }
-                    Err(err) => {
-                        state.table.remove(monitor, &viewer);
-                        state.selections.remove(&monitor);
-                        return Err(err);
-                    }
-                }
-            }
-            LifecycleAction::AddSubscriber => {
-                if pipeline_exists {
-                    let sinks = collect_sinks(&state, monitor);
-                    if let Some(pipeline) = state.pipelines.get(&monitor) {
-                        pipeline.shared.set_sinks(sinks);
-                        pipeline.shared.push_command(Command::ForceKeyframe);
-                    }
-                } else {
-                    // Defensive: subscribers existed without a live pipeline.
-                    state.selections.insert(monitor, selection);
-                    let epoch = next_epoch(state.epochs.get(&monitor).copied().unwrap_or(0));
-                    state.epochs.insert(monitor, epoch);
-                    let sinks = collect_sinks(&state, monitor);
-                    match self.start_pipeline(monitor, selection, epoch, binding, sinks) {
-                        Ok(pipeline) => {
-                            state.pipelines.insert(monitor, pipeline);
-                        }
-                        Err(err) => {
-                            state.table.remove(monitor, &viewer);
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(())
+        self.coordinator
+            .subscribe_viewer(self, viewer, monitor, selection, sink)
     }
 
     fn unsubscribe_viewer(&self, viewer: &str, monitor: MonitorId) -> bool {
-        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (action, removed) = state.table.remove(monitor, viewer);
-        if removed.is_none() {
-            return false;
-        }
-        match action {
-            LifecycleAction::StopPipeline => {
-                state.selections.remove(&monitor);
-                if let Some(pipeline) = state.pipelines.remove(&monitor) {
-                    let epoch = pipeline.shared.epoch.load(Ordering::SeqCst);
-                    state.epochs.insert(monitor, epoch);
-                    drop(state);
-                    stop_pipeline(pipeline);
-                }
-            }
-            LifecycleAction::RemoveSubscriber => {
-                if let Some(pipeline) = state.pipelines.get(&monitor) {
-                    pipeline.shared.set_sinks(collect_sinks(&state, monitor));
-                }
-            }
-            _ => {}
-        }
-        true
+        self.coordinator.unsubscribe_viewer(self, viewer, monitor)
     }
 
     fn set_selection(
@@ -928,170 +1188,35 @@ impl ManagerInner {
         monitor: MonitorId,
         selection: StreamSelection,
     ) -> Result<(), HostError> {
-        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(current) = state.pipelines.get(&monitor) else {
-            state.selections.insert(monitor, selection);
-            return Ok(());
-        };
-        if current.selection == selection {
-            return Ok(());
-        }
-        let old = state.pipelines.remove(&monitor).unwrap_or_else(|| unreachable!());
-        state
-            .epochs
-            .insert(monitor, old.shared.epoch.load(Ordering::SeqCst));
-        state.selections.insert(monitor, selection);
-        let binding = self
-            .provider
-            .binding(monitor)
-            .ok_or(HostError::MonitorNotFound(monitor))?;
-        drop(state);
-        stop_pipeline(old);
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.table.is_active(monitor) {
-            let epoch = next_epoch(state.epochs.get(&monitor).copied().unwrap_or(0));
-            state.epochs.insert(monitor, epoch);
-            let sinks = collect_sinks(&state, monitor);
-            match self.start_pipeline(monitor, selection, epoch, binding, sinks) {
-                Ok(pipeline) => {
-                    state.pipelines.insert(monitor, pipeline);
-                }
-                Err(err) => {
-                    self.emit(PipelineEvent::CaptureState {
-                        monitor,
-                        state: CaptureState::Paused(PauseReason::CaptureUnavailable),
-                    });
-                    return Err(err);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn force_keyframe(&self, monitor: MonitorId) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(pipeline) = state.pipelines.get(&monitor) else {
-            return false;
-        };
-        pipeline.shared.push_command(Command::ForceKeyframe);
-        true
-    }
-
-    fn set_bitrate_kbps(&self, monitor: MonitorId, kbps: u32) -> bool {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(pipeline) = state.pipelines.get(&monitor) else {
-            return false;
-        };
-        let kbps = pipeline.shared.set_bitrate(kbps);
-        pipeline.shared.push_command(Command::SetBitrate(kbps));
-        true
-    }
-
-    fn stats(&self, monitor: MonitorId) -> Option<PipelineStatsSnapshot> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.pipelines.get(&monitor).map(|p| p.shared.snapshot())
-    }
-
-    fn state(&self, monitor: MonitorId) -> Option<CaptureState> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.pipelines.get(&monitor).map(|p| p.shared.state())
-    }
-
-    fn active_monitors(&self) -> Vec<MonitorId> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let mut monitors: Vec<MonitorId> = state.pipelines.keys().copied().collect();
-        monitors.sort();
-        monitors
+        self.coordinator.set_selection(self, monitor, selection)
     }
 
     fn handle_topology(&self, topology: &DisplayTopology) {
-        let _op = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let active: Vec<MonitorId> = state.pipelines.keys().copied().collect();
-        let mut to_stop = Vec::new();
-        struct RestartPlan {
-            monitor: MonitorId,
-            selection: StreamSelection,
-            epoch: u8,
-            binding: MonitorBinding,
-        }
-        let mut restarts = Vec::new();
-        for monitor in active {
-            let Some(info) = topology.monitor(monitor) else {
-                if let Some(pipeline) = state.pipelines.remove(&monitor) {
-                    state
-                        .epochs
-                        .insert(monitor, pipeline.shared.epoch.load(Ordering::SeqCst));
-                    to_stop.push(pipeline);
-                }
-                state.table.remove_monitor(monitor);
-                state.selections.remove(&monitor);
-                continue;
-            };
-            let changed = state
-                .pipelines
-                .get(&monitor)
-                .is_some_and(|p| p.started_info != *info);
-            if changed && let Some(old) = state.pipelines.remove(&monitor) {
-                state
-                    .epochs
-                    .insert(monitor, old.shared.epoch.load(Ordering::SeqCst));
-                to_stop.push(old);
-                let selection = state.selections.get(&monitor).copied().unwrap_or_default();
-                if state.table.is_active(monitor)
-                    && let Some(binding) = self.provider.binding(monitor)
-                {
-                    let epoch = next_epoch(state.epochs.get(&monitor).copied().unwrap_or(0));
-                    state.epochs.insert(monitor, epoch);
-                    restarts.push(RestartPlan {
-                        monitor,
-                        selection,
-                        epoch,
-                        binding,
-                    });
-                }
-            }
-        }
-        drop(state);
-        for pipeline in to_stop {
-            stop_pipeline(pipeline);
-        }
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        for plan in restarts {
-            if !state.table.is_active(plan.monitor) {
-                continue;
-            }
-            let sinks = collect_sinks(&state, plan.monitor);
-            match self.start_pipeline(
-                plan.monitor,
-                plan.selection,
-                plan.epoch,
-                plan.binding,
-                sinks,
-            ) {
-                Ok(pipeline) => {
-                    state.pipelines.insert(plan.monitor, pipeline);
-                }
-                Err(err) => {
-                    tracing::warn!(monitor = ?plan.monitor, error = %err, "failed to restart pipeline");
-                }
-            }
-        }
-        drop(state);
-        self.emit(PipelineEvent::TopologyChanged(topology.clone()));
+        self.coordinator.handle_topology(self, topology);
     }
 
     fn stop_all(&self) {
-        let mut state = match self.state.lock() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let pipelines: Vec<ActivePipeline> = state.pipelines.drain().map(|(_, p)| p).collect();
-        drop(state);
-        for pipeline in pipelines {
-            stop_pipeline(pipeline);
-        }
+        self.coordinator.stop_all();
+    }
+
+    fn force_keyframe(&self, monitor: MonitorId) -> bool {
+        self.coordinator.force_keyframe(monitor)
+    }
+
+    fn set_bitrate_kbps(&self, monitor: MonitorId, kbps: u32) -> bool {
+        self.coordinator.set_bitrate_kbps(monitor, kbps)
+    }
+
+    fn stats(&self, monitor: MonitorId) -> Option<PipelineStatsSnapshot> {
+        self.coordinator.stats(monitor)
+    }
+
+    fn state(&self, monitor: MonitorId) -> Option<CaptureState> {
+        self.coordinator.state(monitor)
+    }
+
+    fn active_monitors(&self) -> Vec<MonitorId> {
+        self.coordinator.active_monitors()
     }
 }
 
@@ -1120,14 +1245,11 @@ struct HwPath {
     bridge: Option<CrossAdapterBridge>,
     slots_in_use: Vec<bool>,
     in_flight: VecDeque<InFlightMeta>,
-    assembler: AccessUnitAssembler,
-    last_content_slot: Option<usize>,
 }
 
 struct SwPath {
     encoder: SwH264Encoder,
     reader: BgraReadback,
-    assembler: AccessUnitAssembler,
     last_i420: Option<Vec<u8>>,
 }
 
@@ -1184,8 +1306,6 @@ fn build_video_path(
             bridge: None,
             slots_in_use: vec![false; HW_POOL_SIZE],
             in_flight: VecDeque::new(),
-            assembler: AccessUnitAssembler::new(),
-            last_content_slot: None,
         }))
     })();
     let local_err = match local_attempt {
@@ -1259,8 +1379,6 @@ fn build_video_path(
                 bridge: Some(bridge),
                 slots_in_use: vec![false; HW_POOL_SIZE],
                 in_flight: VecDeque::new(),
-                assembler: AccessUnitAssembler::new(),
-                last_content_slot: None,
             }));
         }
     }
@@ -1275,32 +1393,39 @@ fn build_video_path(
     Ok(VideoPath::Sw(SwPath {
         encoder,
         reader,
-        assembler: AccessUnitAssembler::new(),
         last_i420: None,
     }))
 }
 
-fn open_source(binding: &MonitorBinding) -> Result<Box<dyn FrameSource>, CaptureError> {
-    match DxgiCapture::new(binding) {
-        Ok(capture) => Ok(Box::new(capture)),
+/// Source selection policy: transient `AccessLost` (UAC secure desktop, lock,
+/// mode switch) must pause and retry DXGI rather than permanently falling back
+/// to WGC. WGC is only tried when DXGI is unavailable for another reason.
+fn open_source_policy<D, W, S>(dxgi_open: D, wgc_open: W) -> Result<S, CaptureError>
+where
+    D: FnOnce() -> Result<S, CaptureError>,
+    W: FnOnce() -> Result<S, CaptureError>,
+{
+    match dxgi_open() {
+        Ok(source) => Ok(source),
+        Err(dxgi_err @ CaptureError::AccessLost) => Err(dxgi_err),
         Err(dxgi_err) => {
             tracing::debug!(?dxgi_err, "DXGI duplication unavailable, trying WGC fallback");
-            match WgcCapture::new(binding) {
-                Ok(capture) => Ok(Box::new(capture)),
-                Err(wgc_err) => {
-                    if matches!(dxgi_err, CaptureError::AccessLost)
-                        || matches!(wgc_err, CaptureError::AccessLost)
-                    {
-                        Err(CaptureError::AccessLost)
-                    } else {
-                        Err(CaptureError::Unavailable(format!(
-                            "DXGI: {dxgi_err}; WGC: {wgc_err}"
-                        )))
-                    }
-                }
+            match wgc_open() {
+                Ok(source) => Ok(source),
+                Err(wgc_err @ CaptureError::AccessLost) => Err(wgc_err),
+                Err(wgc_err) => Err(CaptureError::Unavailable(format!(
+                    "DXGI: {dxgi_err}; WGC: {wgc_err}"
+                ))),
             }
         }
     }
+}
+
+fn open_source(binding: &MonitorBinding) -> Result<Box<dyn FrameSource>, CaptureError> {
+    open_source_policy(
+        || DxgiCapture::new(binding).map(|source| Box::new(source) as Box<dyn FrameSource>),
+        || WgcCapture::new(binding).map(|source| Box::new(source) as Box<dyn FrameSource>),
+    )
 }
 
 fn run_pipeline_thread(
@@ -1393,8 +1518,8 @@ fn run_pipeline_thread(
         ctx.emit(PipelineEvent::Restarted {
             monitor,
             stream_gen: epoch,
-            width: src_w,
-            height: src_h,
+            width: dst_w,
+            height: dst_h,
             backend: info.backend,
             encoder_kind: info.encoder_kind,
             encoder_name: info.encoder_name.clone(),
@@ -1459,7 +1584,7 @@ fn send_access_unit(
 ) -> bool {
     let monitor_id = wire_monitor_id(ctx.monitor);
     let stream_gen = ctx.epoch.load(Ordering::SeqCst);
-    packetizer.set_max_datagram_size(ctx.mtu_bytes());
+    packetizer.set_max_datagram_size(ctx.refresh_mtu());
     match packetizer.packetize_access_unit(
         &unit.data,
         monitor_id,
@@ -1480,22 +1605,7 @@ fn send_access_unit(
     }
 }
 
-fn handle_cursor(
-    ctx: &PipelineShared,
-    tracker: &mut CursorTracker,
-    frame: &CapturedFrame,
-) {
-    let Some(pointer) = &frame.pointer else {
-        return;
-    };
-    let epoch = ctx.epoch.load(Ordering::SeqCst);
-    let events: Vec<CursorDatagram> = tracker.on_pointer_update(
-        epoch,
-        frame.capture_ts_us,
-        pointer.shape.as_ref(),
-        (pointer.position_x, pointer.position_y),
-        pointer.visible,
-    );
+fn broadcast_cursor_events(ctx: &PipelineShared, events: Vec<CursorDatagram>) {
     if events.is_empty() {
         return;
     }
@@ -1506,11 +1616,86 @@ fn handle_cursor(
     ctx.record_cursor_datagrams(count);
 }
 
+fn handle_cursor(
+    ctx: &PipelineShared,
+    tracker: &mut CursorTracker,
+    frame: &CapturedFrame,
+) {
+    let Some(pointer) = &frame.pointer else {
+        return;
+    };
+    let epoch = ctx.epoch.load(Ordering::SeqCst);
+    let events = tracker.on_pointer_update(
+        epoch,
+        frame.capture_ts_us,
+        pointer.shape.as_ref(),
+        (pointer.position_x, pointer.position_y),
+        pointer.visible,
+        ctx.refresh_mtu(),
+    );
+    broadcast_cursor_events(ctx, events);
+}
+
+fn resend_cursor(ctx: &PipelineShared, tracker: &CursorTracker) {
+    let epoch = ctx.epoch.load(Ordering::SeqCst);
+    let events = tracker.resend_current(epoch, crate::monotonic_us(), ctx.refresh_mtu());
+    broadcast_cursor_events(ctx, events);
+}
+
 fn release_source(source: &mut dyn FrameSource) -> Result<(), CaptureError> {
     source.release()
 }
 
-/// Drain in-flight encoder outputs and forward assembled access units.
+fn release_outcome(err: CaptureError) -> SessionOutcome {
+    match err {
+        CaptureError::AccessLost => SessionOutcome::AccessLost,
+        CaptureError::ModeChanged { .. } => SessionOutcome::Reconfigure,
+        other => SessionOutcome::Fatal(other.to_string()),
+    }
+}
+
+const IN_FLIGHT_MAX_AGE: Duration = Duration::from_millis(500);
+
+/// Release GPU slots whose encoder output never arrived (rate-control skips,
+/// dropped samples) so the bounded pool cannot deadlock.
+fn expire_stale_in_flight(
+    slots_in_use: &mut [bool],
+    in_flight: &mut VecDeque<InFlightMeta>,
+    now: Instant,
+    max_age: Duration,
+) -> usize {
+    let mut expired = 0usize;
+    while let Some(front) = in_flight.front() {
+        if now.saturating_duration_since(front.submit_instant) < max_age {
+            break;
+        }
+        let meta = in_flight.pop_front().expect("front present");
+        if let Some(slot) = slots_in_use.get_mut(meta.slot) {
+            *slot = false;
+        }
+        expired += 1;
+    }
+    expired
+}
+
+/// Pop in-flight metadata and release the GPU slot only for VCL outputs.
+/// Parameter-set-only samples never consume a frame slot.
+fn take_meta_for_output(
+    in_flight: &mut VecDeque<InFlightMeta>,
+    slots_in_use: &mut [bool],
+    has_vcl: bool,
+) -> Option<InFlightMeta> {
+    if !has_vcl {
+        return None;
+    }
+    let meta = in_flight.pop_front()?;
+    if let Some(slot) = slots_in_use.get_mut(meta.slot) {
+        *slot = false;
+    }
+    Some(meta)
+}
+
+/// Drain in-flight encoder outputs and forward access units.
 fn drain_hw_outputs(
     ctx: &PipelineShared,
     hw: &mut HwPath,
@@ -1521,26 +1706,31 @@ fn drain_hw_outputs(
     let units = hw.encoder.poll_events()?;
     let mut saw_keyframe_boundary = false;
     for unit in units {
-        let Some(meta) = hw.in_flight.pop_front() else {
-            tracing::warn!("hardware encoder output without in-flight metadata");
+        let has_vcl = access_unit_has_vcl(&unit.data);
+        if !has_vcl {
+            packetizer.observe_access_unit(&unit.data);
+        }
+        let Some(meta) = take_meta_for_output(
+            &mut hw.in_flight,
+            &mut hw.slots_in_use,
+            has_vcl,
+        ) else {
+            if has_vcl {
+                tracing::warn!("hardware encoder output without in-flight metadata");
+            }
             continue;
         };
-        if meta.slot < hw.slots_in_use.len() {
-            hw.slots_in_use[meta.slot] = false;
-        }
         let encode_ms = meta.submit_instant.elapsed().as_secs_f32() * 1000.0;
-        if let Some(assembled) = hw.assembler.push(&unit.data) {
-            let is_keyframe = assembled.is_keyframe;
-            if is_keyframe {
-                *frames_since_idr = 0;
-            } else {
-                *frames_since_idr = frames_since_idr.saturating_add(1);
-            }
-            ctx.record_encoded(is_keyframe, meta.capture_ms, encode_ms);
-            send_access_unit(ctx, packetizer, &assembled, meta.frame_id, meta.capture_ts_us);
-            if !is_keyframe && *frames_since_idr >= gop_frames.max(1) {
-                saw_keyframe_boundary = true;
-            }
+        let is_keyframe = unit.is_keyframe;
+        if is_keyframe {
+            *frames_since_idr = 0;
+        } else {
+            *frames_since_idr = frames_since_idr.saturating_add(1);
+        }
+        ctx.record_encoded(is_keyframe, meta.capture_ms, encode_ms);
+        send_access_unit(ctx, packetizer, &unit, meta.frame_id, meta.capture_ts_us);
+        if !is_keyframe && *frames_since_idr >= gop_frames.max(1) {
+            saw_keyframe_boundary = true;
         }
     }
     Ok(saw_keyframe_boundary)
@@ -1559,8 +1749,10 @@ fn submit_hw_existing(
         return Ok(false);
     }
     let capture_start = Instant::now();
-    let input_texture: ID3D11Texture2D = if let Some(bridge) = &mut hw.bridge {
-        bridge.copy_to_local(slot)?
+    let input_texture: ID3D11Texture2D = if let Some(bridge) = &hw.bridge {
+        // Static-desktop refresh/PLI reuses the last copied encoder-device NV12
+        // texture; copying again would acquire the keyed mutex without a blit.
+        bridge.local_texture(slot)?
     } else {
         hw.converter.output_texture(slot)?.clone()
     };
@@ -1626,6 +1818,7 @@ fn run_hw_session(
         while let Some(command) = ctx.pop_command() {
             match command {
                 Command::ForceKeyframe => forced_idr = true,
+                Command::ResendCursor => resend_cursor(ctx, &tracker),
                 Command::SetBitrate(kbps) => {
                     if let Err(err) = hw.encoder.set_bitrate_kbps(kbps) {
                         tracing::warn!(error = %err, "set_bitrate failed");
@@ -1644,6 +1837,16 @@ fn run_hw_session(
                 tracing::warn!(error = %err, "hardware encoder event failure");
                 return SessionOutcome::Fatal(err.to_string());
             }
+        }
+
+        let expired = expire_stale_in_flight(
+            &mut hw.slots_in_use,
+            &mut hw.in_flight,
+            Instant::now(),
+            IN_FLIGHT_MAX_AGE,
+        );
+        if expired > 0 {
+            tracing::warn!(expired, "released stale in-flight encoder slots");
         }
 
         // Periodic IDR refresh / immediate PLI response without new desktop pixels.
@@ -1681,6 +1884,7 @@ fn run_hw_session(
                 Ok(Some(frame)) => {
                     let capture_start = Instant::now();
                     if (frame.width, frame.height) != (source_w, source_h) {
+                        drop(frame);
                         let _ = release_source(&mut *source);
                         return SessionOutcome::Reconfigure;
                     }
@@ -1690,7 +1894,10 @@ fn run_hw_session(
                     if frame.new_desktop {
                         ctx.record_captured();
                         let Some(slot) = hw.slots_in_use.iter().position(|in_use| !in_use) else {
-                            let _ = release_source(&mut *source);
+                            drop(frame);
+                            if let Err(err) = release_source(&mut *source) {
+                                return release_outcome(err);
+                            }
                             continue;
                         };
                         let blit = hw
@@ -1732,7 +1939,6 @@ fn run_hw_session(
                                                 capture_ms,
                                             });
                                             last_content_slot = Some(slot);
-                                            hw.last_content_slot = Some(slot);
                                             idle_gate.note_content(Instant::now());
                                             forced_idr = false;
                                         }
@@ -1754,12 +1960,10 @@ fn run_hw_session(
                     } else {
                         ctx.record_skipped_static();
                     }
+                    // Drop the captured surface reference before ReleaseFrame.
+                    drop(frame);
                     if let Err(err) = release_source(&mut *source) {
-                        return match err {
-                            CaptureError::AccessLost => SessionOutcome::AccessLost,
-                            CaptureError::ModeChanged { .. } => SessionOutcome::Reconfigure,
-                            other => SessionOutcome::Fatal(other.to_string()),
-                        };
+                        return release_outcome(err);
                     }
                     if let Err(outcome) = result {
                         return outcome;
@@ -1768,7 +1972,6 @@ fn run_hw_session(
                 Ok(None) => {}
                 Err(CaptureError::AccessLost) => return SessionOutcome::AccessLost,
                 Err(CaptureError::ModeChanged { .. }) => return SessionOutcome::Reconfigure,
-                Err(CaptureError::Timeout) => {}
                 Err(err) => {
                     tracing::warn!(error = %err, "capture acquire error");
                     return SessionOutcome::Fatal(err.to_string());
@@ -1817,16 +2020,18 @@ fn run_sw_session(
         let encode_start = Instant::now();
         let unit = sw.encoder.encode_i420(i420)?;
         let encode_ms = encode_start.elapsed().as_secs_f32() * 1000.0;
-        let Some(assembled) = sw.assembler.push(&unit.data) else {
+        if !access_unit_has_vcl(&unit.data) {
+            packetizer.observe_access_unit(&unit.data);
             return Ok(());
-        };
-        let is_keyframe = assembled.is_keyframe;
+        }
+        let is_keyframe = unit.is_keyframe;
         let frame_id = next_frame_id(frame_counter);
         ctx.record_encoded(is_keyframe, capture_ms, encode_ms);
-        send_access_unit(ctx, packetizer, &assembled, frame_id, capture_ts_us);
+        send_access_unit(ctx, packetizer, &unit, frame_id, capture_ts_us);
         Ok(())
     };
 
+    let mut bgra = Vec::new();
     loop {
         if ctx.stop.load(Ordering::SeqCst) {
             return SessionOutcome::Stop;
@@ -1834,6 +2039,7 @@ fn run_sw_session(
         while let Some(command) = ctx.pop_command() {
             match command {
                 Command::ForceKeyframe => forced_idr = true,
+                Command::ResendCursor => resend_cursor(ctx, &tracker),
                 Command::SetBitrate(kbps) => {
                     if let Err(err) = sw.encoder.set_bitrate_kbps(kbps) {
                         tracing::warn!(error = %err, "software set_bitrate failed");
@@ -1865,18 +2071,19 @@ fn run_sw_session(
             Ok(Some(frame)) => {
                 let capture_start = Instant::now();
                 if (frame.width, frame.height) != (source_w, source_h) {
+                    drop(frame);
                     let _ = release_source(&mut *source);
                     return SessionOutcome::Reconfigure;
                 }
                 handle_cursor(ctx, &mut tracker, &frame);
                 if frame.new_desktop {
                     ctx.record_captured();
-                    let mut bgra = Vec::new();
                     if let Err(err) = sw.reader.read_bgra(
                         source.context(),
                         &frame.texture,
                         &mut bgra,
                     ) {
+                        drop(frame);
                         let _ = release_source(&mut *source);
                         return SessionOutcome::Fatal(err.to_string());
                     }
@@ -1902,12 +2109,9 @@ fn run_sw_session(
                         capture_ts_us,
                         force,
                     );
+                    drop(frame);
                     if let Err(err) = release_source(&mut *source) {
-                        return match err {
-                            CaptureError::AccessLost => SessionOutcome::AccessLost,
-                            CaptureError::ModeChanged { .. } => SessionOutcome::Reconfigure,
-                            other => SessionOutcome::Fatal(other.to_string()),
-                        };
+                        return release_outcome(err);
                     }
                     match result {
                         Ok(()) => {
@@ -1922,19 +2126,15 @@ fn run_sw_session(
                     }
                 } else {
                     ctx.record_skipped_static();
+                    drop(frame);
                     if let Err(err) = release_source(&mut *source) {
-                        return match err {
-                            CaptureError::AccessLost => SessionOutcome::AccessLost,
-                            CaptureError::ModeChanged { .. } => SessionOutcome::Reconfigure,
-                            other => SessionOutcome::Fatal(other.to_string()),
-                        };
+                        return release_outcome(err);
                     }
                 }
             }
             Ok(None) => {}
             Err(CaptureError::AccessLost) => return SessionOutcome::AccessLost,
             Err(CaptureError::ModeChanged { .. }) => return SessionOutcome::Reconfigure,
-            Err(CaptureError::Timeout) => {}
             Err(err) => return SessionOutcome::Fatal(err.to_string()),
         }
     }
@@ -2039,5 +2239,392 @@ mod tests {
         let mut disabled = IdleGate::new(0);
         disabled.note_content(start);
         assert!(!disabled.due(start + Duration::from_secs(10)));
+    }
+
+    struct FakeSink;
+
+    impl DatagramSink for FakeSink {
+        fn max_datagram_size(&self) -> Option<usize> {
+            Some(1150)
+        }
+
+        fn send_datagram(
+            &self,
+            _header: &DatagramHeader,
+            _payload: &[u8],
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    struct DynamicMtuSink {
+        mtu: Arc<AtomicUsize>,
+    }
+
+    impl DatagramSink for DynamicMtuSink {
+        fn max_datagram_size(&self) -> Option<usize> {
+            Some(self.mtu.load(Ordering::SeqCst))
+        }
+
+        fn send_datagram(
+            &self,
+            _header: &DatagramHeader,
+            _payload: &[u8],
+        ) -> Result<(), HostError> {
+            Ok(())
+        }
+    }
+
+    fn fake_binding(monitor: MonitorId, x: i32) -> MonitorBinding {
+        MonitorBinding {
+            monitor: MonitorInfo {
+                id: monitor,
+                name: format!("fake-{}", monitor.0),
+                bounds_px: RectPx {
+                    x,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                },
+                dpi_scale: 1.0,
+                refresh_mhz: 60_000,
+                is_primary: x == 0,
+                is_virtual: false,
+            },
+            device_name: format!(r"\\.\DISPLAY{}", monitor.0 + 1),
+            hmonitor: 0,
+            adapter_luid: 0x1234,
+        }
+    }
+
+    struct FakeHost {
+        bindings: Mutex<HashMap<MonitorId, MonitorBinding>>,
+        started: Mutex<Vec<(MonitorId, StreamSelection, u8)>>,
+        events: Mutex<Vec<PipelineEvent>>,
+        bump_on_stop: bool,
+    }
+
+    impl FakeHost {
+        fn new(monitor: MonitorId, bump_on_stop: bool) -> Self {
+            let mut bindings = HashMap::new();
+            bindings.insert(monitor, fake_binding(monitor, 0));
+            Self {
+                bindings: Mutex::new(bindings),
+                started: Mutex::new(Vec::new()),
+                events: Mutex::new(Vec::new()),
+                bump_on_stop,
+            }
+        }
+
+        fn started_epochs(&self) -> Vec<u8> {
+            self.started
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(_, _, epoch)| *epoch)
+                .collect()
+        }
+    }
+
+    impl PipelineHost for FakeHost {
+        fn binding(&self, monitor: MonitorId) -> Option<MonitorBinding> {
+            self.bindings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&monitor)
+                .cloned()
+        }
+
+        fn start_pipeline(
+            &self,
+            monitor: MonitorId,
+            selection: StreamSelection,
+            epoch: u8,
+            binding: MonitorBinding,
+            sinks: Vec<Arc<dyn DatagramSink>>,
+        ) -> Result<ActivePipeline, HostError> {
+            self.started
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((monitor, selection, epoch));
+            let listeners: EventListeners = Arc::new(Mutex::new(Vec::new()));
+            let shared = Arc::new(PipelineShared::new(
+                monitor,
+                epoch,
+                1000,
+                sinks,
+                listeners,
+            ));
+            let ctx = shared.clone();
+            let bump_on_stop = self.bump_on_stop;
+            let join = thread::Builder::new()
+                .name(format!("fake-pipe-{}", monitor.0))
+                .spawn(move || {
+                    while !ctx.stop.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    // Simulate a session thread bumping stream_gen right
+                    // before it observes stop and exits (the pre-fix race).
+                    if bump_on_stop {
+                        ctx.bump_epoch();
+                    }
+                })
+                .map_err(|e| HostError::Pipeline(format!("fake spawn failed: {e}")))?;
+            Ok(ActivePipeline {
+                shared,
+                join: Some(join),
+                started_info: binding.monitor,
+                selection,
+            })
+        }
+
+        fn emit_event(&self, event: PipelineEvent) {
+            self.events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(event);
+        }
+    }
+
+    #[test]
+    fn set_selection_joins_old_thread_before_bumping_stream_gen() {
+        let monitor = MonitorId(0);
+        let host = FakeHost::new(monitor, true);
+        let coordinator = PipelineCoordinator::new();
+        coordinator
+            .subscribe_viewer(
+                &host,
+                "viewer".into(),
+                monitor,
+                StreamSelection::default(),
+                Arc::new(FakeSink),
+            )
+            .unwrap();
+        coordinator
+            .set_selection(&host, monitor, StreamSelection::new(1280, 720, 60))
+            .unwrap();
+        // Old pipeline started at epoch 1, bumped to 2 while stopping after
+        // the join; the restarted pipeline must use 3, never duplicate 2.
+        assert_eq!(host.started_epochs(), vec![1, 3]);
+        coordinator.stop_all();
+        assert!(coordinator.active_monitors().is_empty());
+    }
+
+    #[test]
+    fn unsubscribe_then_resubscribe_uses_fresh_epoch() {
+        let monitor = MonitorId(0);
+        let host = FakeHost::new(monitor, true);
+        let coordinator = PipelineCoordinator::new();
+        coordinator
+            .subscribe_viewer(
+                &host,
+                "viewer".into(),
+                monitor,
+                StreamSelection::default(),
+                Arc::new(FakeSink),
+            )
+            .unwrap();
+        assert!(coordinator.unsubscribe_viewer(&host, "viewer", monitor));
+        coordinator
+            .subscribe_viewer(
+                &host,
+                "viewer".into(),
+                monitor,
+                StreamSelection::default(),
+                Arc::new(FakeSink),
+            )
+            .unwrap();
+        assert_eq!(host.started_epochs(), vec![1, 3]);
+        coordinator.stop_all();
+    }
+
+    #[test]
+    fn topology_restart_joins_old_thread_before_bumping_stream_gen() {
+        let monitor = MonitorId(0);
+        let host = FakeHost::new(monitor, true);
+        let coordinator = PipelineCoordinator::new();
+        coordinator
+            .subscribe_viewer(
+                &host,
+                "viewer".into(),
+                monitor,
+                StreamSelection::default(),
+                Arc::new(FakeSink),
+            )
+            .unwrap();
+        let topology = DisplayTopology {
+            generation: 2,
+            monitors: vec![fake_binding(monitor, 1920).monitor],
+        };
+        coordinator.handle_topology(&host, &topology);
+        assert_eq!(host.started_epochs(), vec![1, 3]);
+        coordinator.stop_all();
+    }
+
+    #[test]
+    fn shutdown_prevents_topology_callback_from_orphaning_a_pipeline() {
+        let monitor = MonitorId(0);
+        let host = FakeHost::new(monitor, false);
+        let coordinator = PipelineCoordinator::new();
+        coordinator
+            .subscribe_viewer(
+                &host,
+                "viewer".into(),
+                monitor,
+                StreamSelection::default(),
+                Arc::new(FakeSink),
+            )
+            .unwrap();
+        coordinator.stop_all();
+        assert!(coordinator.active_monitors().is_empty());
+        assert!(coordinator.stats(monitor).is_none());
+        let topology = DisplayTopology {
+            generation: 3,
+            monitors: vec![fake_binding(monitor, 1920).monitor],
+        };
+        coordinator.handle_topology(&host, &topology);
+        assert_eq!(
+            host.started_epochs().len(),
+            1,
+            "topology callback restarted a pipeline after shutdown"
+        );
+        assert!(coordinator.active_monitors().is_empty());
+    }
+
+    #[test]
+    fn set_selection_keeps_running_pipeline_when_binding_disappears() {
+        let monitor = MonitorId(0);
+        let host = FakeHost::new(monitor, false);
+        let coordinator = PipelineCoordinator::new();
+        coordinator
+            .subscribe_viewer(
+                &host,
+                "viewer".into(),
+                monitor,
+                StreamSelection::default(),
+                Arc::new(FakeSink),
+            )
+            .unwrap();
+        host.bindings.lock().unwrap().remove(&monitor);
+        let err = coordinator
+            .set_selection(&host, monitor, StreamSelection::new(1280, 720, 60))
+            .unwrap_err();
+        assert!(matches!(err, HostError::MonitorNotFound(m) if m == monitor));
+        assert_eq!(coordinator.active_monitors(), vec![monitor]);
+        assert!(coordinator.stats(monitor).is_some());
+        coordinator.stop_all();
+        assert!(coordinator.active_monitors().is_empty());
+    }
+
+    #[test]
+    fn pipeline_shared_refreshes_mtu_from_live_sinks() {
+        let mtu = Arc::new(AtomicUsize::new(1150));
+        let sink = Arc::new(DynamicMtuSink { mtu: mtu.clone() });
+        let listeners: EventListeners = Arc::new(Mutex::new(Vec::new()));
+        let shared = PipelineShared::new(MonitorId(0), 1, 1000, vec![sink.clone()], listeners);
+        assert_eq!(shared.refresh_mtu(), 1150);
+        mtu.store(900, Ordering::SeqCst);
+        assert_eq!(shared.refresh_mtu(), 900);
+        let fast = Arc::new(DynamicMtuSink {
+            mtu: Arc::new(AtomicUsize::new(1100)),
+        });
+        shared.set_sinks(vec![sink, fast]);
+        assert_eq!(shared.refresh_mtu(), 900);
+    }
+
+    #[test]
+    fn open_source_policy_retries_dxgi_after_access_lost_without_wgc() {
+        use std::cell::Cell;
+        let wgc_called = Cell::new(false);
+        let lost: Result<u8, CaptureError> = open_source_policy(
+            || Err(CaptureError::AccessLost),
+            || {
+                wgc_called.set(true);
+                Ok(2)
+            },
+        );
+        assert!(matches!(lost, Err(CaptureError::AccessLost)));
+        assert!(!wgc_called.get(), "WGC must not be opened on AccessLost");
+
+        // After the UAC prompt closes, the next attempt acquires DXGI again.
+        let recovered: Result<u8, CaptureError> = open_source_policy(
+            || Ok(1),
+            || {
+                wgc_called.set(true);
+                Ok(2)
+            },
+        );
+        assert_eq!(recovered.unwrap(), 1);
+        assert!(!wgc_called.get());
+
+        let fallback: Result<u8, CaptureError> = open_source_policy(
+            || Err(CaptureError::Unavailable("no dxgi".into())),
+            || Ok(2),
+        );
+        assert_eq!(fallback.unwrap(), 2);
+        let lost_fallback: Result<u8, CaptureError> = open_source_policy(
+            || Err(CaptureError::Unavailable("no dxgi".into())),
+            || Err(CaptureError::AccessLost),
+        );
+        assert!(matches!(lost_fallback, Err(CaptureError::AccessLost)));
+    }
+
+    #[test]
+    fn parameter_set_output_does_not_consume_in_flight_slot() {
+        let now = Instant::now();
+        let mut slots = [true, true];
+        let mut in_flight = VecDeque::from([
+            InFlightMeta {
+                slot: 0,
+                frame_id: 10,
+                capture_ts_us: 1,
+                submit_instant: now,
+                capture_ms: 0.5,
+            },
+            InFlightMeta {
+                slot: 1,
+                frame_id: 11,
+                capture_ts_us: 2,
+                submit_instant: now,
+                capture_ms: 0.5,
+            },
+        ]);
+        assert!(take_meta_for_output(&mut in_flight, &mut slots, false).is_none());
+        assert_eq!(in_flight.len(), 2);
+        assert_eq!(slots, [true, true]);
+        let meta = take_meta_for_output(&mut in_flight, &mut slots, true).expect("IDR meta");
+        assert_eq!(meta.frame_id, 10);
+        assert_eq!(slots, [false, true]);
+        assert_eq!(in_flight.len(), 1);
+    }
+
+    #[test]
+    fn stale_in_flight_frames_release_slots() {
+        let now = Instant::now();
+        let stale = now - Duration::from_millis(600);
+        let mut slots = [true, true];
+        let mut in_flight = VecDeque::from([
+            InFlightMeta {
+                slot: 0,
+                frame_id: 1,
+                capture_ts_us: 1,
+                submit_instant: stale,
+                capture_ms: 0.5,
+            },
+            InFlightMeta {
+                slot: 1,
+                frame_id: 2,
+                capture_ts_us: 2,
+                submit_instant: now,
+                capture_ms: 0.5,
+            },
+        ]);
+        assert_eq!(
+            expire_stale_in_flight(&mut slots, &mut in_flight, now, IN_FLIGHT_MAX_AGE),
+            1
+        );
+        assert_eq!(slots, [false, true]);
+        assert_eq!(in_flight.len(), 1);
+        assert_eq!(in_flight.front().unwrap().slot, 1);
     }
 }

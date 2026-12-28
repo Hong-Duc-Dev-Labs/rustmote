@@ -162,10 +162,12 @@ fn enumerate_h264_hw_mfts() -> Result<Vec<IMFActivate>, HostError> {
     }
     let mut out = Vec::new();
     if !activates_ptr.is_null() && count > 0 {
-        // SAFETY: MFTEnumEx allocated `count` activatable entries via CoTaskMemAlloc.
-        let slice = unsafe { std::slice::from_raw_parts(activates_ptr, count as usize) };
+        // SAFETY: MFTEnumEx allocated `count` owned `Option<IMFActivate>` slots
+        // via CoTaskMemAlloc. Move each interface out with `take` so the
+        // original array does not leak one COM reference per entry when freed.
+        let slice = unsafe { std::slice::from_raw_parts_mut(activates_ptr, count as usize) };
         for item in slice {
-            if let Some(activate) = item.clone() {
+            if let Some(activate) = item.take() {
                 out.push(activate);
             }
         }
@@ -177,7 +179,8 @@ fn enumerate_h264_hw_mfts() -> Result<Vec<IMFActivate>, HostError> {
 }
 
 fn set_common_attributes(media_type: &IMFMediaType, settings: &EncoderSettings) {
-    let _ = unsafe { media_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_ratio(settings.height, settings.width)) };
+    // MF_MT_FRAME_SIZE packs width in the high 32 bits and height in the low 32 bits.
+    let _ = unsafe { media_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_ratio(settings.width, settings.height)) };
     let _ = unsafe { media_type.SetUINT64(&MF_MT_FRAME_RATE, pack_ratio(settings.fps, 1)) };
     let _ = unsafe { media_type.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack_ratio(1, 1)) };
     let _ = unsafe {
@@ -315,69 +318,71 @@ fn activate_mft(
     settings: &EncoderSettings,
 ) -> Result<MfH264Encoder, HostError> {
     let transform: IMFTransform = unsafe { activate.ActivateObject()? };
-    if let Ok(attributes) = unsafe { transform.GetAttributes() } {
-        let _ = unsafe { attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
-        let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };
+    let configured = (|| -> Result<MfH264Encoder, HostError> {
+        if let Ok(attributes) = unsafe { transform.GetAttributes() } {
+            let _ = unsafe { attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
+            let _ = unsafe { attributes.SetUINT32(&MF_LOW_LATENCY, 1) };
+        }
+
+        let mut token = 0u32;
+        let mut manager: Option<IMFDXGIDeviceManager> = None;
+        unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager)? };
+        let manager = manager.ok_or_else(|| HostError::Encode("no DXGI device manager".into()))?;
+        unsafe { manager.ResetDevice(&gpu.device, token)? };
+        let manager_raw = windows::core::Interface::as_raw(&manager) as usize;
+        unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager_raw)? };
+
+        let codec: Option<ICodecAPI> = transform.cast().ok();
+        if let Some(codec) = &codec {
+            configure_codec(codec, settings);
+        }
+        set_output_type(&transform, settings)?;
+        set_input_type(&transform, settings)?;
+        if let Some(codec) = &codec {
+            configure_codec(codec, settings);
+        }
+
+        let output_info = unsafe { transform.GetOutputStreamInfo(0)? };
+        let provides_samples =
+            (output_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
+        let output_buffer_size = output_info.cbSize;
+        tracing::debug!(
+            encoder = %friendly_name(activate),
+            provides_samples,
+            output_buffer_size,
+            output_flags = format!("{:#x}", output_info.dwFlags),
+            "MFT configured"
+        );
+
+        unsafe {
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        }
+        let events: IMFMediaEventGenerator = transform.cast()?;
+
+        Ok(MfH264Encoder {
+            activate: activate.clone(),
+            transform,
+            events,
+            codec,
+            settings: settings.clone(),
+            encoder_name: friendly_name(activate),
+            provides_samples,
+            output_buffer_size,
+            need_input: 0,
+            force_keyframe_pending: false,
+            first_frame_sent: false,
+            shutdown_called: false,
+        })
+    })();
+    if configured.is_err() {
+        let _ = unsafe { activate.ShutdownObject() };
     }
-
-    let mut token = 0u32;
-    let mut manager: Option<IMFDXGIDeviceManager> = None;
-    unsafe { MFCreateDXGIDeviceManager(&mut token, &mut manager)? };
-    let manager = manager.ok_or_else(|| HostError::Encode("no DXGI device manager".into()))?;
-    unsafe { manager.ResetDevice(&gpu.device, token)? };
-    let manager_raw = windows::core::Interface::as_raw(&manager) as usize;
-    unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager_raw)? };
-
-    let codec: Option<ICodecAPI> = transform.cast().ok();
-    if let Some(codec) = &codec {
-        configure_codec(codec, settings);
-    }
-    set_output_type(&transform, settings)?;
-    set_input_type(&transform, settings)?;
-    if let Some(codec) = &codec {
-        configure_codec(codec, settings);
-    }
-
-    let output_info = unsafe { transform.GetOutputStreamInfo(0)? };
-    let provides_samples =
-        (output_info.dwFlags & MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32) != 0;
-    let output_buffer_size = output_info.cbSize;
-    tracing::debug!(
-        encoder = %friendly_name(activate),
-        provides_samples,
-        output_buffer_size,
-        output_flags = format!("{:#x}", output_info.dwFlags),
-        "MFT configured"
-    );
-
-    unsafe {
-        transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
-        transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
-    }
-    let events: IMFMediaEventGenerator = transform.cast()?;
-
-    Ok(MfH264Encoder {
-        gpu: gpu.clone(),
-        activate: activate.clone(),
-        transform,
-        events,
-        codec,
-        settings: settings.clone(),
-        encoder_name: friendly_name(activate),
-        provides_samples,
-        output_buffer_size,
-        need_input: 0,
-        force_keyframe_pending: false,
-        first_frame_sent: false,
-        total_inputs: 0,
-        total_outputs: 0,
-        shutdown_called: false,
-    })
+    configured
 }
 
 /// Media Foundation asynchronous hardware H.264 encoder bound to a D3D11 device.
 pub struct MfH264Encoder {
-    gpu: GpuDevice,
     activate: IMFActivate,
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
@@ -389,8 +394,6 @@ pub struct MfH264Encoder {
     need_input: u32,
     force_keyframe_pending: bool,
     first_frame_sent: bool,
-    total_inputs: u64,
-    total_outputs: u64,
     shutdown_called: bool,
 }
 
@@ -447,33 +450,8 @@ impl MfH264Encoder {
     }
 
     #[must_use]
-    pub fn settings(&self) -> &EncoderSettings {
-        &self.settings
-    }
-
-    #[must_use]
-    pub fn adapter_luid(&self) -> u64 {
-        self.gpu.adapter_luid
-    }
-
-    #[must_use]
     pub fn can_input(&self) -> bool {
         self.need_input > 0
-    }
-
-    #[must_use]
-    pub fn provides_samples(&self) -> bool {
-        self.provides_samples
-    }
-
-    #[must_use]
-    pub fn total_inputs(&self) -> u64 {
-        self.total_inputs
-    }
-
-    #[must_use]
-    pub fn total_outputs(&self) -> u64 {
-        self.total_outputs
     }
 
     /// Request an IDR on the next submitted frame.
@@ -537,7 +515,6 @@ impl MfH264Encoder {
                 self.need_input = self.need_input.saturating_sub(1);
                 self.force_keyframe_pending = false;
                 self.first_frame_sent = true;
-                self.total_inputs = self.total_inputs.saturating_add(1);
                 Ok(true)
             }
             Err(err) if err.code() == MF_E_NOTACCEPTING => {
@@ -611,7 +588,6 @@ impl MfH264Encoder {
                 let normalized = normalize_access_unit(&data);
                 let nals = split_annex_b(&normalized);
                 let keyframe = is_keyframe(&nals);
-                self.total_outputs = self.total_outputs.saturating_add(1);
                 Ok(Some(EncodedAccessUnit {
                     data: normalized,
                     is_keyframe: keyframe,
@@ -629,6 +605,11 @@ impl MfH264Encoder {
                     let _ = ManuallyDrop::take(&mut buffer.pSample);
                     let _ = ManuallyDrop::take(&mut buffer.pEvents);
                 }
+                // Intel QSV publishes its SPS/PPS only after the first input
+                // and signals a stream change. Renegotiate the output type,
+                // then return to the event loop: an asynchronous MFT posts a
+                // new METransformHaveOutput for the pending input, while an
+                // immediate ProcessOutput call fails with E_UNEXPECTED.
                 set_output_type(&self.transform, &self.settings)?;
                 Ok(None)
             }

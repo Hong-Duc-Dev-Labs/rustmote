@@ -2,7 +2,6 @@
 
 use std::ffi::c_void;
 
-use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
@@ -13,8 +12,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_MORE_DATA, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_MOVE_RECT, DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter1, IDXGIFactory1,
-    IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 
 use crate::capture::{
@@ -30,11 +29,64 @@ use crate::monotonic_us;
 pub struct DxgiCapture {
     gpu: GpuDevice,
     duplication: IDXGIOutputDuplication,
+    pointer: DxgiPointerState,
     width: u32,
     height: u32,
     acquired: bool,
-    dirty_scratch: Vec<RECT>,
-    move_scratch: Vec<DXGI_OUTDUPL_MOVE_RECT>,
+}
+
+/// Converts DXGI's output-relative cursor bitmap position into virtual-desktop
+/// hotspot coordinates, preserving state on shape-only updates.
+#[derive(Debug, Clone)]
+struct DxgiPointerState {
+    desktop_left: i32,
+    desktop_top: i32,
+    hotspot: (i32, i32),
+    last_position: Option<(i32, i32)>,
+    last_visible: bool,
+}
+
+impl DxgiPointerState {
+    fn new(binding: &MonitorBinding) -> Self {
+        Self {
+            desktop_left: binding.monitor.bounds_px.x,
+            desktop_top: binding.monitor.bounds_px.y,
+            hotspot: (0, 0),
+            last_position: None,
+            last_visible: false,
+        }
+    }
+
+    fn apply(
+        &mut self,
+        last_mouse_update_time: i64,
+        raw_position: (i32, i32),
+        raw_visible: bool,
+        shape: Option<CursorShape>,
+    ) -> Option<PointerUpdate> {
+        if let Some(shape) = &shape {
+            self.hotspot = (shape.hotspot_x, shape.hotspot_y);
+        }
+        // DXGI zeroes PointerPosition when no mouse update occurred in this
+        // frame (e.g. pointer-shape-only frames). Only trust it with a timestamp.
+        if last_mouse_update_time != 0 {
+            self.last_position = Some((
+                self.desktop_left.saturating_add(raw_position.0).saturating_add(self.hotspot.0),
+                self.desktop_top.saturating_add(raw_position.1).saturating_add(self.hotspot.1),
+            ));
+            self.last_visible = raw_visible;
+        }
+        if shape.is_none() && last_mouse_update_time == 0 {
+            return None;
+        }
+        let (position_x, position_y) = self.last_position?;
+        Some(PointerUpdate {
+            position_x,
+            position_y,
+            visible: self.last_visible,
+            shape,
+        })
+    }
 }
 
 impl DxgiCapture {
@@ -65,95 +117,31 @@ impl DxgiCapture {
         Ok(Self {
             gpu,
             duplication,
+            pointer: DxgiPointerState::new(binding),
             width,
             height,
             acquired: false,
-            dirty_scratch: Vec::new(),
-            move_scratch: Vec::new(),
         })
     }
 
-    fn extract_pointer(
-        &self,
-        frame_info: &DXGI_OUTDUPL_FRAME_INFO,
-    ) -> Option<PointerUpdate> {
+    fn extract_pointer(&mut self, frame_info: &DXGI_OUTDUPL_FRAME_INFO) -> Option<PointerUpdate> {
         if frame_info.LastMouseUpdateTime == 0 && frame_info.PointerShapeBufferSize == 0 {
             return None;
         }
-        let position_x = frame_info.PointerPosition.Position.x;
-        let position_y = frame_info.PointerPosition.Position.y;
-        let visible = frame_info.PointerPosition.Visible.as_bool();
         let shape = if frame_info.PointerShapeBufferSize > 0 {
             query_pointer_shape(&self.duplication, frame_info.PointerShapeBufferSize)
         } else {
             None
         };
-        Some(PointerUpdate {
-            position_x,
-            position_y,
-            visible,
+        self.pointer.apply(
+            frame_info.LastMouseUpdateTime,
+            (
+                frame_info.PointerPosition.Position.x,
+                frame_info.PointerPosition.Position.y,
+            ),
+            frame_info.PointerPosition.Visible.as_bool(),
             shape,
-        })
-    }
-
-    fn query_dirty_rects(&mut self) -> u32 {
-        let mut required = 0u32;
-        let first = unsafe {
-            self.duplication
-                .GetFrameDirtyRects(0, std::ptr::null_mut(), &mut required)
-        };
-        if first.is_ok() && required == 0 {
-            return 0;
-        }
-        let count = required as usize / std::mem::size_of::<RECT>();
-        if count == 0 {
-            return 0;
-        }
-        if self.dirty_scratch.len() < count {
-            self.dirty_scratch.resize(count, RECT::default());
-        }
-        let mut buf_size = (self.dirty_scratch.len() * std::mem::size_of::<RECT>()) as u32;
-        match unsafe {
-            self.duplication.GetFrameDirtyRects(
-                buf_size,
-                self.dirty_scratch.as_mut_ptr(),
-                &mut buf_size,
-            )
-        } {
-            Ok(()) => (buf_size as usize / std::mem::size_of::<RECT>()) as u32,
-            Err(_) => 0,
-        }
-    }
-
-    fn query_moved_rects(&mut self) -> u32 {
-        let mut required = 0u32;
-        let first = unsafe {
-            self.duplication
-                .GetFrameMoveRects(0, std::ptr::null_mut(), &mut required)
-        };
-        if first.is_ok() && required == 0 {
-            return 0;
-        }
-        let count = required as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>();
-        if count == 0 {
-            return 0;
-        }
-        if self.move_scratch.len() < count {
-            self.move_scratch
-                .resize(count, DXGI_OUTDUPL_MOVE_RECT::default());
-        }
-        let mut buf_size =
-            (self.move_scratch.len() * std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32;
-        match unsafe {
-            self.duplication.GetFrameMoveRects(
-                buf_size,
-                self.move_scratch.as_mut_ptr(),
-                &mut buf_size,
-            )
-        } {
-            Ok(()) => (buf_size as usize / std::mem::size_of::<DXGI_OUTDUPL_MOVE_RECT>()) as u32,
-            Err(_) => 0,
-        }
+        )
     }
 }
 
@@ -232,11 +220,6 @@ impl FrameSource for DxgiCapture {
 
         let new_desktop =
             frame_info.LastPresentTime != 0 || frame_info.AccumulatedFrames > 0;
-        let (dirty_rects, moved_rects) = if new_desktop && frame_info.TotalMetadataBufferSize > 0 {
-            (self.query_dirty_rects(), self.query_moved_rects())
-        } else {
-            (0, 0)
-        };
         let pointer = self.extract_pointer(&frame_info);
         let capture_ts_us = monotonic_us();
         Ok(Some(CapturedFrame {
@@ -244,8 +227,6 @@ impl FrameSource for DxgiCapture {
             width: tex_w,
             height: tex_h,
             new_desktop,
-            dirty_rects,
-            moved_rects,
             capture_ts_us,
             pointer,
         }))
@@ -402,6 +383,88 @@ fn query_pointer_shape(
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
+
+    fn pointer_binding(x: i32, y: i32, width: u32, height: u32) -> MonitorBinding {
+        MonitorBinding {
+            monitor: rustmote_core::MonitorInfo {
+                id: rustmote_core::MonitorId(0),
+                name: "test".into(),
+                bounds_px: rustmote_core::RectPx {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+                dpi_scale: 1.0,
+                refresh_mhz: 60_000,
+                is_primary: false,
+                is_virtual: false,
+            },
+            device_name: r"\\.\DISPLAY2".into(),
+            hmonitor: 0,
+            adapter_luid: 0,
+        }
+    }
+
+    fn cursor(hotspot_x: i32, hotspot_y: i32) -> CursorShape {
+        CursorShape::new(2, 2, 2, 8, hotspot_x, hotspot_y, vec![0u8; 16]).unwrap()
+    }
+
+    #[test]
+    fn pointer_converts_output_relative_position_and_hotspot_for_secondary_monitor() {
+        let mut state = DxgiPointerState::new(&pointer_binding(1920, 0, 1920, 1080));
+        // Output-relative top-left (100, 50) plus hotspot (3, 4) -> desktop hotspot (2023, 54).
+        let update = state
+            .apply(1234, (100, 50), true, Some(cursor(3, 4)))
+            .expect("pointer update");
+        assert_eq!(update.position_x, 2023);
+        assert_eq!(update.position_y, 54);
+        assert!(update.visible);
+        assert!(update.shape.is_some());
+
+        // Negative-coordinate secondary monitor: (-1920, 0).
+        let mut left = DxgiPointerState::new(&pointer_binding(-1920, 0, 1920, 1080));
+        let update = left
+            .apply(10, (1920 - 10, 20), true, Some(cursor(2, 2)))
+            .expect("left monitor pointer");
+        assert_eq!(update.position_x, -1920 + (1920 - 10) + 2);
+        assert_eq!(update.position_y, 22);
+    }
+
+    #[test]
+    fn shape_only_pointer_update_preserves_last_position_and_visibility() {
+        let mut state = DxgiPointerState::new(&pointer_binding(0, 0, 1920, 1080));
+        // First update establishes position/visibility and hotspot.
+        let first = state
+            .apply(100, (400, 300), true, Some(cursor(1, 1)))
+            .expect("initial pointer");
+        assert_eq!((first.position_x, first.position_y), (401, 301));
+
+        // Shape-only update: LastMouseUpdateTime == 0, Position is zeroed/invalid.
+        // It must not jump to (0, 0) or hide the cursor; the new hotspot applies
+        // only to future position updates.
+        let shape_only = state
+            .apply(0, (0, 0), false, Some(cursor(5, 6)))
+            .expect("shape-only pointer");
+        assert_eq!((shape_only.position_x, shape_only.position_y), (401, 301));
+        assert!(shape_only.visible);
+        assert!(shape_only.shape.is_some());
+
+        // Next real movement uses the updated hotspot.
+        let moved = state
+            .apply(200, (410, 310), true, None)
+            .expect("moved pointer");
+        assert_eq!((moved.position_x, moved.position_y), (415, 316));
+        assert!(moved.shape.is_none());
+    }
+
+    #[test]
+    fn shape_only_update_without_known_position_is_skipped() {
+        let mut state = DxgiPointerState::new(&pointer_binding(0, 0, 1920, 1080));
+        assert!(state.apply(0, (0, 0), false, Some(cursor(1, 1))).is_none());
+        // No activity at all.
+        assert!(state.apply(0, (0, 0), false, None).is_none());
+    }
 
     #[test]
     fn oriented_size_matches_upright_desktop_rectangle() {

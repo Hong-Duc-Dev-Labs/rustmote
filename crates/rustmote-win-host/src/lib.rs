@@ -17,8 +17,9 @@ pub mod pipeline;
 pub use capture::{CaptureBackendKind, CaptureError, CapturedFrame, FrameSource, PointerUpdate};
 pub use cursor::{CursorDatagram, CursorShape, CursorTracker};
 pub use encode::{
-    AccessUnitAssembler, EncodedAccessUnit, EncoderKind, EncoderSettings, MfH264Encoder,
-    SwH264Encoder, contains_b_slice, h264_slice_types, normalize_access_unit,
+    EncodedAccessUnit, EncoderKind, EncoderSettings, MfH264Encoder, SwH264Encoder,
+    access_unit_has_vcl, contains_b_slice, h264_slice_types, normalize_access_unit,
+    parse_sps_dimensions,
 };
 pub use error::HostError;
 pub use gpu::{CrossAdapterBridge, GpuDevice, Nv12Converter, scaled_even_dimensions};

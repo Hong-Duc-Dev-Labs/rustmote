@@ -3,7 +3,7 @@
 pub mod mf_h264;
 pub mod sw_fallback;
 
-use rustmote_media::{is_keyframe, join_annex_b, nal_unit_type, split_annex_b};
+use rustmote_media::{nal_unit_type, split_annex_b};
 
 pub use mf_h264::MfH264Encoder;
 pub use sw_fallback::SwH264Encoder;
@@ -90,67 +90,130 @@ pub fn normalize_access_unit(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Assemble encoder output samples into IDR-self-contained access units.
+/// True when an Annex-B access unit contains a VCL NAL (IDR or non-IDR slice).
 ///
-/// Some Media Foundation encoders emit SPS/PPS in a separate sample before the
-/// first IDR. This caches the latest SPS/PPS prefix and prepends it to any IDR
-/// that lacks in-band parameter sets, dropping parameter-set-only samples.
-#[derive(Debug, Default)]
-pub struct AccessUnitAssembler {
-    sps_pps_prefix: Option<Vec<u8>>,
+/// Encoders sometimes emit a parameter-set-only sample (SPS/PPS) before the
+/// first IDR; callers must observe those without consuming frame metadata.
+#[must_use]
+pub fn access_unit_has_vcl(access_unit: &[u8]) -> bool {
+    split_annex_b(access_unit)
+        .iter()
+        .any(|nal| matches!(nal_unit_type(nal), Some(1..=5)))
 }
 
-impl AccessUnitAssembler {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+/// Parse the coded width/height from an H.264 SPS NAL (including its 1-byte
+/// NAL header), applying cropping offsets from the RBSP.
+#[must_use]
+pub fn parse_sps_dimensions(sps_nal: &[u8]) -> Option<(u32, u32)> {
+    if nal_unit_type(sps_nal) != Some(7) || sps_nal.len() < 2 {
+        return None;
     }
+    let rbsp = rbsp_from_nal(&sps_nal[1..]);
+    let mut reader = BitReader::new(&rbsp);
+    let profile_idc = reader.bits(8)?;
+    let _constraint_flags = reader.bits(8)?;
+    let _level_idc = reader.bits(8)?;
+    let _seq_parameter_set_id = reader.ue()?;
 
-    #[must_use]
-    pub fn cached_sps_pps(&self) -> Option<&[u8]> {
-        self.sps_pps_prefix.as_deref()
-    }
-
-    pub fn push(&mut self, sample: &[u8]) -> Option<EncodedAccessUnit> {
-        let normalized = normalize_access_unit(sample);
-        let nals = split_annex_b(&normalized);
-        if nals.is_empty() {
-            return None;
+    let mut chroma_format_idc = 1u32;
+    let mut separate_colour_plane_flag = 0u32;
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        chroma_format_idc = reader.ue()?;
+        if chroma_format_idc == 3 {
+            separate_colour_plane_flag = reader.bit()?;
         }
-        let has_sps = nals.iter().any(|n| nal_unit_type(n) == Some(7));
-        let has_pps = nals.iter().any(|n| nal_unit_type(n) == Some(8));
-        let has_vcl = nals
-            .iter()
-            .any(|n| matches!(nal_unit_type(n), Some(1..=5)));
-        let keyframe = is_keyframe(&nals);
-
-        if has_sps && has_pps {
-            let prefix = join_annex_b(
-                nals.iter()
-                    .filter(|n| matches!(nal_unit_type(n), Some(7 | 8)))
-                    .copied(),
-            );
-            if !prefix.is_empty() {
-                self.sps_pps_prefix = Some(prefix);
+        let _bit_depth_luma_minus8 = reader.ue()?;
+        let _bit_depth_chroma_minus8 = reader.ue()?;
+        let _qpprime_y_zero_transform_bypass_flag = reader.bit()?;
+        if reader.bit()? == 1 {
+            let scaling_list_count = if chroma_format_idc == 3 { 12 } else { 8 };
+            for index in 0..scaling_list_count {
+                if reader.bit()? == 1 {
+                    skip_scaling_list(&mut reader, if index < 6 { 16 } else { 64 })?;
+                }
             }
         }
-        if !has_vcl {
-            return None;
-        }
-        let mut data = normalized;
-        if keyframe && !(has_sps && has_pps)
-            && let Some(prefix) = &self.sps_pps_prefix
-        {
-            let mut combined = Vec::with_capacity(prefix.len() + data.len());
-            combined.extend_from_slice(prefix);
-            combined.extend_from_slice(&data);
-            data = combined;
-        }
-        Some(EncodedAccessUnit {
-            data,
-            is_keyframe: keyframe,
-        })
     }
+
+    let _log2_max_frame_num_minus4 = reader.ue()?;
+    let pic_order_cnt_type = reader.ue()?;
+    match pic_order_cnt_type {
+        0 => {
+            let _log2_max_pic_order_cnt_lsb_minus4 = reader.ue()?;
+        }
+        1 => {
+            let _delta_pic_order_always_zero_flag = reader.bit()?;
+            let _offset_for_non_ref_pic = reader.se()?;
+            let _offset_for_top_to_bottom_field = reader.se()?;
+            let num_ref_frames_in_poc_cycle = reader.ue()?;
+            for _ in 0..num_ref_frames_in_poc_cycle {
+                let _offset_for_ref_frame = reader.se()?;
+            }
+        }
+        _ => {}
+    }
+    let _max_num_ref_frames = reader.ue()?;
+    let _gaps_in_frame_num_value_allowed_flag = reader.bit()?;
+    let pic_width_in_mbs_minus1 = reader.ue()?;
+    let pic_height_in_map_units_minus1 = reader.ue()?;
+    let frame_mbs_only_flag = reader.bit()?;
+    if frame_mbs_only_flag == 0 {
+        let _mb_adaptive_frame_field_flag = reader.bit()?;
+    }
+    let _direct_8x8_inference_flag = reader.bit()?;
+    let (crop_left, crop_right, crop_top, crop_bottom) = if reader.bit()? == 1 {
+        (reader.ue()?, reader.ue()?, reader.ue()?, reader.ue()?)
+    } else {
+        (0, 0, 0, 0)
+    };
+
+    let (sub_width_c, sub_height_c) = match chroma_format_idc {
+        0 => (1u32, 1u32),
+        1 => (2, 2),
+        2 => (2, 1),
+        _ => (1, 1),
+    };
+    let (crop_unit_x, crop_unit_y) = if chroma_format_idc == 0 || separate_colour_plane_flag == 1 {
+        (1u32, u32::from(2 - frame_mbs_only_flag))
+    } else {
+        (
+            sub_width_c,
+            sub_height_c * u32::from(2 - frame_mbs_only_flag),
+        )
+    };
+    let width_mbs = pic_width_in_mbs_minus1.checked_add(1)?;
+    let frame_height_mbs = (pic_height_in_map_units_minus1.checked_add(1)?)
+        .checked_mul(u32::from(2 - frame_mbs_only_flag))?;
+    let coded_w = width_mbs.checked_mul(16)?;
+    let coded_h = frame_height_mbs.checked_mul(16)?;
+    let crop_w = crop_left.checked_add(crop_right)?.checked_mul(crop_unit_x)?;
+    let crop_h = crop_top.checked_add(crop_bottom)?.checked_mul(crop_unit_y)?;
+    let width = coded_w.checked_sub(crop_w)?;
+    let height = coded_h.checked_sub(crop_h)?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height))
+}
+
+fn skip_scaling_list(reader: &mut BitReader<'_>, size: usize) -> Option<()> {
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta_scale = reader.se()?;
+            next_scale = (last_scale + delta_scale + 256) % 256;
+        }
+        last_scale = if next_scale == 0 {
+            last_scale
+        } else {
+            next_scale
+        };
+    }
+    Some(())
 }
 
 /// Extract the raw `slice_type` values of every VCL slice in an Annex-B access unit.
@@ -224,6 +287,28 @@ impl<'a> BitReader<'a> {
         Some(value)
     }
 
+    fn bit(&mut self) -> Option<u32> {
+        Some(u32::from(self.read_bit()?))
+    }
+
+    fn bits(&mut self, count: u32) -> Option<u32> {
+        let mut value = 0u32;
+        for _ in 0..count {
+            value = (value << 1) | u32::from(self.read_bit()?);
+        }
+        Some(value)
+    }
+
+    fn se(&mut self) -> Option<i32> {
+        let code = self.ue()?;
+        let magnitude = (code / 2) as i32;
+        if code % 2 == 0 {
+            Some(magnitude)
+        } else {
+            Some(1 - magnitude)
+        }
+    }
+
     fn ue(&mut self) -> Option<u32> {
         let mut leading_zeros = 0u32;
         loop {
@@ -248,6 +333,76 @@ impl<'a> BitReader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustmote_media::join_annex_b;
+
+    struct BitWriter {
+        bits: Vec<u8>,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self { bits: Vec::new() }
+        }
+
+        fn bit(&mut self, value: u32) {
+            self.bits.push((value & 1) as u8);
+        }
+
+        fn bits(&mut self, value: u32, count: u32) {
+            for shift in (0..count).rev() {
+                self.bit(value >> shift);
+            }
+        }
+
+        fn ue(&mut self, value: u32) {
+            let code = value + 1;
+            let len = 32 - code.leading_zeros();
+            for _ in 0..len - 1 {
+                self.bit(0);
+            }
+            self.bits(code, len);
+        }
+
+        fn bytes(&self) -> Vec<u8> {
+            let mut out = vec![0u8; self.bits.len().div_ceil(8)];
+            for (index, bit) in self.bits.iter().enumerate() {
+                if *bit != 0 {
+                    out[index / 8] |= 1 << (7 - (index % 8));
+                }
+            }
+            out
+        }
+    }
+
+    fn sps_nal(width: u32, height: u32, crop_right: u32, crop_bottom: u32) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.bits(66, 8); // profile_idc (baseline)
+        w.bits(0, 8); // constraint flags
+        w.bits(31, 8); // level_idc
+        w.ue(0); // seq_parameter_set_id
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(0); // pic_order_cnt_type
+        w.ue(0); // log2_max_pic_order_cnt_lsb_minus4
+        w.ue(1); // max_num_ref_frames
+        w.bit(0); // gaps_in_frame_num_value_allowed_flag
+        w.ue(width.div_ceil(16) - 1);
+        w.ue(height.div_ceil(16) - 1);
+        w.bit(1); // frame_mbs_only_flag
+        w.bit(1); // direct_8x8_inference_flag
+        if crop_right != 0 || crop_bottom != 0 {
+            w.bit(1);
+            w.ue(0); // crop_left
+            w.ue(crop_right);
+            w.ue(0); // crop_top
+            w.ue(crop_bottom);
+        } else {
+            w.bit(0);
+        }
+        let _ = w.ue(0); // vui_parameters_present_flag (not read by parser)
+        let mut out = vec![0x67];
+        out.extend_from_slice(&w.bytes());
+        out
+    }
 
     fn nal(nal_type: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![nal_type & 0x1f];
@@ -278,43 +433,36 @@ mod tests {
     }
 
     #[test]
-    fn assembler_prepends_cached_sps_pps_to_idr() {
-        let mut assembler = AccessUnitAssembler::new();
-        let sps = nal(7, &[0x42, 0x00, 0x1F]);
-        let pps = nal(8, &[0xCE, 0x3C, 0x80]);
-        let config = join_annex_b([sps.as_slice(), pps.as_slice()]);
-        assert!(assembler.push(&config).is_none());
-        assert!(assembler.cached_sps_pps().is_some());
-
-        let idr = join_annex_b([nal(5, &[0x88, 0x84]).as_slice()]);
-        let unit = assembler.push(&idr).expect("IDR unit");
-        assert!(unit.is_keyframe);
-        let types: Vec<u8> = split_annex_b(&unit.data)
-            .iter()
-            .filter_map(|n| nal_unit_type(n))
-            .collect();
-        assert_eq!(types, vec![7, 8, 5]);
-
-        let p = join_annex_b([nal(1, &[0x9A, 0x00]).as_slice()]);
-        let unit = assembler.push(&p).expect("P unit");
-        assert!(!unit.is_keyframe);
-        assert_eq!(split_annex_b(&unit.data).len(), 1);
+    fn sps_dimensions_parse_non_square_and_cropped_streams() {
+        assert_eq!(
+            parse_sps_dimensions(&sps_nal(1920, 1080, 0, 4)),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            parse_sps_dimensions(&sps_nal(1280, 720, 0, 0)),
+            Some((1280, 720))
+        );
+        assert_eq!(
+            parse_sps_dimensions(&sps_nal(1080, 1920, 4, 0)),
+            Some((1080, 1920))
+        );
+        assert_eq!(parse_sps_dimensions(&nal(8, &[1, 2, 3])), None);
     }
 
     #[test]
-    fn assembler_keeps_in_band_sps_pps_without_duplicating() {
-        let mut assembler = AccessUnitAssembler::new();
-        let mixed = join_annex_b([
+    fn access_unit_contains_vcl_only_when_slice_present() {
+        let param_sets = join_annex_b([
+            nal(7, &[1, 2]).as_slice(),
+            nal(8, &[3, 4]).as_slice(),
+        ]);
+        assert!(!access_unit_has_vcl(&param_sets));
+        let with_idr = join_annex_b([
             nal(7, &[1, 2]).as_slice(),
             nal(8, &[3, 4]).as_slice(),
             nal(5, &[5, 6]).as_slice(),
         ]);
-        let unit = assembler.push(&mixed).expect("IDR unit");
-        let types: Vec<u8> = split_annex_b(&unit.data)
-            .iter()
-            .filter_map(|n| nal_unit_type(n))
-            .collect();
-        assert_eq!(types, vec![7, 8, 5]);
+        assert!(access_unit_has_vcl(&with_idr));
+        assert!(access_unit_has_vcl(&join_annex_b([nal(1, &[1]).as_slice()])));
     }
 
     #[test]
