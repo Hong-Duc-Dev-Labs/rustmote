@@ -233,6 +233,10 @@ impl SessionControlRx {
 }
 
 /// Unreliable datagram handle (half of a split [`SessionIo`]).
+///
+/// `Clone` shares the same connection, letting a host pipeline hold a sink
+/// while the session loop keeps receiving inbound datagrams.
+#[derive(Clone)]
 pub struct SessionDatagrams {
     conn: Connection,
 }
