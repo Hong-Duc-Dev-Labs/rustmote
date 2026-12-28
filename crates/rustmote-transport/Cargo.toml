@@ -1,0 +1,24 @@
+[package]
+name = "rustmote-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "iroh 1.x QUIC transport, pairing (QR/SPAKE2), persistent ACL and session gate for Rustmote."
+
+[dependencies]
+bytes = "1"
+getrandom = "0.4"
+iroh = "1.7"
+iroh-mdns-address-lookup = "0.6"
+postcard = { version = "1.1", default-features = false, features = ["alloc", "use-std"] }
+rustmote-core = { path = "../rustmote-core" }
+rustmote-proto = { path = "../rustmote-proto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+spake2 = { version = "0.5.0-pre.0", features = ["getrandom"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+
+[dev-dependencies]
+rustmote-media = { path = "../rustmote-media" }
