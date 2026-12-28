@@ -8,6 +8,8 @@ pub mod fec;
 pub mod h264_nal;
 pub mod packetizer;
 pub mod reassembler;
+#[cfg(target_os = "windows")]
+pub mod win_decode;
 
 pub use bitrate::{BitrateController, BitrateDecision, BitrateFeedback, LinkProfile};
 pub use fec::{FecMeta, FecMode};
@@ -16,6 +18,8 @@ pub use packetizer::{PacketizedDatagram, VideoPacketizer};
 pub use reassembler::{
     AssembledFrame, DropReason, FrameReassembler, PliEvent, PushOutcome, ReassemblerConfig,
 };
+#[cfg(target_os = "windows")]
+pub use win_decode::{DecodeConfig, DecodeStats, DecoderKind, WinH264Decoder};
 
 use thiserror::Error;
 
@@ -35,4 +39,6 @@ pub enum MediaError {
     InvalidDatagram(&'static str),
     #[error("wire protocol error: {0}")]
     Proto(#[from] rustmote_proto::ProtoError),
+    #[error("decode failed: {0}")]
+    Decode(String),
 }
