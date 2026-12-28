@@ -12,13 +12,14 @@ pub mod scancode;
 pub mod unicode_ime;
 
 use rustmote_core::{DisplayTopology, Modifiers as CoreModifiers, PeerPermissions};
-use rustmote_proto::control::MAX_IME_DELETE;
+use rustmote_proto::control::{MAX_BATCH_EVENTS, MAX_IME_DELETE};
 use rustmote_proto::{
     ControlMsg, ImeEvent, InputEvent, MAX_IME_TEXT_BYTES, Modifiers as ProtoModifiers, PointerButton,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, SendInput, VIRTUAL_KEY,
 };
+use windows::Win32::UI::Input::Pointer::POINTER_TOUCH_INFO;
 
 use crate::clipboard::ClipboardSync;
 use crate::error::HostError;
@@ -26,6 +27,11 @@ use crate::error::HostError;
 /// `dwExtraInfo` tag stamped on every injected keyboard/mouse record
 /// (ASCII `RUSTMOTE`, truncated on 32-bit targets).
 pub const RUSTMOTE_INJECT_TAG: usize = 0x5255_5354_4D4F_5445u64 as usize;
+
+/// Maximum `INPUT` records a single `InputBatch` may generate. Keeps a
+/// malicious `DeleteBackward`/`Commit` burst below the Windows input queue
+/// limit (`USERPostMessageLimit` defaults to 10,000).
+pub const MAX_BATCH_INPUT_RECORDS: usize = 4096;
 
 /// Input interpretation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,10 +45,16 @@ pub enum InputMode {
     RawScancode,
 }
 
-/// Abstraction over `SendInput` so unit tests can inspect records without
-/// touching the live desktop input queue.
+/// Abstraction over OS input injection so unit tests can inspect records
+/// without touching the live desktop input queue.
 pub trait InputSink: Send {
     fn send(&mut self, inputs: &[INPUT]) -> Result<(), HostError>;
+
+    /// Submit a complete synthetic touch frame. Defaults to the live Win32
+    /// touch injector; tests override it to capture frames.
+    fn send_touch(&mut self, contacts: &[POINTER_TOUCH_INFO]) -> Result<(), HostError> {
+        pointer::inject_touch_frame(contacts)
+    }
 }
 
 /// Production sink that calls Win32 `SendInput` synchronously.
@@ -98,6 +110,7 @@ pub struct InputController {
     topology: DisplayTopology,
     guard: scancode::PressedKeyGuard,
     wheel: pointer::WheelAccumulator,
+    touch: pointer::TouchState,
     pressed_buttons: Vec<PointerButton>,
     clipboard: ClipboardSync,
     permissions: PeerPermissions,
@@ -117,6 +130,7 @@ impl InputController {
             topology,
             guard: scancode::PressedKeyGuard::new(),
             wheel: pointer::WheelAccumulator::new(),
+            touch: pointer::TouchState::new(),
             pressed_buttons: Vec::new(),
             clipboard: ClipboardSync::new(),
             permissions: PeerPermissions::NONE,
@@ -185,6 +199,7 @@ impl InputController {
     /// Inject a batch of wire input events gated by `CONTROL_INPUT`.
     pub fn inject_events(&mut self, events: &[InputEvent]) -> Result<(), HostError> {
         self.require(PeerPermissions::CONTROL_INPUT)?;
+        self.check_batch_budget(events)?;
         for event in events {
             self.inject_event(event)?;
         }
@@ -198,16 +213,39 @@ impl InputController {
         self.sink.send(&[pointer::relative_move_input(dx, dy)])
     }
 
-    /// Release all held keys, auto-held modifiers, mouse buttons and scroll
-    /// residue. Safe to call when nothing is held.
+    /// Release all held keys, auto-held modifiers, mouse buttons, active touch
+    /// contacts and scroll residue. Safe to call when nothing is held.
+    /// State is restored if injection fails so a retry can release everything.
     pub fn release_all(&mut self) -> Result<(), HostError> {
+        let saved_guard = self.guard.clone();
+        let saved_buttons = self.pressed_buttons.clone();
+        let saved_touch = self.touch.clone();
+        let saved_wheel = self.wheel.clone();
+
         let mut inputs = Vec::new();
         self.guard.release_all(&mut inputs);
         for button in std::mem::take(&mut self.pressed_buttons) {
             inputs.push(pointer::button_input(button, false));
         }
+        let touch_frame = self.touch.cancel_all_frame();
         self.wheel.reset();
-        self.send_nonempty(inputs)
+
+        if let Err(err) = self.send_nonempty(inputs) {
+            self.guard = saved_guard;
+            self.pressed_buttons = saved_buttons;
+            self.touch = saved_touch;
+            self.wheel = saved_wheel;
+            return Err(err);
+        }
+        if !touch_frame.is_empty()
+            && let Err(err) = self.sink.send_touch(&touch_frame)
+        {
+            // Keys/buttons are already released; restore contacts so a
+            // retry can cancel the still-down touch contacts.
+            self.touch = saved_touch;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Tear down peer state: revoke permissions, stop clipboard listening and
@@ -294,7 +332,11 @@ impl InputController {
                         "monitor id {monitor_id} has degenerate bounds for touch"
                     ))
                 })?;
-                pointer::inject_touch(*id, *phase, pixel_x, pixel_y)
+                let frame = self.touch.frame_for(*id, *phase, pixel_x, pixel_y)?;
+                if !frame.is_empty() {
+                    self.sink.send_touch(&frame)?;
+                }
+                Ok(())
             }
             InputEvent::RawKey {
                 scancode,
@@ -304,8 +346,14 @@ impl InputController {
                 let Ok(usage) = u16::try_from(*scancode) else {
                     return Ok(());
                 };
+                let ProtoModifiers {
+                    ctrl,
+                    alt,
+                    shift,
+                    meta,
+                } = *modifiers;
                 let held = self.guard.is_pressed(usage);
-                let shortcut = modifiers.ctrl || modifiers.alt || modifiers.meta;
+                let shortcut = ctrl || alt || meta || self.guard.has_shortcut_modifier();
                 if self.mode == InputMode::UnicodeIme
                     && !held
                     && scancode::is_printable_usage(usage)
@@ -314,10 +362,10 @@ impl InputController {
                     return Ok(());
                 }
                 let core_modifiers = CoreModifiers {
-                    ctrl: modifiers.ctrl,
-                    alt: modifiers.alt,
-                    shift: modifiers.shift,
-                    meta: modifiers.meta,
+                    ctrl,
+                    alt,
+                    shift,
+                    meta,
                 };
                 let mut inputs = Vec::new();
                 if *pressed {
@@ -373,34 +421,66 @@ impl Drop for InputController {
     }
 }
 
-// `ProtoModifiers` is part of the public wire match above; keep a compile-time
-// reminder that the fields mirror `rustmote_core::Modifiers` exactly.
-const _: fn(ProtoModifiers) -> CoreModifiers = |modifiers| CoreModifiers {
-    ctrl: modifiers.ctrl,
-    alt: modifiers.alt,
-    shift: modifiers.shift,
-    meta: modifiers.meta,
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustmote_proto::{EditorAction, Modifiers as ProtoModifiers, TouchPhase};
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, VK_BACK,
     };
+    use windows::Win32::UI::Input::Pointer::{
+        POINTER_FLAG_CANCELED, POINTER_FLAG_DOWN, POINTER_FLAG_PRIMARY, POINTER_FLAG_UP,
+        POINTER_FLAG_UPDATE, POINTER_FLAGS,
+    };
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedContact {
+        id: u32,
+        flags: POINTER_FLAGS,
+        pixel_x: i32,
+        pixel_y: i32,
+        pressure: u32,
+    }
+
+    #[derive(Clone, Default)]
     struct RecordingSink {
         batches: Arc<Mutex<Vec<Vec<INPUT>>>>,
+        touch_frames: Arc<Mutex<Vec<Vec<RecordedContact>>>>,
+        fail_send: Arc<AtomicBool>,
     }
 
     impl InputSink for RecordingSink {
         fn send(&mut self, inputs: &[INPUT]) -> Result<(), HostError> {
+            if self.fail_send.load(Ordering::Relaxed) {
+                return Err(HostError::Input("injected UIPI failure".into()));
+            }
             self.batches
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .push(inputs.to_vec());
+            Ok(())
+        }
+
+        fn send_touch(&mut self, contacts: &[POINTER_TOUCH_INFO]) -> Result<(), HostError> {
+            if self.fail_send.load(Ordering::Relaxed) {
+                return Err(HostError::Input("injected touch failure".into()));
+            }
+            let frame: Vec<RecordedContact> = contacts
+                .iter()
+                .map(|contact| RecordedContact {
+                    id: contact.pointerInfo.pointerId,
+                    flags: contact.pointerInfo.pointerFlags,
+                    pixel_x: contact.pointerInfo.ptPixelLocation.x,
+                    pixel_y: contact.pointerInfo.ptPixelLocation.y,
+                    pressure: contact.pressure,
+                })
+                .collect();
+            self.touch_frames
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(frame);
             Ok(())
         }
     }
@@ -429,10 +509,8 @@ mod tests {
     fn controller(
         permissions: PeerPermissions,
     ) -> (InputController, Arc<Mutex<Vec<Vec<INPUT>>>>) {
-        let batches = Arc::new(Mutex::new(Vec::new()));
-        let sink = RecordingSink {
-            batches: batches.clone(),
-        };
+        let sink = RecordingSink::default();
+        let batches = Arc::clone(&sink.batches);
         let mut controller = InputController::with_sink(topology(), Box::new(sink));
         controller.set_permissions(permissions).unwrap();
         (controller, batches)
@@ -849,6 +927,7 @@ mod tests {
         {
             let sink = RecordingSink {
                 batches: batches.clone(),
+                ..RecordingSink::default()
             };
             let mut controller = InputController::with_sink(topology(), Box::new(sink));
             controller

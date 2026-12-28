@@ -55,6 +55,10 @@ impl VirtualDesktop {
     }
 
     /// Convert virtual-desktop physical pixels to Win32 absolute `[0..65535]` units.
+    ///
+    /// Uses the inverse of Windows' `floor(normalized * span / 65536)` mapping
+    /// with a half-pixel offset, avoiding `-1 px` floor bias and overflowing
+    /// `i32` subtraction for far-away origins.
     #[must_use]
     pub fn to_absolute(&self, pixel_x: i32, pixel_y: i32) -> (i32, i32) {
         let axis = |pixel: i32, origin: i32, span: i32| -> i32 {
@@ -72,8 +76,8 @@ impl VirtualDesktop {
     }
 
     /// Inverse of [`Self::to_absolute`] for verification and tests.
-    #[must_use]
-    pub fn to_pixel(&self, abs_x: i32, abs_y: i32) -> (i32, i32) {
+    #[cfg(test)]
+    fn to_pixel(self, abs_x: i32, abs_y: i32) -> (i32, i32) {
         let axis = |absolute: i32, origin: i32, span: i32| -> i32 {
             if span <= 1 {
                 return origin;
@@ -182,17 +186,9 @@ mod tests {
         assert!((0..=65_535).contains(&target.abs_x));
         assert!((0..=65_535).contains(&target.abs_y));
         let roundtrip = desktop.to_pixel(target.abs_x, target.abs_y);
-        assert!(
-            (roundtrip.0 - expected_px.0).abs() <= 1,
-            "x drift {} > 1px for {:?}",
-            roundtrip.0 - expected_px.0,
-            expected_px
-        );
-        assert!(
-            (roundtrip.1 - expected_px.1).abs() <= 1,
-            "y drift {} > 1px for {:?}",
-            roundtrip.1 - expected_px.1,
-            expected_px
+        assert_eq!(
+            roundtrip, expected_px,
+            "roundtrip mismatch for monitor {wire_id} ({u}, {v})"
         );
     }
 
@@ -244,11 +240,10 @@ mod tests {
         assert_point(&topo, &desktop, 1, 0.5, 0.5, (-960, 340));
         assert_point(&topo, &desktop, 1, 1.0, 1.0, (-1, 879));
         assert_point(&topo, &desktop, 0, 0.0, 0.0, (0, 0));
-        assert_eq!(desktop.to_absolute(-1920, -200), (0, 0));
-        assert_eq!(
-            desktop.to_absolute(2559, 1439),
-            (65_535, 65_535)
-        );
+        let (abs_x, abs_y) = desktop.to_absolute(-1920, -200);
+        assert_eq!(desktop.to_pixel(abs_x, abs_y), (-1920, -200));
+        let (abs_x, abs_y) = desktop.to_absolute(2559, 1439);
+        assert_eq!(desktop.to_pixel(abs_x, abs_y), (2559, 1439));
     }
 
     #[test]
@@ -289,7 +284,38 @@ mod tests {
         assert_point(&topo, &desktop, 1, 0.0, 0.0, (2560, -480));
         assert_point(&topo, &desktop, 1, 0.5, 0.5, (3100, 720));
         assert_point(&topo, &desktop, 1, 1.0, 1.0, (3639, 1919));
-        assert_eq!(desktop.to_absolute(0, -480), (0, 0));
+        let (abs_x, abs_y) = desktop.to_absolute(0, -480);
+        assert_eq!(desktop.to_pixel(abs_x, abs_y), (0, -480));
+    }
+
+    #[test]
+    fn low_offsets_have_no_floor_bias_and_extreme_origins_do_not_overflow() {
+        let desktop = VirtualDesktop {
+            left: -100,
+            top: -50,
+            width: 1920,
+            height: 1080,
+        };
+        for delta in 0..32 {
+            let pixel = (-100 + delta, -50 + delta);
+            let (abs_x, abs_y) = desktop.to_absolute(pixel.0, pixel.1);
+            assert_eq!(desktop.to_pixel(abs_x, abs_y), pixel, "delta {delta}");
+        }
+
+        // Difference pixel - origin exceeds i32::MAX; f64 math must not overflow.
+        let wide = VirtualDesktop {
+            left: -1_500_000_000,
+            top: -1_500_000_000,
+            width: 1_000_000_000,
+            height: 1_000_000_000,
+        };
+        let (abs_x, abs_y) = wide.to_absolute(900_000_000, 900_000_000);
+        assert_eq!((abs_x, abs_y), (65_535, 65_535));
+        let (abs_x, abs_y) = wide.to_absolute(-1_500_000_000, -1_500_000_000);
+        assert_eq!((abs_x, abs_y), (0, 0));
+        let (abs_x, abs_y) = wide.to_absolute(0, 0);
+        assert!((0..=65_535).contains(&abs_x));
+        assert!((0..=65_535).contains(&abs_y));
     }
 
     #[test]

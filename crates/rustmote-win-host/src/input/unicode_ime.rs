@@ -14,14 +14,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 
 use crate::input::keyboard_input;
-use crate::input::scancode::{hid, hid_to_scancode, scancode_input};
-
-/// Number of `INPUT` records a single Unicode commit produces
-/// (down + up for every UTF-16 code unit).
-#[must_use]
-pub fn unicode_record_count(text: &str) -> usize {
-    text.encode_utf16().count() * 2
-}
+use crate::input::scancode::{hid_to_scancode, scancode_input};
 
 /// Build the tagged `KEYEVENTF_UNICODE` down/up records for `text`.
 ///
@@ -29,7 +22,8 @@ pub fn unicode_record_count(text: &str) -> usize {
 /// Vietnamese diacritic sequences cannot interleave with other injected input.
 #[must_use]
 pub fn unicode_text_inputs(text: &str) -> Vec<INPUT> {
-    let mut inputs = Vec::with_capacity(unicode_record_count(text));
+    // UTF-8 length is >= UTF-16 code unit count; 2 INPUT records per unit.
+    let mut inputs = Vec::with_capacity(text.len() * 2);
     for unit in text.encode_utf16() {
         inputs.push(keyboard_input(
             VIRTUAL_KEY(0),
@@ -162,7 +156,6 @@ mod tests {
     #[test]
     fn empty_text_produces_no_records() {
         assert!(unicode_text_inputs("").is_empty());
-        assert_eq!(unicode_record_count(""), 0);
     }
 
     #[test]

@@ -14,12 +14,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VIRTUAL_KEY,
 };
 
-/// Common USB HID keyboard usage ids (Usage Page 0x07).
-pub mod hid {
+/// USB HID keyboard usage ids (Usage Page 0x07) referenced by unit tests.
+#[cfg(test)]
+pub(crate) mod hid {
     pub const A: u32 = 0x04;
-    pub const B: u32 = 0x05;
     pub const C: u32 = 0x06;
-    pub const D: u32 = 0x07;
     pub const V: u32 = 0x19;
     pub const Z: u32 = 0x1D;
     pub const ONE: u32 = 0x1E;
@@ -29,23 +28,17 @@ pub mod hid {
     pub const BACKSPACE: u32 = 0x2A;
     pub const TAB: u32 = 0x2B;
     pub const SPACE: u32 = 0x2C;
-    pub const CAPS_LOCK: u32 = 0x39;
     pub const F1: u32 = 0x3A;
-    pub const F10: u32 = 0x43;
     pub const F11: u32 = 0x44;
     pub const F12: u32 = 0x45;
     pub const PRINT_SCREEN: u32 = 0x46;
-    pub const SCROLL_LOCK: u32 = 0x47;
     pub const PAUSE: u32 = 0x48;
     pub const INSERT: u32 = 0x49;
     pub const HOME: u32 = 0x4A;
-    pub const PAGE_UP: u32 = 0x4B;
     pub const DELETE: u32 = 0x4C;
     pub const END: u32 = 0x4D;
     pub const PAGE_DOWN: u32 = 0x4E;
-    pub const ARROW_RIGHT: u32 = 0x4F;
     pub const ARROW_LEFT: u32 = 0x50;
-    pub const ARROW_DOWN: u32 = 0x51;
     pub const ARROW_UP: u32 = 0x52;
     pub const NUM_LOCK: u32 = 0x53;
     pub const APPLICATION: u32 = 0x65;
@@ -62,11 +55,6 @@ pub mod hid {
     pub const RIGHT_ALT: u32 = 0xE6;
     pub const RIGHT_GUI: u32 = 0xE7;
 }
-
-const HID_LEFT_CTRL: u16 = hid::LEFT_CTRL as u16;
-const HID_LEFT_SHIFT: u16 = hid::LEFT_SHIFT as u16;
-const HID_LEFT_ALT: u16 = hid::LEFT_ALT as u16;
-const HID_LEFT_GUI: u16 = hid::LEFT_GUI as u16;
 
 /// Win32 PS/2 Set-1 scan code plus whether `KEYEVENTF_EXTENDEDKEY` is required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +137,7 @@ pub fn hid_to_scancode(usage: u32) -> Option<Scancode> {
         0x50 => extended(0x4B), // Arrow Left
         0x51 => extended(0x50), // Arrow Down
         0x52 => extended(0x48), // Arrow Up
-        0x53 => plain(0x45),   // Num Lock
+        0x53 => extended(0x45), // Num Lock (E0 45; non-extended 0x45 is Pause)
         0x54 => extended(0x35), // Keypad /
         0x55 => plain(0x37),   // Keypad *
         0x56 => plain(0x4A),   // Keypad -
@@ -194,6 +182,7 @@ pub const fn is_printable_usage(usage: u16) -> bool {
         || (usage >= 0x2C && usage <= 0x38)
         || (usage >= 0x54 && usage <= 0x57)
         || (usage >= 0x59 && usage <= 0x64)
+        || usage == 0x67 // Keypad =
 }
 
 /// Build one `KEYEVENTF_SCANCODE` record tagged with `RUSTMOTE_INJECT_TAG`.
@@ -245,6 +234,16 @@ impl PressedKeyGuard {
         self.pressed.iter().any(|key| key.usage == usage)
     }
 
+    /// True when any Ctrl, Alt/AltGr or Win modifier (left or right, explicit
+    /// or auto-held) is currently down.
+    #[must_use]
+    pub fn has_shortcut_modifier(&self) -> bool {
+        // Left/right Ctrl, Alt/AltGr and Win usages.
+        [0xE0u16, 0xE4, 0xE2, 0xE6, 0xE3, 0xE7]
+            .into_iter()
+            .any(|usage| self.is_pressed(usage))
+    }
+
     fn press_usage(&mut self, usage: u16, scan: Scancode, out: &mut Vec<INPUT>) {
         if self.is_pressed(usage) {
             return;
@@ -273,26 +272,33 @@ impl PressedKeyGuard {
             return true;
         }
         if self.is_pressed(usage) {
+            // SendInput does not synthesize hardware typematic repeat; re-emit
+            // the key-down record for client-forwarded repeats without
+            // duplicating the held entry.
+            out.push(scancode_input(scan, false));
             return true;
         }
 
         let required = [
-            (modifiers.ctrl, HID_LEFT_CTRL),
-            (modifiers.alt, HID_LEFT_ALT),
-            (modifiers.shift, HID_LEFT_SHIFT),
-            (modifiers.meta, HID_LEFT_GUI),
+            (modifiers.ctrl, 0xE0u16, 0xE4u16),
+            (modifiers.alt, 0xE2, 0xE6),
+            (modifiers.shift, 0xE1, 0xE5),
+            (modifiers.meta, 0xE3, 0xE7),
         ];
         let mut auto_mods = Vec::new();
-        for (active, mod_usage) in required {
-            if !active || self.explicit_mods.contains(&mod_usage) {
+        for (active, left_usage, right_usage) in required {
+            if !active
+                || self.explicit_mods.contains(&left_usage)
+                || self.explicit_mods.contains(&right_usage)
+            {
                 continue;
             }
-            let Some(mod_scan) = hid_to_scancode(u32::from(mod_usage)) else {
+            let Some(mod_scan) = hid_to_scancode(u32::from(left_usage)) else {
                 continue;
             };
-            self.press_usage(mod_usage, mod_scan, out);
-            *self.auto_mod_refs.entry(mod_usage).or_insert(0) += 1;
-            auto_mods.push(mod_usage);
+            self.press_usage(left_usage, mod_scan, out);
+            *self.auto_mod_refs.entry(left_usage).or_insert(0) += 1;
+            auto_mods.push(left_usage);
         }
         self.key_auto_mods.insert(usage, auto_mods);
         self.press_usage(usage, scan, out);
@@ -438,6 +444,7 @@ mod tests {
         assert!(is_printable_usage(0x2C));
         assert!(is_printable_usage(0x38));
         assert!(is_printable_usage(0x63));
+        assert!(is_printable_usage(0x67), "Keypad = is printable");
         assert!(!is_printable_usage(hid::ESCAPE as u16));
         assert!(!is_printable_usage(hid::DELETE as u16));
         assert!(!is_printable_usage(hid::LEFT_CTRL as u16));

@@ -6,6 +6,7 @@
 //! fractional trackpad scroll does not lose precision. Touch and pen builders
 //! are pure and ready for Phase 7 Extended Display input routing.
 
+use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
 use rustmote_proto::{PointerButton, TouchPhase};
@@ -151,19 +152,14 @@ impl WheelAccumulator {
 }
 
 fn touch_flags(phase: TouchPhase, primary: bool) -> POINTER_FLAGS {
+    // `DOWN` and `UPDATE` are mutually exclusive; a lifted contact (`UP`) must
+    // not carry `UPDATE`/`INRANGE`/`INCONTACT`. `InjectTouchInput` rejects
+    // invalid flag combinations with ERROR_INVALID_PARAMETER.
     let mut flags = match phase {
-        TouchPhase::Down => {
-            POINTER_FLAG_DOWN | POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
-        }
+        TouchPhase::Down => POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
         TouchPhase::Move => POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-        TouchPhase::Up => POINTER_FLAG_UP | POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT,
-        TouchPhase::Cancel => {
-            POINTER_FLAG_UP
-                | POINTER_FLAG_UPDATE
-                | POINTER_FLAG_INRANGE
-                | POINTER_FLAG_INCONTACT
-                | POINTER_FLAG_CANCELED
-        }
+        TouchPhase::Up => POINTER_FLAG_UP,
+        TouchPhase::Cancel => POINTER_FLAG_UP | POINTER_FLAG_CANCELED,
     };
     if primary {
         flags |= POINTER_FLAG_PRIMARY;
@@ -230,20 +226,15 @@ fn ensure_touch_injection() -> Result<(), HostError> {
     })
 }
 
-/// Inject one synthetic touch contact at virtual-desktop pixel coordinates.
-pub fn inject_touch(
-    contact_id: u32,
-    phase: TouchPhase,
-    pixel_x: i32,
-    pixel_y: i32,
-) -> Result<(), HostError> {
+/// Submit a complete synthetic touch frame. Every currently active contact
+/// must be present in `contacts`; Win32 rejects partial or single-contact
+/// updates while other contacts are down.
+pub fn inject_touch_frame(contacts: &[POINTER_TOUCH_INFO]) -> Result<(), HostError> {
+    if contacts.is_empty() {
+        return Ok(());
+    }
     ensure_touch_injection()?;
-    let pressure = match phase {
-        TouchPhase::Up | TouchPhase::Cancel => 0,
-        TouchPhase::Down | TouchPhase::Move => TOUCH_PRESSURE_DEFAULT,
-    };
-    let contact = build_touch_contact(contact_id, phase, pixel_x, pixel_y, pressure);
-    unsafe { InjectTouchInput(&[contact])? };
+    unsafe { InjectTouchInput(contacts)? };
     Ok(())
 }
 

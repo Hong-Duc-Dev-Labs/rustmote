@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 
 use rustmote_core::{DisplayTopology, MonitorId, MonitorInfo, PeerPermissions, RectPx};
 use rustmote_proto::{ImeEvent, InputEvent, Modifiers};
-use rustmote_win_host::input::scancode::hid;
 use rustmote_win_host::{InputController, InputMode, VirtualDesktop};
 use windows::core::w;
 use windows::Win32::Foundation::{HINSTANCE, HWND};
@@ -23,6 +22,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, SetForegroundWindow, SetWindowTextW, TranslateMessage, WS_EX_CLIENTEDGE,
     WS_POPUP, WS_VISIBLE,
 };
+
+const HID_BACKSPACE: u32 = 0x2A;
+const HID_LEFT_CTRL: u32 = 0xE0;
+const HID_LEFT_SHIFT: u32 = 0xE1;
 
 struct EditWindow {
     hwnd: HWND,
@@ -169,12 +172,12 @@ fn live_vietnamese_unicode_and_stuck_key_release() {
     controller
         .inject_events(&[
             InputEvent::RawKey {
-                scancode: hid::BACKSPACE,
+                scancode: HID_BACKSPACE,
                 pressed: true,
                 modifiers: modifiers(),
             },
             InputEvent::RawKey {
-                scancode: hid::BACKSPACE,
+                scancode: HID_BACKSPACE,
                 pressed: false,
                 modifiers: modifiers(),
             },
@@ -187,12 +190,12 @@ fn live_vietnamese_unicode_and_stuck_key_release() {
     controller
         .inject_events(&[
             InputEvent::RawKey {
-                scancode: hid::LEFT_CTRL,
+                scancode: HID_LEFT_CTRL,
                 pressed: true,
                 modifiers: modifiers(),
             },
             InputEvent::RawKey {
-                scancode: hid::LEFT_SHIFT,
+                scancode: HID_LEFT_SHIFT,
                 pressed: true,
                 modifiers: modifiers(),
             },
