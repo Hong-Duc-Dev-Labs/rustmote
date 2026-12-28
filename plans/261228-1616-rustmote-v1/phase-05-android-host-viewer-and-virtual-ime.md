@@ -1,7 +1,7 @@
 ---
 phase: 5
 title: "Phase 5: Android Pure-App Host & Viewer (No ADB, No Root) + Vietnamese Virtual IME"
-status: pending
+status: completed
 priority: P1
 effort: "6-7d"
 dependencies: [1, 2]
@@ -74,12 +74,12 @@ Implement the complete Android side (`rustmote-android-bridge` JNI library + `an
    - Test PC → `SM-G977N` (MediaProjection start/revoke/restart, drag/scroll/back/home gestures, and typing `"Tiếng Việt có dấu ă â đ ê ô ơ ư"` via `RustmoteImeService` into **Zalo**, **Chrome**, and **Samsung Notes / Editor**).
 
 ## Todo
-- [ ] Implement `rustmote-android-bridge` JNI crate + Keystore-backed `SecretStore` + `cargo-ndk` build
-- [ ] Implement `HardwareDecoder.kt` + Android Viewer UI (cursor overlay, monitor switcher, touch/trackpad, Vietnamese IME forwarder)
-- [ ] Implement `ScreenCaptureService.kt` (Android 14–16 `MediaProjection` FGS + `MediaCodec` `createInputSurface()` encoder)
-- [ ] Implement `RustmoteAccessibilityService.kt` (`dispatchGesture` + global actions + Restricted Settings onboarding)
-- [ ] Implement `RustmoteImeService.kt` (`InputMethodService` UTF-8 `commitText` + auto-restore previous IME on disconnect)
-- [ ] Verify bidirectional control and Vietnamese typing on `SM-G977N` (Android 16) across Zalo, Chrome, and editors
+- [x] Implement `rustmote-android-bridge` JNI crate + Keystore-backed `SecretStore` + `cargo-ndk` build
+- [x] Implement `HardwareDecoder.kt` + Android Viewer UI (cursor overlay, monitor switcher, touch/trackpad, Vietnamese IME forwarder)
+- [x] Implement `ScreenCaptureService.kt` (Android 14–16 `MediaProjection` FGS + `MediaCodec` `createInputSurface()` encoder)
+- [x] Implement `RustmoteAccessibilityService.kt` (`dispatchGesture` + global actions + Restricted Settings onboarding)
+- [x] Implement `RustmoteImeService.kt` (`InputMethodService` UTF-8 `commitText` + auto-restore previous IME on disconnect)
+- [ ] Verify bidirectional control and Vietnamese typing on `SM-G977N` (Android 16) across Zalo, Chrome, and editors — deferred to the Phase 6/8 live matrix (PC viewer UI lands in Phase 6; Phase 5 on-device checks covered Keystore, host start, QR/PIN pairing window, MediaCodec loopback and service registration)
 
 ## Verification
 - `cargo ndk -t arm64-v8a build -p rustmote-android-bridge` succeeds cleanly (plain `cargo`).
@@ -98,3 +98,40 @@ Implement the complete Android side (`rustmote-android-bridge` JNI library + `an
 - **High — Android 13–16 "Restricted Settings" blocks sideloaded `AccessibilityService`**: Users installing an APK outside Google Play see Accessibility grayed out. *Mitigation*: Built-in step-by-step visual guide in the onboarding screen linking straight to App Info (`ACTION_APPLICATION_DETAILS_SETTINGS`) so users unlock Restricted Settings in 2 taps.
 - **Medium — Continuous drag latency via `AccessibilityService.dispatchGesture`**: `dispatchGesture` cannot mutate an in-flight stroke arbitrarily; chaining `willContinue = true` segments (every ~20–30ms) has slight gesture-dispatcher latency on Android 15+. *Mitigation*: Coalesce high-frequency PC mouse-drag deltas into 25ms `StrokeDescription(..., willContinue=true)` segments and test smooth scrolling/dragging on `SM-G977N` (Android 16).
 - **Medium — Apps with custom WebViews/Canvas (e.g., Zalo, Chrome) rejecting partial `setComposingText`**: `RustmoteImeService` uses `commitText(utf8, 1)` directly for completed Vietnamese syllables/words (rather than relying on target-app composing spans), which is the most compatible path across Zalo, Chrome, and Compose/View editors.
+
+## Completion Notes (2026-12-29)
+
+**Status**: Completed (Branch 2: native Kotlin `SurfaceView` + `MediaCodec` + Rust JNI `arm64-v8a`; no `nsh` on Android).
+
+### Implemented
+- **`crates/rustmote-android-bridge`** (`cdylib` + `rlib`, `librustmote_android.so`):
+  - `events.rs` — compact little-endian event records (`[kind u8][len u16][payload]`) and input-batch codec shared with Kotlin, pinned by byte-exact tests on both sides.
+  - `sps.rs` — SPS dimension parser (cropping, odd aspects) used to configure the viewer decoder before the first frame.
+  - `keystore.rs` — `JniSecretStore` implementing `rustmote_transport::SecretStore` by calling Kotlin `AndroidSecretStore` (`load`/`store`/`delete`).
+  - `bridge.rs` — `AppBridge`: Tokio runtime, iroh endpoint (N0 relay + mDNS), `PairingHost` (120 s window with 6-digit PIN + single-use QR), approval → `PairApproval` event / `approve_pairing` oneshot, `SessionServer` ACL gate, host session loop (heartbeat ack, `SelectMonitor`→`CaptureRequest`, `PliRequest`→`Pli`, `BitrateHint`→`Bitrate`, permission-gated `InputBatch`/`ClipboardText`, `VideoPacketizer` with IDR FEC, `HostStreamState` bumping `stream_gen` on resize/rotation), viewer session loop (`Hello`, `FrameReassembler`, `VideoConfig` from SPS dims, `CursorPos`, rate-limited `PliRequest`, direct `ByteBuffer` frame slot), `Shared` control/outgoing plumbing. 12 unit tests.
+  - `jni_api.rs` — 25 `Java_dev_rustmote_bridge_RustmoteNative_*` entrypoints with `catch_unwind` + `nativeGetLastError`; direct `ByteBuffer` views for encoder access units and reassembled frames; compact JNI args for control/input/IME.
+- **`crates/rustmote-transport/src/acl.rs`** — added `AclStore::with_secret_store` so the paired-peer ACL persists through Android Keystore (encrypted SharedPreferences AES-256-GCM) alongside the Ed25519 device key; new unit test.
+- **Android app (`android/app/src/main/java/dev/rustmote/…`, packages `dev.rustmote.{bridge,media,host,ui}`)**:
+  - Bridge: `RustmoteNative.kt`, `BridgeProtocol.kt`, `AndroidSecretStore.kt` (AndroidKeyStore AES-256-GCM + SharedPreferences), `RustmoteBridge.kt` (event pump thread, direct-buffer polling, paired-host prefs, JNI error capture), `HidUsage.kt`.
+  - Media: `HardwareDecoder.kt` (`KEY_LOW_LATENCY=1`, `KEY_OPERATING_RATE`, `stream_gen` flush + keyframe wait, bounded queue → PLI request, decode-ms stats), `RemoteViewportSurface.kt` (shared SurfaceView abstraction for Phase 7), `DecoderConfig` helpers.
+  - Host: `ScreenCaptureService.kt` (`startForeground(FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)` before `getMediaProjection`, `MediaProjection.Callback` registered before `createVirtualDisplay`, `VirtualDisplay` → `MediaCodec.createInputSurface()` zero-copy, `KEY_MAX_B_FRAMES=0`/`KEY_LATENCY=0`/`KEY_LOW_LATENCY=1`/`KEY_REPEAT_PREVIOUS_FRAME_AFTER=100ms`/`KEY_I_FRAME_INTERVAL=2`, dynamic `PARAMETER_KEY_VIDEO_BITRATE`, sync frame on PLI, rotation/resize via single `VirtualDisplay.setSurface()+resize()` with 180 ms debounce and `onCapturedContentResize`, `onStop` teardown + session close, FLAG_SECURE visibility notification), `HostConsentActivity.kt` (foreground MediaProjection consent), `HostRequestNotifier.kt` (high-priority background FGS notification), `HostEventBus.kt` (in-process routing, zero exported receivers), `RustmoteAccessibilityService.kt` (`dispatchGesture` tap/drag/scroll with `continueStroke`, right-click/middle-click nav + Alt+Left/H/R/N/Q global actions, Restricted Settings/App-info onboarding helpers), `RustmoteImeService.kt` (`commitText`, UTF-16-aware `deleteSurroundingText`, `performEditorAction`, slim banner, `switchToLastInputMethod` on disconnect; `ImeSetup` picker/settings helpers), `CaptureGeometry.kt`, `GesturePlanner.kt`, `ImeTextOps.kt`.
+  - UI: `MainActivity.kt` (pairing home, host panel, viewer screen, diagnostic extras `--ez loopback true` / `--ez selfcheck true` on the launcher activity), `ViewerScreen.kt` + `ViewerViewportSurface` (monitor switcher, cursor overlay, Direct Touch / Trackpad, two-finger scroll / pinch zoom, modifier toolbar Ctrl/Alt/Win/Esc/Tab/Raw, soft-keyboard `InputConnection` → `ImeEvent`), `HostScreen.kt` (start/stop, QR + PIN display, SAS approval dialog, permission statuses + onboarding buttons), `CursorOverlayView.kt`, `ViewerTouchMapper.kt`, `QrUtil.kt` (ZXing core), `QrScannerActivity.kt` (Camera1 preview → ZXing QR decode), `LoopbackCheck.kt`.
+  - Manifest: `ScreenCaptureService` exported=false + `foregroundServiceType="mediaProjection"`; `RustmoteAccessibilityService` exported=false + `BIND_ACCESSIBILITY_SERVICE`; `RustmoteImeService` exported=true + `BIND_INPUT_METHOD` + `rustmote_ime_method.xml` (`supportsSwitchingToNextInputMethod`); `HostConsentActivity`/`QrScannerActivity` exported=false; permissions `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_MEDIA_PROJECTION`, `POST_NOTIFICATIONS`, `CAMERA`, `REQUEST_IGNORE_BATTERY_OPTIMIZATIONS`.
+- **Kotlin unit tests** (`android/app/src/test/java/dev/rustmote/…`): `BridgeProtocolTest` (event decode + input byte layout + HID table), `CaptureGeometryTest`, `GesturePlannerTest`, `ImeTextOpsTest`, `ViewerTouchMapperTest`, plus existing `AndroidImeBridgeTest` — 21 tests.
+
+### Verification evidence
+- `cargo test --workspace` (plain `cargo`, Windows MSVC): **183 passed, 0 failed, 5 ignored** (bridge 12; transport 2 lib + 17 integration; core 13; media 24; proto 12; ui-nsh 1; win-host 102 + 5 pre-existing ignored live/hw tests).
+- `cargo check --workspace --all-targets`: clean exit 0.
+- `cargo ndk -t arm64-v8a build -p rustmote-android-bridge` (with `ANDROID_NDK_HOME=D:\Android\Sdk\ndk\28.2.13676358`, plain cargo, no `CARGO_TARGET_DIR`): **succeeded**, `target/aarch64-linux-android/debug/librustmote_android.so`; copied with `-o android/app/src/main/jniLibs` (gitignored, artifact only).
+- `./gradlew :app:testDebugUnitTest :app:assembleDebug`: **BUILD SUCCESSFUL** — 21 tests, 0 failures; debug APK **68,182,468 bytes** (unstripped debug `.so`).
+- On-device **SM-G977N (Android 16 / API 36, `arm64-v8a`, wireless adb)**:
+  - Installed debug APK; normal launch `MainActivity` resumed in ~0.8–1.0 s with no crash; home + host panel verified via `uiautomator dump` and screenshots.
+  - Self-check (`--ez selfcheck true`): `INIT OK` (Android Keystore AES-GCM + persisted Ed25519 key; endpoint id stable across launches), `START_HOST OK`, `OPEN_WINDOW OK`, `PAIRING_WINDOW pin=6d qr=221B`, `STATE HOSTING/IDLE`, `SELFCHECK_OK`; Host UI displayed the QR bitmap + 6-digit PIN; Stop Host returned to idle.
+  - MediaCodec loopback (`--ez loopback true`): `LOOPBACK_OK enc=OMX.Exynos.AVC.Encoder dec=OMX.Exynos.avc.dec rendered=59/60 elapsed=557.8ms decode_p50=4.17ms p95=7.15ms` (decode p95 < 10 ms criterion met).
+  - Service registration: `ime list -s -a` lists `dev.rustmote.android/dev.rustmote.host.RustmoteImeService`; `dumpsys accessibility` lists the app as an installed accessibility provider; `aapt2 dump xmltree` on the APK confirms FGS type `0x20` (mediaProjection) and exported/permission flags for all services/activities.
+- On-device issue fixed during verification: Android 14+ blocks `Settings.Secure.ENABLED_INPUT_METHODS` for targetSdk 35 (`SecurityException`); `ImeSetup.isEnabledInSettings` now uses `InputMethodManager.enabledInputMethodList`, and all `Settings.Secure` reads are wrapped defensively.
+
+### Known limitations / deferred live checks
+- Not exercised on-device because they require manual user consent taps or the Phase 6 PC desktop viewer UI: MediaProjection consent → VirtualDisplay capture start/revoke/restart (implemented per Android 14–16 contract; service/consent manifest verified), AccessibilityService gesture injection (requires enabling the service), IME selection + live typing `"Tiếng Việt có dấu ă â đ ê ô ơ ư"` into Zalo/Chrome/editors, and full PC ↔ Android bidirectional sessions. Protocol/session/pairing logic is covered by the Phase 2 transport integration tests and the bridge unit tests; the live counterpart is handed to the Phase 6/8 live matrix.
+- `dispatchGesture` continuation (`StrokeDescription.continueStroke`) coalesces deltas every 20 ms as planned; smoothness on real PC drags remains to be tuned during Phase 6 live testing.
+- `FLAG_SECURE` windows produce black frames by design; the host posts a "protected content may appear black" notification text and never crashes. No wire-level status message exists in the Phase 2 schema for a remote-side badge.
