@@ -399,6 +399,77 @@ fn extended_display_governor_enforces_permission_caps_and_rate_limit() {
 }
 
 #[test]
+fn heartbeat_acks_on_wan_rtt_over_one_second_and_inbound_does_not_starve_outbound() {
+    let t0 = Instant::now();
+    let mut state = host_active(t0);
+    let first_tx_tick = t0 + Duration::from_millis(3) + HEARTBEAT_INTERVAL;
+
+    // Two heartbeats may be in flight when RTT > HEARTBEAT_INTERVAL.
+    let SessionAction::SendHeartbeat { ts_us: h1 } =
+        state.step(SessionEvent::Tick, first_tx_tick).unwrap()[0]
+    else {
+        panic!("expected first heartbeat");
+    };
+    let second_tx_tick = first_tx_tick + HEARTBEAT_INTERVAL;
+    let SessionAction::SendHeartbeat { ts_us: h2 } =
+        state.step(SessionEvent::Tick, second_tx_tick).unwrap()[0]
+    else {
+        panic!("expected second heartbeat");
+    };
+    assert_ne!(h1, h2);
+
+    // 1.2 s RTT: ack for H1 arrives after H2 was already sent.
+    let ack_time = first_tx_tick + Duration::from_millis(1_200);
+    state
+        .step(SessionEvent::HeartbeatAckReceived { echo_ts_us: h1 }, ack_time)
+        .unwrap();
+    // Ack for H2 still accepted afterwards.
+    state
+        .step(
+            SessionEvent::HeartbeatAckReceived { echo_ts_us: h2 },
+            ack_time + Duration::from_millis(100),
+        )
+        .unwrap();
+    // Duplicate/unknown ack is still rejected.
+    assert!(matches!(
+        state.step(
+            SessionEvent::HeartbeatAckReceived { echo_ts_us: h1 },
+            ack_time + Duration::from_millis(200)
+        ),
+        Err(SessionError::UnexpectedHeartbeatAck { .. })
+    ));
+
+    // Inbound heartbeats arriving faster than HEARTBEAT_INTERVAL must not
+    // suppress our own outbound heartbeat emission.
+    let mut state = host_active(t0);
+    state
+        .step(SessionEvent::HeartbeatReceived { ts_us: 1 }, t0 + Duration::from_millis(500))
+        .unwrap();
+    let actions = state.step(SessionEvent::Tick, first_tx_tick).unwrap();
+    assert!(
+        matches!(actions.as_slice(), [SessionAction::SendHeartbeat { .. }]),
+        "inbound heartbeat suppressed outbound heartbeat: {actions:?}"
+    );
+    state
+        .step(
+            SessionEvent::HeartbeatReceived { ts_us: 2 },
+            first_tx_tick + Duration::from_millis(100),
+        )
+        .unwrap();
+    let actions = state
+        .step(SessionEvent::Tick, first_tx_tick + Duration::from_millis(900))
+        .unwrap();
+    assert!(actions.is_empty(), "heartbeat emitted too early");
+    let actions = state
+        .step(SessionEvent::Tick, second_tx_tick + Duration::from_millis(50))
+        .unwrap();
+    assert!(
+        matches!(actions.as_slice(), [SessionAction::SendHeartbeat { .. }]),
+        "expected second outbound heartbeat: {actions:?}"
+    );
+}
+
+#[test]
 fn pairing_rate_limiter_locks_out_after_three_failures_for_sixty_seconds() {
     let t0 = Instant::now();
     let peer = [7u8; 32];

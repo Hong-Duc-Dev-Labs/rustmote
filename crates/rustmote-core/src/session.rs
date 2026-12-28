@@ -4,7 +4,7 @@
 //! Pure, clock-injected (`Instant` passed into every step) so invariants can be
 //! checked without network I/O or sleeps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,8 @@ pub const MAX_VIRTUAL_DISPLAYS_HOST_WIDE: u8 = 2;
 pub const VIRTUAL_DISPLAY_MIN_UPDATE_INTERVAL: Duration = Duration::from_millis(500);
 pub const MAX_DEVICE_NAME_BYTES: usize = 128;
 pub const SUPPORTED_PROTO_VERSION: u8 = 1;
+/// Bound on unacknowledged outbound heartbeats kept for ack matching.
+pub const MAX_PENDING_HEARTBEATS: usize = 8;
 
 /// Per-peer permission bitflags mirrored on the wire ACL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
@@ -153,6 +155,7 @@ pub struct SessionState {
     last_rx_at: Instant,
     last_tx_at: Instant,
     last_heartbeat_ts_us: Option<u64>,
+    pending_heartbeats: VecDeque<u64>,
     last_peer_ts_us: Option<u64>,
 }
 
@@ -169,6 +172,7 @@ impl SessionState {
             last_rx_at: now,
             last_tx_at: now,
             last_heartbeat_ts_us: None,
+            pending_heartbeats: VecDeque::new(),
             last_peer_ts_us: None,
         }
     }
@@ -333,19 +337,28 @@ impl SessionState {
                 }
                 self.last_peer_ts_us = Some(ts_us);
                 self.last_rx_at = now;
-                self.last_tx_at = now;
+                // Receiving peer heartbeats must not suppress our own outbound
+                // heartbeat cadence (`last_tx_at` only tracks real sends).
                 Ok(vec![SessionAction::SendHeartbeatAck { echo_ts_us: ts_us }])
             }
             SessionEvent::HeartbeatAckReceived { echo_ts_us } => {
-                match self.last_heartbeat_ts_us {
-                    Some(expected) if expected == echo_ts_us => {
-                        self.last_rx_at = now;
-                        Ok(Vec::new())
+                // Multiple heartbeats may be in flight when RTT > HEARTBEAT_INTERVAL;
+                // accept an ack matching any pending outbound heartbeat.
+                if let Some(pos) = self
+                    .pending_heartbeats
+                    .iter()
+                    .position(|ts| *ts == echo_ts_us)
+                {
+                    for _ in 0..=pos {
+                        self.pending_heartbeats.pop_front();
                     }
-                    expected => Err(SessionError::UnexpectedHeartbeatAck {
-                        expected,
+                    self.last_rx_at = now;
+                    Ok(Vec::new())
+                } else {
+                    Err(SessionError::UnexpectedHeartbeatAck {
+                        expected: self.pending_heartbeats.front().copied(),
                         got: echo_ts_us,
-                    }),
+                    })
                 }
             }
             SessionEvent::Tick => {
@@ -360,6 +373,10 @@ impl SessionState {
                     .unwrap_or(u64::MAX);
                     self.last_heartbeat_ts_us = Some(ts_us);
                     self.last_tx_at = now;
+                    if self.pending_heartbeats.len() >= MAX_PENDING_HEARTBEATS {
+                        self.pending_heartbeats.pop_front();
+                    }
+                    self.pending_heartbeats.push_back(ts_us);
                     return Ok(vec![SessionAction::SendHeartbeat { ts_us }]);
                 }
                 Ok(Vec::new())
@@ -375,7 +392,6 @@ impl SessionState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DisplayError {
     PermissionDenied,
-    PeerLimitExceeded,
     HostCapExceeded,
     RateLimited { retry_after_ms: u64 },
 }
@@ -384,7 +400,6 @@ impl fmt::Display for DisplayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::PermissionDenied => write!(f, "PERM_EXTENDED_DISPLAY not granted"),
-            Self::PeerLimitExceeded => write!(f, "peer extended display limit reached"),
             Self::HostCapExceeded => write!(f, "host-wide extended display cap reached"),
             Self::RateLimited { retry_after_ms } => {
                 write!(f, "virtual display rate limited, retry in {retry_after_ms} ms")
@@ -446,11 +461,10 @@ impl VirtualDisplayGovernor {
             }
         }
         if slot.active > 0 {
-            if slot.active >= MAX_VIRTUAL_DISPLAYS_PER_PEER {
-                // Update of the existing display: rate limit already checked.
-                slot.last_request = Some(now);
-                return Ok(());
-            }
+            // Repeat request updates the peer's existing display (one per peer);
+            // rate limit was already checked above.
+            slot.last_request = Some(now);
+            return Ok(());
         }
         if self.active_host_wide >= MAX_VIRTUAL_DISPLAYS_HOST_WIDE {
             return Err(DisplayError::HostCapExceeded);
@@ -472,10 +486,6 @@ impl VirtualDisplayGovernor {
         }
     }
 
-    /// Close the peer's active display but keep the slot for future requests.
-    pub fn release_display(&mut self, peer: &[u8; 32]) {
-        self.release_peer(peer);
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
