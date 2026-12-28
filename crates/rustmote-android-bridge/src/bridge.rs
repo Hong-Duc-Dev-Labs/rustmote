@@ -1,0 +1,1669 @@
+//! Platform-independent Android bridge runtime: endpoint lifecycle, QR/PIN
+//! pairing (host + viewer), session loops for both roles, video packetization
+//! (Android host) and datagram reassembly (Android viewer).
+//!
+//! The JNI layer (`jni_api.rs`) only marshals values into this runtime; all
+//! protocol/session logic is testable on the host via plain `cargo test`.
+
+use std::collections::{BTreeSet, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use iroh::endpoint::{Connection, VarInt};
+use iroh::protocol::Router;
+use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
+use rustmote_core::PeerPermissions;
+use rustmote_media::{
+    FrameReassembler, PushOutcome, ReassemblerConfig, VideoPacketizer, nal_unit_type, split_annex_b,
+};
+use rustmote_proto::{
+    ControlMsg, CursorPosPayload, Datagram, DatagramKind, HostCapabilities, OsKind, PROTO_VERSION,
+};
+use rustmote_transport::{
+    ALPN_PAIR, ALPN_SESSION, AcceptedSession, AclStore, PairApprovalRequest, PairModeKind,
+    PairingHost, QrPairingPayload, RustmoteEndpoint, SecretStore, SessionIo, SessionServer,
+    TransportConfig, load_or_create_device_secret, pair_with_pin, pair_with_qr,
+};
+use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::timeout;
+
+use crate::events::{
+    Event, SESSION_CONNECTED, SESSION_DISCONNECTED, STATE_CONNECTED, STATE_CONNECTING,
+    STATE_DISCONNECTED, STATE_HOSTING, STATE_IDLE,
+};
+use crate::keystore::ACL_SECRET_NAME;
+use crate::sps;
+
+/// Android host exposes a single logical display (the mirrored device screen).
+pub const ANDROID_HOST_MONITOR_ID: u8 = 1;
+pub const PAIR_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+pub const SESSION_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+pub const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+
+// ---------------------------------------------------------------------------
+// Event queue
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+pub struct EventQueue {
+    inner: Mutex<std::collections::VecDeque<Vec<u8>>>,
+}
+
+impl EventQueue {
+    pub const MAX_EVENTS: usize = 1024;
+    pub const MAX_BYTES: usize = 512 * 1024;
+
+    pub fn push(&self, event: &Event) {
+        let Ok(bytes) = event.encode() else {
+            return;
+        };
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut total: usize = guard.iter().map(Vec::len).sum();
+        while guard.len() >= Self::MAX_EVENTS
+            || (total + bytes.len() > Self::MAX_BYTES && !guard.is_empty())
+        {
+            if let Some(old) = guard.pop_front() {
+                total = total.saturating_sub(old.len());
+            } else {
+                break;
+            }
+        }
+        guard.push_back(bytes);
+    }
+
+    /// Drain whole records into `out` (never splits a record) and return bytes written.
+    pub fn drain_into(&self, out: &mut [u8]) -> usize {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let mut written = 0;
+        while let Some(front) = guard.front() {
+            if written + front.len() > out.len() {
+                break;
+            }
+            out[written..written + front.len()].copy_from_slice(front);
+            written += front.len();
+            guard.pop_front();
+        }
+        written
+    }
+
+    pub fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shared runtime state
+// ---------------------------------------------------------------------------
+
+pub struct EncodedFrame {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub rotation_deg: u16,
+    pub capture_ts_us: u64,
+}
+
+pub struct PendingVideo {
+    pub frame: rustmote_media::AssembledFrame,
+    pub delivered: bool,
+}
+
+struct Outgoing {
+    id: u64,
+    control_tx: mpsc::UnboundedSender<ControlMsg>,
+    frame_tx: Option<mpsc::Sender<EncodedFrame>>,
+    close_tx: watch::Sender<bool>,
+    conn: Connection,
+}
+
+#[derive(Debug, Clone)]
+pub struct HostDisplay {
+    pub width: u32,
+    pub height: u32,
+    pub dpi_scale: f32,
+    pub refresh_mhz: u32,
+    pub rotation_deg: u16,
+}
+
+pub struct Shared {
+    pub events: EventQueue,
+    pub video: Mutex<Option<PendingVideo>>,
+    outgoing: Mutex<Option<Outgoing>>,
+    host_display: Mutex<Option<HostDisplay>>,
+    pub approvals: Mutex<HashMap<u64, oneshot::Sender<Option<PeerPermissions>>>>,
+    next_request_id: AtomicU64,
+    next_session_id: AtomicU64,
+    next_batch_seq: AtomicU64,
+    pub acl: Arc<RwLock<AclStore>>,
+}
+
+impl Shared {
+    #[must_use]
+    pub fn new(acl: Arc<RwLock<AclStore>>) -> Self {
+        Self {
+            events: EventQueue::default(),
+            video: Mutex::new(None),
+            outgoing: Mutex::new(None),
+            host_display: Mutex::new(None),
+            approvals: Mutex::new(HashMap::new()),
+            next_request_id: AtomicU64::new(0),
+            next_session_id: AtomicU64::new(0),
+            next_batch_seq: AtomicU64::new(0),
+            acl,
+        }
+    }
+
+    pub fn push(&self, event: Event) {
+        self.events.push(&event);
+    }
+
+    pub fn send_control(&self, msg: ControlMsg) -> bool {
+        let guard = self.outgoing.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|out| out.control_tx.send(msg).is_ok())
+    }
+
+    pub fn next_request_id(&self) -> u64 {
+        self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    fn next_session_id(&self) -> u64 {
+        self.next_session_id.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn next_batch_seq(&self) -> u64 {
+        self.next_batch_seq.fetch_add(1, Ordering::Relaxed) + 1
+    }
+
+    pub fn frame_sender(&self) -> Option<mpsc::Sender<EncodedFrame>> {
+        let guard = self.outgoing.lock().unwrap_or_else(|p| p.into_inner());
+        guard.as_ref().and_then(|out| out.frame_tx.clone())
+    }
+
+    fn set_outgoing(&self, outgoing: Outgoing) {
+        let previous = self
+            .outgoing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .replace(outgoing);
+        if let Some(old) = previous {
+            let _ = old.close_tx.send(true);
+            old.conn.close(VarInt::from_u32(0), b"replaced");
+        }
+    }
+
+    fn clear_outgoing(&self, id: u64) {
+        let mut guard = self.outgoing.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.as_ref().is_some_and(|out| out.id == id) {
+            guard.take();
+        }
+    }
+
+    pub fn close_session(&self, reason: &str) {
+        let previous = self
+            .outgoing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(old) = previous {
+            let _ = old.close_tx.send(true);
+            old.conn.close(VarInt::from_u32(0), reason.as_bytes());
+        }
+    }
+
+    pub fn set_video_frame(&self, frame: rustmote_media::AssembledFrame) {
+        let meta = Event::VideoFrame {
+            monitor_id: frame.monitor_id,
+            stream_gen: frame.stream_gen,
+            frame_id: frame.frame_id,
+            flags: frame.flags.bits(),
+            capture_ts_us: frame.capture_ts_us,
+            size: frame.data.len() as u32,
+        };
+        *self.video.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingVideo {
+            frame,
+            delivered: false,
+        });
+        self.push(meta);
+    }
+
+    pub fn set_host_display(&self, display: HostDisplay) -> Option<ControlMsg> {
+        *self
+            .host_display
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(display);
+        self.host_display_msg()
+    }
+
+    pub fn host_display_msg(&self) -> Option<ControlMsg> {
+        let guard = self
+            .host_display
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let display = guard.as_ref()?;
+        Some(display_topology_msg(display))
+    }
+}
+
+pub fn display_topology_msg(display: &HostDisplay) -> ControlMsg {
+    let width = display.width.clamp(2, 16_384);
+    let height = display.height.clamp(2, 16_384);
+    ControlMsg::DisplayTopology {
+        monitors: vec![rustmote_proto::MonitorInfo {
+            monitor_id: ANDROID_HOST_MONITOR_ID,
+            name: "Android Screen".to_string(),
+            x: 0,
+            y: 0,
+            width,
+            height,
+            dpi_scale: if display.dpi_scale.is_finite() {
+                display.dpi_scale.clamp(0.5, 8.0)
+            } else {
+                1.0
+            },
+            refresh_mhz: display.refresh_mhz.clamp(1, 240_000),
+            is_primary: true,
+            is_virtual: false,
+        }],
+        active_monitor_id: ANDROID_HOST_MONITOR_ID,
+    }
+}
+
+/// Tracks `stream_gen` and frame ids for the Android host encoder.
+///
+/// `stream_gen` increments on every resolution or rotation change so stale
+/// pre-resize/pre-rotation datagrams are dropped by the reassembler.
+#[derive(Debug, Default)]
+pub struct HostStreamState {
+    last: Option<(u32, u32, u16)>,
+    stream_gen: u8,
+    frame_id: u32,
+}
+
+impl HostStreamState {
+    /// Observe encoder dimensions/rotation; returns true when the epoch advanced.
+    pub fn observe(&mut self, width: u32, height: u32, rotation_deg: u16) -> bool {
+        let next = (width, height, rotation_deg);
+        if self.last == Some(next) {
+            return false;
+        }
+        self.last = Some(next);
+        self.stream_gen = self.stream_gen.wrapping_add(1);
+        if self.stream_gen == 0 {
+            self.stream_gen = 1;
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn stream_gen(&self) -> u8 {
+        self.stream_gen
+    }
+
+    pub fn next_frame_id(&mut self) -> u32 {
+        self.frame_id = self.frame_id.wrapping_add(1);
+        self.frame_id
+    }
+}
+
+/// Viewer-side SPS dimension tracking keyed by `stream_gen`.
+#[derive(Debug, Default)]
+pub struct ViewerVideoState {
+    dims: Option<(u8, u16, u16)>,
+}
+
+impl ViewerVideoState {
+    pub fn reset(&mut self) {
+        self.dims = None;
+    }
+
+    /// Returns the new dimensions when the SPS reports a change worth notifying.
+    pub fn observe(&mut self, stream_gen: u8, access_unit: &[u8]) -> Option<(u16, u16)> {
+        let (width, height) = sps::access_unit_dimensions(access_unit)?;
+        if self.dims == Some((stream_gen, width, height)) {
+            return None;
+        }
+        self.dims = Some((stream_gen, width, height));
+        Some((width, height))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// App bridge
+// ---------------------------------------------------------------------------
+
+struct HostRuntime {
+    router: Arc<Router>,
+    pairing: Arc<PairingHost>,
+}
+
+pub struct AppBridge {
+    runtime: tokio::runtime::Runtime,
+    shared: Arc<Shared>,
+    device_name: String,
+    secret: SecretKey,
+    endpoint: Mutex<Option<Arc<RustmoteEndpoint>>>,
+    host: Mutex<Option<HostRuntime>>,
+}
+
+impl AppBridge {
+    pub fn new(device_name: String, store: Arc<dyn SecretStore>) -> Result<Self, String> {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("rustmote-bridge")
+            .enable_all()
+            .build()
+            .map_err(|e| format!("tokio runtime: {e}"))?;
+        let secret = load_or_create_device_secret(store.as_ref())
+            .map_err(|e| format!("load device key: {e}"))?;
+        let acl = AclStore::with_secret_store(store, ACL_SECRET_NAME)
+            .map_err(|e| format!("load ACL: {e}"))?;
+        let shared = Arc::new(Shared::new(Arc::new(RwLock::new(acl))));
+        Ok(Self {
+            runtime,
+            shared,
+            device_name,
+            secret,
+            endpoint: Mutex::new(None),
+            host: Mutex::new(None),
+        })
+    }
+
+    #[must_use]
+    pub fn shared(&self) -> &Arc<Shared> {
+        &self.shared
+    }
+
+    #[must_use]
+    pub fn endpoint_id(&self) -> String {
+        self.secret.public().to_string()
+    }
+
+    fn ensure_endpoint(&self) -> Result<Arc<RustmoteEndpoint>, String> {
+        if let Some(endpoint) = self
+            .endpoint
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+        {
+            return Ok(endpoint);
+        }
+        let config = TransportConfig {
+            secret_key: Some(self.secret.clone()),
+            enable_mdns: true,
+            ..Default::default()
+        };
+        let endpoint = self
+            .runtime
+            .block_on(RustmoteEndpoint::bind(config))
+            .map_err(|e| format!("bind endpoint: {e}"))?;
+        let endpoint = Arc::new(endpoint);
+        *self.endpoint.lock().unwrap_or_else(|p| p.into_inner()) = Some(endpoint.clone());
+        Ok(endpoint)
+    }
+
+    pub fn start_host(&self) -> Result<(), String> {
+        if self
+            .host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_some()
+        {
+            return Ok(());
+        }
+        let endpoint = self.ensure_endpoint()?;
+        let (approval_tx, mut approval_rx) = mpsc::channel::<PairApprovalRequest>(8);
+        let pairing = Arc::new(PairingHost::new(
+            endpoint.id(),
+            self.device_name.clone(),
+            self.shared.acl.clone(),
+            Some(approval_tx),
+        ));
+        let capabilities = HostCapabilities::SCREEN_HOST
+            .union(HostCapabilities::INPUT_HOST)
+            .union(HostCapabilities::UNICODE_IME)
+            .union(HostCapabilities::RAW_SCANCODE);
+        let (server, mut accepted_rx) = SessionServer::new(
+            self.device_name.clone(),
+            OsKind::Android,
+            capabilities,
+            self.shared.acl.clone(),
+        );
+        let server = Arc::new(server);
+        // `Router::spawn` uses `tokio::spawn`, which needs a runtime context
+        // even when called from a non-runtime JNI thread.
+        let router = {
+            let _runtime_ctx = self.runtime.enter();
+            Arc::new(
+                Router::builder(endpoint.endpoint().clone())
+                    .accept(ALPN_PAIR, pairing.clone())
+                    .accept(ALPN_SESSION, server)
+                    .spawn(),
+            )
+        };
+        *self.host.lock().unwrap_or_else(|p| p.into_inner()) = Some(HostRuntime {
+            router,
+            pairing,
+        });
+
+        let shared = self.shared.clone();
+        self.runtime.spawn(async move {
+            while let Some(PairApprovalRequest { request, respond }) = approval_rx.recv().await {
+                let request_id = shared.next_request_id();
+                let mode = match request.mode {
+                    PairModeKind::Qr => 1,
+                    PairModeKind::Pin => 0,
+                };
+                shared
+                    .approvals
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(request_id, respond);
+                shared.push(Event::PairApproval {
+                    request_id,
+                    endpoint_id: request.endpoint_id.to_string(),
+                    device_name: request.device_name,
+                    sas: request.sas.0,
+                    mode,
+                });
+            }
+        });
+
+        let shared = self.shared.clone();
+        self.runtime.spawn(async move {
+            while let Some(session) = accepted_rx.recv().await {
+                let shared = shared.clone();
+                tokio::spawn(run_host_session(shared, session));
+            }
+        });
+
+        self.shared.push(Event::State {
+            state: STATE_HOSTING,
+            detail: endpoint.id().to_string(),
+        });
+        Ok(())
+    }
+
+    pub fn stop_host(&self) {
+        let host = self.host.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(host) = host {
+            self.shared.close_session("host stopped");
+            self.runtime.spawn(async move {
+                host.pairing.close_window();
+                let _ = host.router.shutdown().await;
+            });
+        }
+        self.shared.push(Event::State {
+            state: STATE_IDLE,
+            detail: String::new(),
+        });
+    }
+
+    pub fn open_pairing_window(&self) -> Result<(), String> {
+        let pairing = {
+            let guard = self.host.lock().unwrap_or_else(|p| p.into_inner());
+            guard
+                .as_ref()
+                .map(|host| host.pairing.clone())
+                .ok_or_else(|| "host not started".to_string())?
+        };
+        let endpoint = self.ensure_endpoint()?;
+        let relay_url = endpoint.addr().addrs.iter().find_map(|addr| match addr {
+            TransportAddr::Relay(url) => Some(url.clone()),
+            _ => None,
+        });
+        let lan_addrs = lan_addrs(&endpoint);
+        let info = pairing
+            .open_window(Instant::now(), now_unix_secs(), relay_url, &lan_addrs)
+            .map_err(|e| format!("open pairing window: {e}"))?;
+        self.shared.push(Event::PairingWindow {
+            endpoint_id: endpoint.id().to_string(),
+            qr_text: info.qr_text,
+            pin: info.pin,
+        });
+        Ok(())
+    }
+
+    pub fn close_pairing_window(&self) {
+        if let Some(host) = self
+            .host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            host.pairing.close_window();
+        }
+    }
+
+    pub fn approve_pairing(&self, request_id: u64, permissions_bits: u8) -> bool {
+        let sender = self
+            .shared
+            .approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&request_id);
+        let Some(sender) = sender else {
+            return false;
+        };
+        let accepted = permissions_bits != 0;
+        let decision = if accepted {
+            Some(PeerPermissions::from_bits(permissions_bits))
+        } else {
+            None
+        };
+        let sent = sender.send(decision).is_ok();
+        self.shared.push(Event::PairResult {
+            accepted: accepted && sent,
+            detail: "pairing approval".to_string(),
+        });
+        sent
+    }
+
+    pub fn start_pairing_pin(
+        &self,
+        host_endpoint_id: &str,
+        pin: &str,
+        device_name: &str,
+    ) -> Result<(), String> {
+        let host_id: EndpointId = host_endpoint_id
+            .trim()
+            .parse()
+            .map_err(|_| "invalid host endpoint id".to_string())?;
+        if pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("PIN must be 6 digits".to_string());
+        }
+        let endpoint = self.ensure_endpoint()?;
+        let device_name = self.resolve_device_name(device_name);
+        self.shared.push(Event::State {
+            state: STATE_CONNECTING,
+            detail: host_id.to_string(),
+        });
+        let shared = self.shared.clone();
+        let pin = pin.to_string();
+        self.runtime.spawn(async move {
+            let result = async {
+                let addr = EndpointAddr {
+                    id: host_id,
+                    addrs: BTreeSet::new(),
+                };
+                let conn = timeout(
+                    PAIR_DIAL_TIMEOUT,
+                    endpoint.endpoint().connect(addr, ALPN_PAIR),
+                )
+                .await
+                .map_err(|_| "pairing connect timed out".to_string())?
+                .map_err(|e| format!("pairing connect: {e}"))?;
+                let notify = shared.clone();
+                let outcome = pair_with_pin(
+                    &conn,
+                    endpoint.id(),
+                    &device_name,
+                    OsKind::Android,
+                    &pin,
+                    move |sas| {
+                        notify.push(Event::PairSas {
+                            sas: sas.0,
+                            mode: 0,
+                        });
+                    },
+                )
+                .await
+                .map_err(|e| format!("pairing failed: {e}"))?;
+                Ok::<_, String>((outcome, host_id))
+            }
+            .await;
+            finish_pairing(&shared, result);
+        });
+        Ok(())
+    }
+
+    pub fn start_pairing_qr(&self, qr_json: &str, device_name: &str) -> Result<(), String> {
+        let payload = QrPairingPayload::decode(qr_json.trim())
+            .map_err(|e| format!("invalid QR payload: {e}"))?;
+        if payload.is_expired(now_unix_secs()) {
+            return Err("QR pairing ticket expired; regenerate on the host".to_string());
+        }
+        let host_id = payload
+            .host_id()
+            .map_err(|e| format!("invalid QR host id: {e}"))?;
+        let addr = payload
+            .to_endpoint_addr()
+            .map_err(|e| format!("invalid QR address: {e}"))?;
+        let endpoint = self.ensure_endpoint()?;
+        let device_name = self.resolve_device_name(device_name);
+        self.shared.push(Event::State {
+            state: STATE_CONNECTING,
+            detail: host_id.to_string(),
+        });
+        let shared = self.shared.clone();
+        self.runtime.spawn(async move {
+            let result = async {
+                let conn = timeout(
+                    PAIR_DIAL_TIMEOUT,
+                    endpoint.endpoint().connect(addr, ALPN_PAIR),
+                )
+                .await
+                .map_err(|_| "pairing connect timed out".to_string())?
+                .map_err(|e| format!("pairing connect: {e}"))?;
+                let notify = shared.clone();
+                let outcome = pair_with_qr(
+                    &conn,
+                    endpoint.id(),
+                    &device_name,
+                    OsKind::Android,
+                    &payload,
+                    move |sas| {
+                        notify.push(Event::PairSas {
+                            sas: sas.0,
+                            mode: 1,
+                        });
+                    },
+                )
+                .await
+                .map_err(|e| format!("pairing failed: {e}"))?;
+                Ok::<_, String>((outcome, host_id))
+            }
+            .await;
+            finish_pairing(&shared, result);
+        });
+        Ok(())
+    }
+
+    pub fn connect(&self, peer_endpoint_id: &str, device_name: &str) -> Result<(), String> {
+        let peer_id: EndpointId = peer_endpoint_id
+            .trim()
+            .parse()
+            .map_err(|_| "invalid peer endpoint id".to_string())?;
+        let paired = {
+            let acl = self.shared.acl.read().unwrap_or_else(|p| p.into_inner());
+            acl.contains(&peer_id)
+        };
+        if !paired {
+            return Err("peer is not paired".to_string());
+        }
+        let endpoint = self.ensure_endpoint()?;
+        let device_name = self.resolve_device_name(device_name);
+        self.shared.push(Event::State {
+            state: STATE_CONNECTING,
+            detail: peer_id.to_string(),
+        });
+        let shared = self.shared.clone();
+        self.runtime.spawn(async move {
+            run_viewer_session(shared, endpoint, peer_id, device_name).await;
+        });
+        Ok(())
+    }
+
+    pub fn disconnect(&self) {
+        self.shared.close_session("disconnect");
+        self.shared.push(Event::State {
+            state: STATE_DISCONNECTED,
+            detail: "disconnect".to_string(),
+        });
+    }
+
+    pub fn report_display(
+        &self,
+        width: u32,
+        height: u32,
+        dpi_scale: f32,
+        refresh_mhz: u32,
+        rotation_deg: u16,
+    ) {
+        let msg = self.shared.set_host_display(HostDisplay {
+            width,
+            height,
+            dpi_scale,
+            refresh_mhz,
+            rotation_deg,
+        });
+        if let Some(msg) = msg {
+            self.shared.send_control(msg);
+        }
+    }
+
+    pub fn host_capture_stopped(&self) {
+        self.shared.close_session("capture stopped");
+    }
+
+    /// Queue one Annex-B access unit from the Android `MediaCodec` encoder.
+    pub fn send_access_unit(
+        &self,
+        data: Vec<u8>,
+        width: u32,
+        height: u32,
+        rotation_deg: u16,
+        capture_ts_us: u64,
+    ) -> Result<(), String> {
+        let Some(sender) = self.shared.frame_sender() else {
+            return Err("no active host session".to_string());
+        };
+        sender
+            .try_send(EncodedFrame {
+                data,
+                width,
+                height,
+                rotation_deg,
+                capture_ts_us,
+            })
+            .map_err(|_| "video frame queue full or closed".to_string())
+    }
+
+    pub fn send_select_monitor(
+        &self,
+        monitor_id: u8,
+        max_width: u16,
+        max_height: u16,
+        target_fps: u16,
+    ) -> bool {
+        self.shared.send_control(ControlMsg::SelectMonitor {
+            monitor_id,
+            max_width,
+            max_height,
+            target_fps,
+        })
+    }
+
+    pub fn send_pli(&self, monitor_id: u8, last_good_frame_id: u32) -> bool {
+        self.shared.send_control(ControlMsg::PliRequest {
+            monitor_id,
+            last_good_frame_id,
+        })
+    }
+
+    pub fn send_bitrate_hint(
+        &self,
+        monitor_id: u8,
+        target_kbps: u32,
+        rtt_us: u32,
+        loss_ppm: u32,
+    ) -> bool {
+        self.shared.send_control(ControlMsg::BitrateHint {
+            monitor_id,
+            target_kbps,
+            rtt_us,
+            loss_ppm,
+        })
+    }
+
+    pub fn send_input_events(&self, events: Vec<rustmote_proto::InputEvent>) -> bool {
+        if events.is_empty() {
+            return true;
+        }
+        self.shared.send_control(ControlMsg::InputBatch {
+            seq: self.shared.next_batch_seq(),
+            events,
+        })
+    }
+
+    pub fn send_clipboard(&self, text: String) -> bool {
+        self.shared.send_control(ControlMsg::ClipboardText {
+            seq: self.shared.next_batch_seq(),
+            utf8: text,
+        })
+    }
+
+    fn resolve_device_name(&self, requested: &str) -> String {
+        if requested.trim().is_empty() {
+            self.device_name.clone()
+        } else {
+            requested.trim().to_string()
+        }
+    }
+}
+
+fn finish_pairing(
+    shared: &Shared,
+    result: Result<(rustmote_transport::PairOutcome, EndpointId), String>,
+) {
+    match result {
+        Ok((outcome, host_id)) => {
+            let stored = {
+                let mut acl = shared.acl.write().unwrap_or_else(|p| p.into_inner());
+                acl.allow(outcome.peer.clone())
+            };
+            match stored {
+                Ok(()) => {
+                    shared.push(Event::PairResult {
+                        accepted: true,
+                        detail: host_id.to_string(),
+                    });
+                    shared.push(Event::State {
+                        state: STATE_IDLE,
+                        detail: host_id.to_string(),
+                    });
+                }
+                Err(err) => {
+                    shared.push(Event::PairResult {
+                        accepted: false,
+                        detail: format!("persist ACL: {err}"),
+                    });
+                    shared.push(Event::Error {
+                        code: 10,
+                        detail: format!("persist ACL: {err}"),
+                    });
+                }
+            }
+        }
+        Err(err) => {
+            shared.push(Event::PairResult {
+                accepted: false,
+                detail: err.clone(),
+            });
+            shared.push(Event::Error {
+                code: 11,
+                detail: err,
+            });
+        }
+    }
+}
+
+fn lan_addrs(endpoint: &RustmoteEndpoint) -> Vec<SocketAddr> {
+    let local_ip = detect_local_ipv4();
+    endpoint
+        .endpoint()
+        .bound_sockets()
+        .into_iter()
+        .filter_map(|addr| match addr {
+            SocketAddr::V4(v4) => {
+                let ip = if v4.ip().is_unspecified() {
+                    local_ip?
+                } else {
+                    *v4.ip()
+                };
+                Some(SocketAddr::new(IpAddr::V4(ip), v4.port()))
+            }
+            SocketAddr::V6(_) => None,
+        })
+        .collect()
+}
+
+fn detect_local_ipv4() -> Option<Ipv4Addr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    match socket.local_addr().ok()?.ip() {
+        IpAddr::V4(v4) if !v4.is_unspecified() => Some(v4),
+        _ => None,
+    }
+}
+
+pub(crate) fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Host session loop (PC viewer -> Android host)
+// ---------------------------------------------------------------------------
+
+fn required_permission(msg: &ControlMsg) -> Option<PeerPermissions> {
+    match msg {
+        ControlMsg::SelectMonitor { .. }
+        | ControlMsg::PliRequest { .. }
+        | ControlMsg::BitrateHint { .. } => Some(PeerPermissions::VIEW_SCREEN),
+        ControlMsg::InputBatch { .. } => Some(PeerPermissions::CONTROL_INPUT),
+        ControlMsg::ClipboardText { .. } => Some(PeerPermissions::CLIPBOARD),
+        ControlMsg::VirtualDisplayRequest { .. } => Some(PeerPermissions::EXTENDED_DISPLAY),
+        _ => None,
+    }
+}
+
+fn permission_ok(shared: &Shared, peer_id: Option<&EndpointId>, msg: &ControlMsg) -> bool {
+    let Some(required) = required_permission(msg) else {
+        return true;
+    };
+    let Some(peer_id) = peer_id else {
+        return false;
+    };
+    let acl = shared.acl.read().unwrap_or_else(|p| p.into_inner());
+    acl.get(peer_id)
+        .is_some_and(|peer| peer.permissions.contains(required))
+}
+
+/// Translate one inbound host-side control message into bridge events (and an
+/// optional immediate reply such as `HeartbeatAck`).
+pub fn handle_host_control(
+    shared: &Shared,
+    peer_id: Option<&EndpointId>,
+    msg: ControlMsg,
+) -> Option<ControlMsg> {
+    if let ControlMsg::Heartbeat { ts_us } = msg {
+        return Some(ControlMsg::HeartbeatAck { echo_ts_us: ts_us });
+    }
+    if !permission_ok(shared, peer_id, &msg) {
+        shared.push(Event::Error {
+            code: 1,
+            detail: "permission denied".to_string(),
+        });
+        return None;
+    }
+    match msg {
+        ControlMsg::SelectMonitor {
+            monitor_id,
+            max_width,
+            max_height,
+            target_fps,
+        } => {
+            shared.push(Event::CaptureRequest {
+                monitor_id,
+                max_width,
+                max_height,
+                target_fps,
+            });
+        }
+        ControlMsg::PliRequest {
+            monitor_id,
+            last_good_frame_id,
+        } => {
+            shared.push(Event::Pli {
+                monitor_id,
+                last_good_frame_id,
+            });
+        }
+        ControlMsg::BitrateHint {
+            monitor_id,
+            target_kbps,
+            rtt_us,
+            loss_ppm,
+        } => {
+            shared.push(Event::Bitrate {
+                monitor_id,
+                target_kbps,
+                rtt_us,
+                loss_ppm,
+            });
+        }
+        ControlMsg::InputBatch { seq, events } => {
+            shared.push(Event::InputBatch { seq, events });
+        }
+        ControlMsg::ClipboardText { seq, utf8 } => {
+            shared.push(Event::Clipboard { seq, text: utf8 });
+        }
+        _ => {}
+    }
+    None
+}
+
+async fn run_host_session(shared: Arc<Shared>, session: AcceptedSession) {
+    let peer_name = session.peer.display_name.clone();
+    let peer_id = session.peer.peer_id();
+    let io = session.io;
+    let (mut tx, mut rx, dgrams) = io.into_split();
+    let conn = tx.connection().clone();
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let (frame_tx, mut frame_rx) = mpsc::channel::<EncodedFrame>(2);
+    let (close_tx, mut close_rx) = watch::channel(false);
+    let session_id = shared.next_session_id();
+    shared.set_outgoing(Outgoing {
+        id: session_id,
+        control_tx,
+        frame_tx: Some(frame_tx),
+        close_tx,
+        conn: conn.clone(),
+    });
+    shared.push(Event::Session {
+        kind: SESSION_CONNECTED,
+        detail: peer_name.clone(),
+    });
+    shared.push(Event::State {
+        state: STATE_CONNECTED,
+        detail: peer_name,
+    });
+    if let Some(msg) = shared.host_display_msg() {
+        let _ = tx.send_control(&msg).await;
+    }
+
+    let mut packetizer = VideoPacketizer::new();
+    if let Some(max) = dgrams.max_datagram_size() {
+        packetizer.set_max_datagram_size(max);
+    }
+    let mut stream = HostStreamState::default();
+    let mut send_error_reported = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = close_rx.changed() => break,
+            Some(msg) = control_rx.recv() => {
+                if tx.send_control(&msg).await.is_err() {
+                    break;
+                }
+            }
+            ctrl = rx.recv_control() => {
+                match ctrl {
+                    Ok(msg) => {
+                        if let Some(reply) = handle_host_control(&shared, peer_id.as_ref(), msg) {
+                            if tx.send_control(&reply).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            Some(frame) = frame_rx.recv() => {
+                if frame.data.is_empty() {
+                    continue;
+                }
+                if stream.observe(frame.width, frame.height, frame.rotation_deg) {
+                    shared.push(Event::VideoConfig {
+                        monitor_id: ANDROID_HOST_MONITOR_ID,
+                        stream_gen: stream.stream_gen(),
+                        width: u16::try_from(frame.width).unwrap_or(u16::MAX),
+                        height: u16::try_from(frame.height).unwrap_or(u16::MAX),
+                    });
+                }
+                let has_vcl = split_annex_b(&frame.data)
+                    .iter()
+                    .any(|nal| matches!(nal_unit_type(nal), Some(1..=5)));
+                if !has_vcl {
+                    // Parameter-set-only sample: cache SPS/PPS for the next IDR.
+                    packetizer.observe_access_unit(&frame.data);
+                    continue;
+                }
+                if let Some(max) = dgrams.max_datagram_size() {
+                    if max != packetizer.max_datagram_size() {
+                        packetizer.set_max_datagram_size(max);
+                    }
+                }
+                let frame_id = stream.next_frame_id();
+                match packetizer.packetize_access_unit(
+                    &frame.data,
+                    ANDROID_HOST_MONITOR_ID,
+                    stream.stream_gen(),
+                    frame_id,
+                    frame.capture_ts_us,
+                ) {
+                    Ok(datagrams) => {
+                        for d in datagrams {
+                            if let Err(err) = dgrams.try_send_datagram(&d.header, &d.payload) {
+                                if !send_error_reported {
+                                    send_error_reported = true;
+                                    shared.push(Event::Error {
+                                        code: 3,
+                                        detail: format!("video datagram send: {err}"),
+                                    });
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        shared.push(Event::Error {
+                            code: 4,
+                            detail: format!("packetize: {err}"),
+                        });
+                    }
+                }
+            }
+            dg = dgrams.recv_datagram() => {
+                if dg.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    shared.clear_outgoing(session_id);
+    conn.close(VarInt::from_u32(0), b"closed");
+    shared.push(Event::Session {
+        kind: SESSION_DISCONNECTED,
+        detail: String::new(),
+    });
+    shared.push(Event::State {
+        state: STATE_IDLE,
+        detail: String::new(),
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Viewer session loop (Android viewer -> PC host)
+// ---------------------------------------------------------------------------
+
+fn handle_viewer_control(shared: &Shared, msg: ControlMsg) -> Option<ControlMsg> {
+    match msg {
+        ControlMsg::DisplayTopology {
+            monitors,
+            active_monitor_id,
+        } => {
+            shared.push(Event::Topology {
+                generation: 0,
+                active_monitor_id,
+                monitors,
+            });
+            None
+        }
+        ControlMsg::Heartbeat { ts_us } => Some(ControlMsg::HeartbeatAck { echo_ts_us: ts_us }),
+        ControlMsg::ClipboardText { seq, utf8 } => {
+            shared.push(Event::Clipboard { seq, text: utf8 });
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Reassemble one inbound video/cursor datagram into events / the video slot.
+pub fn handle_viewer_datagram(
+    shared: &Shared,
+    reassembler: &mut FrameReassembler,
+    state: &mut ViewerVideoState,
+    control_tx: &mpsc::UnboundedSender<ControlMsg>,
+    datagram: Datagram,
+    now: Instant,
+) -> PushOutcome {
+    match datagram.header.kind {
+        DatagramKind::VideoChunk | DatagramKind::VideoFec => {
+            let outcome = reassembler.push(datagram, now);
+            if outcome.flush_decoder {
+                state.reset();
+                let stream_gen = reassembler.active_stream_gen().unwrap_or(0);
+                shared.push(Event::VideoConfig {
+                    monitor_id: ANDROID_HOST_MONITOR_ID,
+                    stream_gen,
+                    width: 0,
+                    height: 0,
+                });
+            }
+            if let Some(pli) = &outcome.pli {
+                let _ = control_tx.send(ControlMsg::PliRequest {
+                    monitor_id: pli.monitor_id,
+                    last_good_frame_id: pli.last_good_frame_id,
+                });
+            }
+            if let Some(frame) = &outcome.frame {
+                if let Some((width, height)) = state.observe(frame.stream_gen, &frame.data) {
+                    shared.push(Event::VideoConfig {
+                        monitor_id: frame.monitor_id,
+                        stream_gen: frame.stream_gen,
+                        width,
+                        height,
+                    });
+                }
+            }
+            if let Some(frame) = outcome.frame.clone() {
+                shared.set_video_frame(frame);
+            }
+            outcome
+        }
+        DatagramKind::CursorPos => {
+            if let Ok(pos) = CursorPosPayload::decode(&datagram.payload) {
+                shared.push(Event::CursorPos {
+                    monitor_id: datagram.header.monitor_id,
+                    x_norm: pos.x_norm,
+                    y_norm: pos.y_norm,
+                });
+            }
+            PushOutcome::default()
+        }
+        _ => PushOutcome::default(),
+    }
+}
+
+async fn run_viewer_session(
+    shared: Arc<Shared>,
+    endpoint: Arc<RustmoteEndpoint>,
+    peer_id: EndpointId,
+    device_name: String,
+) {
+    let fail = |shared: &Shared, detail: String| {
+        shared.push(Event::Error {
+            code: 20,
+            detail: detail.clone(),
+        });
+        shared.push(Event::State {
+            state: STATE_DISCONNECTED,
+            detail,
+        });
+    };
+
+    let addr = EndpointAddr {
+        id: peer_id,
+        addrs: BTreeSet::new(),
+    };
+    let conn = match timeout(
+        SESSION_DIAL_TIMEOUT,
+        endpoint.endpoint().connect(addr, ALPN_SESSION),
+    )
+    .await
+    {
+        Ok(Ok(conn)) => conn,
+        Ok(Err(err)) => {
+            fail(&shared, format!("session connect: {err}"));
+            return;
+        }
+        Err(_) => {
+            fail(&shared, "session connect timed out".to_string());
+            return;
+        }
+    };
+    let mut io = match SessionIo::open_client(conn.clone()).await {
+        Ok(io) => io,
+        Err(err) => {
+            fail(&shared, format!("open control stream: {err}"));
+            return;
+        }
+    };
+    let hello = ControlMsg::Hello {
+        proto_version: PROTO_VERSION,
+        device_name,
+        os_kind: OsKind::Android,
+        capabilities: HostCapabilities::empty(),
+    };
+    if let Err(err) = io.send_control(&hello).await {
+        fail(&shared, format!("send hello: {err}"));
+        return;
+    }
+    let peer_name = match timeout(HANDSHAKE_READ_TIMEOUT, io.recv_control()).await {
+        Ok(Ok(ControlMsg::Hello {
+            device_name: host_name,
+            ..
+        })) => host_name,
+        Ok(Ok(_)) => {
+            fail(&shared, "host did not send Hello".to_string());
+            return;
+        }
+        Ok(Err(err)) => {
+            fail(&shared, format!("session handshake: {err}"));
+            return;
+        }
+        Err(_) => {
+            fail(&shared, "session handshake timed out".to_string());
+            return;
+        }
+    };
+
+    let (mut tx, mut rx, dgrams) = io.into_split();
+    let conn_tx = tx.connection().clone();
+    let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMsg>();
+    let (close_tx, mut close_rx) = watch::channel(false);
+    let session_id = shared.next_session_id();
+    shared.set_outgoing(Outgoing {
+        id: session_id,
+        control_tx: control_tx.clone(),
+        frame_tx: None,
+        close_tx,
+        conn: conn_tx.clone(),
+    });
+    shared.push(Event::Session {
+        kind: SESSION_CONNECTED,
+        detail: peer_name.clone(),
+    });
+    shared.push(Event::State {
+        state: STATE_CONNECTED,
+        detail: peer_name,
+    });
+
+    let mut reassembler = FrameReassembler::new(ReassemblerConfig::lan());
+    let mut video_state = ViewerVideoState::default();
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = close_rx.changed() => break,
+            Some(msg) = control_rx.recv() => {
+                if tx.send_control(&msg).await.is_err() {
+                    break;
+                }
+            }
+            ctrl = rx.recv_control() => {
+                match ctrl {
+                    Ok(msg) => {
+                        if let Some(reply) = handle_viewer_control(&shared, msg) {
+                            if tx.send_control(&reply).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            dg = dgrams.recv_datagram() => {
+                match dg {
+                    Ok(datagram) => {
+                        handle_viewer_datagram(
+                            &shared,
+                            &mut reassembler,
+                            &mut video_state,
+                            &control_tx,
+                            datagram,
+                            Instant::now(),
+                        );
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+
+    shared.clear_outgoing(session_id);
+    conn_tx.close(VarInt::from_u32(0), b"closed");
+    shared.push(Event::Session {
+        kind: SESSION_DISCONNECTED,
+        detail: String::new(),
+    });
+    shared.push(Event::State {
+        state: STATE_DISCONNECTED,
+        detail: String::new(),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{
+        EV_BITRATE, EV_CAPTURE_REQUEST, EV_CURSOR_POS, EV_ERROR, EV_INPUT_BATCH, EV_PLI,
+        EV_VIDEO_CONFIG, EV_VIDEO_FRAME, EVENT_RECORD_OVERHEAD,
+    };
+    use rustmote_proto::{DatagramFlags, DatagramHeader, InputEvent};
+    use rustmote_transport::MemorySecretStore;
+
+    fn test_shared_with_peer(permissions: PeerPermissions) -> (Arc<Shared>, EndpointId) {
+        let acl = AclStore::in_memory();
+        let acl = Arc::new(RwLock::new(acl));
+        let id = SecretKey::generate().public();
+        {
+            let mut guard = acl.write().unwrap();
+            guard
+                .allow(rustmote_transport::PairedPeer {
+                    endpoint_id: *id.as_bytes(),
+                    display_name: "PC".into(),
+                    permissions,
+                    paired_at_us: 1,
+                    last_seen_us: 1,
+                })
+                .unwrap();
+        }
+        (Arc::new(Shared::new(acl)), id)
+    }
+
+    fn drain_events(shared: &Shared) -> Vec<u8> {
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = shared.events.drain_into(&mut buf);
+        buf.truncate(n);
+        buf
+    }
+
+    fn contains_kind(bytes: &[u8], kind: u8) -> bool {
+        let mut pos = 0;
+        while pos + EVENT_RECORD_OVERHEAD <= bytes.len() {
+            let k = bytes[pos];
+            let len = usize::from(u16::from_le_bytes([bytes[pos + 1], bytes[pos + 2]]));
+            if k == kind {
+                return true;
+            }
+            pos += EVENT_RECORD_OVERHEAD + len;
+        }
+        false
+    }
+
+    #[test]
+    fn host_stream_state_advances_epoch_on_resize_and_rotation() {
+        let mut state = HostStreamState::default();
+        assert!(state.observe(1080, 2400, 0));
+        assert_eq!(state.stream_gen(), 1);
+        assert!(!state.observe(1080, 2400, 0));
+        assert!(state.observe(1080, 2400, 90));
+        assert_eq!(state.stream_gen(), 2);
+        assert!(state.observe(2400, 1080, 90));
+        assert_eq!(state.stream_gen(), 3);
+        assert_eq!(state.next_frame_id(), 1);
+        assert_eq!(state.next_frame_id(), 2);
+        // Wraps without ever emitting epoch 0.
+        state.stream_gen = 255;
+        assert!(state.observe(1920, 1080, 0));
+        assert_eq!(state.stream_gen(), 1);
+    }
+
+    #[test]
+    fn host_control_enforces_permissions_and_maps_events() {
+        let (shared, peer) = test_shared_with_peer(PeerPermissions::VIEW_SCREEN);
+        // Heartbeat always gets an ack.
+        assert!(matches!(
+            handle_host_control(&shared, Some(&peer), ControlMsg::Heartbeat { ts_us: 5 }),
+            Some(ControlMsg::HeartbeatAck { echo_ts_us: 5 })
+        ));
+        // SelectMonitor allowed with VIEW_SCREEN -> CAPTURE_REQUEST event.
+        assert!(handle_host_control(
+            &shared,
+            Some(&peer),
+            ControlMsg::SelectMonitor {
+                monitor_id: 1,
+                max_width: 1080,
+                max_height: 2400,
+                target_fps: 60
+            }
+        )
+        .is_none());
+        let events = drain_events(&shared);
+        assert!(contains_kind(&events, EV_CAPTURE_REQUEST));
+
+        // InputBatch denied without CONTROL_INPUT.
+        handle_host_control(
+            &shared,
+            Some(&peer),
+            ControlMsg::InputBatch {
+                seq: 1,
+                events: vec![InputEvent::PointerButton {
+                    button: rustmote_proto::PointerButton::Left,
+                    pressed: true,
+                }],
+            },
+        );
+        let events = drain_events(&shared);
+        assert!(!contains_kind(&events, EV_INPUT_BATCH));
+        assert!(contains_kind(&events, EV_ERROR));
+
+        // Grant CONTROL_INPUT -> InputBatch event delivered.
+        {
+            let mut acl = shared.acl.write().unwrap();
+            acl.set_permissions(&peer, PeerPermissions::ALL).unwrap();
+        }
+        handle_host_control(
+            &shared,
+            Some(&peer),
+            ControlMsg::InputBatch {
+                seq: 2,
+                events: vec![InputEvent::Ime(rustmote_proto::ImeEvent::Commit {
+                    text: "Tiếng Việt".into(),
+                })],
+            },
+        );
+        let events = drain_events(&shared);
+        assert!(contains_kind(&events, EV_INPUT_BATCH));
+
+        // PliRequest and BitrateHint map to encoder control events.
+        handle_host_control(
+            &shared,
+            Some(&peer),
+            ControlMsg::PliRequest {
+                monitor_id: 1,
+                last_good_frame_id: 7,
+            },
+        );
+        handle_host_control(
+            &shared,
+            Some(&peer),
+            ControlMsg::BitrateHint {
+                monitor_id: 1,
+                target_kbps: 4000,
+                rtt_us: 12_000,
+                loss_ppm: 1000,
+            },
+        );
+        let events = drain_events(&shared);
+        assert!(contains_kind(&events, EV_PLI));
+        assert!(contains_kind(&events, EV_BITRATE));
+    }
+
+    #[test]
+    fn viewer_datagram_flow_emits_frames_cursor_and_epoch_flush() {
+        let (shared, _) = test_shared_with_peer(PeerPermissions::ALL);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let mut reassembler = FrameReassembler::new(ReassemblerConfig::lan());
+        let mut state = ViewerVideoState::default();
+        let mut packetizer = VideoPacketizer::new();
+
+        // Minimal Annex-B IDR access unit (no SPS/PPS).
+        let access_unit = vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xAA, 0xBB];
+        let datagrams = packetizer
+            .packetize_access_unit(&access_unit, 1, 1, 10, 1234)
+            .unwrap();
+        let now = Instant::now();
+        for d in datagrams {
+            let dg = Datagram::parse(d.encode().unwrap()).unwrap();
+            handle_viewer_datagram(
+                &shared,
+                &mut reassembler,
+                &mut state,
+                &control_tx,
+                dg,
+                now,
+            );
+        }
+        let events = drain_events(&shared);
+        assert!(contains_kind(&events, EV_VIDEO_FRAME));
+        {
+            let slot = shared.video.lock().unwrap();
+            let pending = slot.as_ref().expect("frame stored");
+            assert_eq!(pending.frame.frame_id, 10);
+            assert_eq!(pending.frame.stream_gen, 1);
+            assert_eq!(pending.frame.data, access_unit);
+        }
+
+        // Cursor datagram maps to a CURSOR_POS event.
+        let cursor = CursorPosPayload {
+            x_norm: 0.25,
+            y_norm: 0.75,
+        }
+        .encode()
+        .unwrap();
+        let header = DatagramHeader {
+            kind: DatagramKind::CursorPos,
+            monitor_id: 1,
+            flags: DatagramFlags::EMPTY,
+            stream_gen: 1,
+            frame_id: 0,
+            chunk_idx: 0,
+            chunk_count: 1,
+            capture_ts_us: 1,
+        };
+        let dg = Datagram::parse(Datagram::encode(&header, &cursor).unwrap()).unwrap();
+        handle_viewer_datagram(&shared, &mut reassembler, &mut state, &control_tx, dg, now);
+        let events = drain_events(&shared);
+        assert!(contains_kind(&events, EV_CURSOR_POS));
+
+        // Newer stream_gen flushes decoder via VideoConfig(width = 0).
+        let mut stale_or_new = packetizer
+            .packetize_access_unit(&access_unit, 1, 2, 20, 5678)
+            .unwrap();
+        let first = stale_or_new.remove(0);
+        let dg = Datagram::parse(first.encode().unwrap()).unwrap();
+        handle_viewer_datagram(&shared, &mut reassembler, &mut state, &control_tx, dg, now);
+        let events = drain_events(&shared);
+        assert!(contains_kind(&events, EV_VIDEO_CONFIG));
+        assert!(control_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn missing_partial_frame_triggers_rate_limited_pli_request() {
+        let (shared, _) = test_shared_with_peer(PeerPermissions::ALL);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let mut reassembler = FrameReassembler::new(ReassemblerConfig::lan());
+        let mut state = ViewerVideoState::default();
+
+        // Two-chunk frame missing chunk 1 -> times out on next push after max age.
+        let header0 = DatagramHeader {
+            kind: DatagramKind::VideoChunk,
+            monitor_id: 1,
+            flags: DatagramFlags::IDR,
+            stream_gen: 1,
+            frame_id: 1,
+            chunk_idx: 0,
+            chunk_count: 2,
+            capture_ts_us: 1,
+        };
+        let dg = Datagram::parse(Datagram::encode(&header0, &[1, 2, 3]).unwrap()).unwrap();
+        let t0 = Instant::now();
+        handle_viewer_datagram(&shared, &mut reassembler, &mut state, &control_tx, dg, t0);
+
+        // Advance past DEFAULT_MAX_FRAME_AGE_LAN (80 ms) with a newer frame id.
+        let mut flags = DatagramFlags::IDR;
+        flags.insert(DatagramFlags::END_OF_FRAME);
+        let header1 = DatagramHeader {
+            kind: DatagramKind::VideoChunk,
+            monitor_id: 1,
+            flags,
+            stream_gen: 1,
+            frame_id: 2,
+            chunk_idx: 0,
+            chunk_count: 1,
+            capture_ts_us: 2,
+        };
+        let dg = Datagram::parse(Datagram::encode(&header1, &[4, 5, 6]).unwrap()).unwrap();
+        handle_viewer_datagram(
+            &shared,
+            &mut reassembler,
+            &mut state,
+            &control_tx,
+            dg,
+            t0 + Duration::from_millis(200),
+        );
+        match control_rx.try_recv() {
+            Ok(ControlMsg::PliRequest {
+                monitor_id,
+                last_good_frame_id,
+            }) => {
+                assert_eq!(monitor_id, 1);
+                assert_eq!(last_good_frame_id, 0);
+            }
+            other => panic!("expected PLI request, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bridge_persists_device_key_and_acl_through_secret_store() {
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let bridge = AppBridge::new("SM-G977N".into(), store.clone()).unwrap();
+        let id = bridge.endpoint_id();
+        assert!(!id.is_empty());
+        let reloaded = AppBridge::new("SM-G977N".into(), store).unwrap();
+        assert_eq!(reloaded.endpoint_id(), id, "device secret persisted");
+    }
+
+    #[test]
+    fn host_display_topology_is_valid_and_clamped() {
+        let msg = display_topology_msg(&HostDisplay {
+            width: 2400,
+            height: 1080,
+            dpi_scale: 2.5,
+            refresh_mhz: 120_000,
+            rotation_deg: 0,
+        });
+        assert!(msg.validate().is_ok());
+        let bad = display_topology_msg(&HostDisplay {
+            width: 0,
+            height: 0,
+            dpi_scale: f32::NAN,
+            refresh_mhz: 0,
+            rotation_deg: 0,
+        });
+        assert!(bad.validate().is_ok());
+    }
+}

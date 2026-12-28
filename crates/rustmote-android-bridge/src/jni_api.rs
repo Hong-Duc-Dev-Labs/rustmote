@@ -1,0 +1,575 @@
+//! JNI entrypoints for `dev.rustmote.bridge.RustmoteNative` (Kotlin object with
+//! `@JvmStatic external fun` declarations). Every function catches panics at
+//! the FFI boundary and reports errors via `nativeGetLastError`.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::ptr;
+use std::sync::{Arc, Mutex};
+
+use jni::JNIEnv;
+use jni::objects::{JByteBuffer, JClass, JLongArray, JObject, JString};
+use jni::sys::{jfloat, jint, jlong, jobject, jstring};
+use rustmote_proto as proto;
+use rustmote_transport::SecretStore;
+
+use crate::bridge::AppBridge;
+use crate::events::decode_input_events;
+use crate::keystore::JniSecretStore;
+
+static BRIDGE: Mutex<Option<Arc<AppBridge>>> = Mutex::new(None);
+static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
+
+fn set_last_error(message: &str) {
+    if let Ok(mut guard) = LAST_ERROR.lock() {
+        *guard = message.to_string();
+    }
+}
+
+fn get_bridge() -> Result<Arc<AppBridge>, String> {
+    let guard = BRIDGE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard
+        .as_ref()
+        .cloned()
+        .ok_or_else(|| "bridge not initialized".to_string())
+}
+
+fn jstr(env: &mut JNIEnv, value: &JString) -> Result<String, String> {
+    if value.is_null() {
+        return Ok(String::new());
+    }
+    env.get_string(value)
+        .map(String::from)
+        .map_err(|e| format!("read java string: {e}"))
+}
+
+fn direct_buffer_range(
+    env: &JNIEnv,
+    buffer: &JByteBuffer,
+    offset: jint,
+    length: jint,
+) -> Result<(*mut u8, usize), String> {
+    if offset < 0 || length < 0 {
+        return Err("negative buffer offset/length".to_string());
+    }
+    let ptr = env
+        .get_direct_buffer_address(buffer)
+        .map_err(|e| format!("direct buffer address: {e}"))?;
+    let capacity = env
+        .get_direct_buffer_capacity(buffer)
+        .map_err(|e| format!("direct buffer capacity: {e}"))?;
+    let start = offset as usize;
+    let len = length as usize;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| "buffer range overflow".to_string())?;
+    if end > capacity {
+        return Err(format!(
+            "buffer range {start}..{end} exceeds capacity {capacity}"
+        ));
+    }
+    // SAFETY: bounds checked against the direct buffer capacity.
+    Ok((unsafe { ptr.add(start) }, len))
+}
+
+macro_rules! jni_try {
+    ($default:expr, $body:expr) => {{
+        let outcome = catch_unwind(AssertUnwindSafe(|| -> Result<_, String> { $body }));
+        match outcome {
+            Ok(Ok(value)) => value,
+            Ok(Err(err)) => {
+                set_last_error(&err);
+                $default
+            }
+            Err(payload) => {
+                let message = if let Some(text) = payload.downcast_ref::<&str>() {
+                    (*text).to_string()
+                } else if let Some(text) = payload.downcast_ref::<String>() {
+                    text.clone()
+                } else {
+                    "unknown panic payload".to_string()
+                };
+                set_last_error(&format!("panic at JNI boundary: {message}"));
+                $default
+            }
+        }
+    }};
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeInit(
+    mut env: JNIEnv,
+    _class: JClass,
+    device_name: JString,
+    secret_store: JObject,
+) -> jint {
+    jni_try!(-1, {
+        let device_name = jstr(&mut env, &device_name)?;
+        let vm = env
+            .get_java_vm()
+            .map_err(|e| format!("java vm: {e}"))?;
+        let global = env
+            .new_global_ref(&secret_store)
+            .map_err(|e| format!("global secret store ref: {e}"))?;
+        let store: Arc<dyn SecretStore> = Arc::new(JniSecretStore::new(vm, global));
+        let bridge = AppBridge::new(device_name, store)?;
+        let previous = {
+            let mut guard = BRIDGE
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.replace(Arc::new(bridge))
+        };
+        if let Some(previous) = previous {
+            previous.disconnect();
+            previous.stop_host();
+            drop(previous);
+        }
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeShutdown(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    let previous = BRIDGE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(previous) = previous {
+        previous.disconnect();
+        previous.stop_host();
+        drop(previous);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeGetLastError(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let message = LAST_ERROR
+        .lock()
+        .map(|guard| guard.clone())
+        .unwrap_or_default();
+    match env.new_string(message) {
+        Ok(value) => value.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeGetEndpointId(
+    env: JNIEnv,
+    _class: JClass,
+) -> jstring {
+    let id = get_bridge().map(|b| b.endpoint_id()).unwrap_or_default();
+    match env.new_string(id) {
+        Ok(value) => value.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeStartHost(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    jni_try!(-1, {
+        get_bridge()?.start_host()?;
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeStopHost(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Ok(bridge) = get_bridge() {
+        bridge.stop_host();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeOpenPairingWindow(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    jni_try!(-1, {
+        get_bridge()?.open_pairing_window()?;
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeClosePairingWindow(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Ok(bridge) = get_bridge() {
+        bridge.close_pairing_window();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeApprovePairing(
+    _env: JNIEnv,
+    _class: JClass,
+    request_id: jlong,
+    permissions: jint,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let bits = u8::try_from(permissions.clamp(0, 255)).unwrap_or(0);
+        if bridge.approve_pairing(request_id as u64, bits) {
+            Ok(0)
+        } else {
+            Err("pairing request not found".to_string())
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeStartPairingPin(
+    mut env: JNIEnv,
+    _class: JClass,
+    host_endpoint_id: JString,
+    pin: JString,
+    device_name: JString,
+) -> jint {
+    jni_try!(-1, {
+        let host_id = jstr(&mut env, &host_endpoint_id)?;
+        let pin = jstr(&mut env, &pin)?;
+        let device_name = jstr(&mut env, &device_name)?;
+        get_bridge()?.start_pairing_pin(&host_id, &pin, &device_name)?;
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeStartPairingQr(
+    mut env: JNIEnv,
+    _class: JClass,
+    qr_json: JString,
+    device_name: JString,
+) -> jint {
+    jni_try!(-1, {
+        let qr = jstr(&mut env, &qr_json)?;
+        let device_name = jstr(&mut env, &device_name)?;
+        get_bridge()?.start_pairing_qr(&qr, &device_name)?;
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeConnect(
+    mut env: JNIEnv,
+    _class: JClass,
+    peer_endpoint_id: JString,
+    device_name: JString,
+) -> jint {
+    jni_try!(-1, {
+        let peer_id = jstr(&mut env, &peer_endpoint_id)?;
+        let device_name = jstr(&mut env, &device_name)?;
+        get_bridge()?.connect(&peer_id, &device_name)?;
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeDisconnect(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Ok(bridge) = get_bridge() {
+        bridge.disconnect();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativePollEvents(
+    env: JNIEnv,
+    _class: JClass,
+    buffer: JByteBuffer,
+    max_bytes: jint,
+) -> jint {
+    jni_try!(0, {
+        let bridge = get_bridge()?;
+        let ptr = env
+            .get_direct_buffer_address(&buffer)
+            .map_err(|e| format!("poll buffer address: {e}"))?;
+        let capacity = env
+            .get_direct_buffer_capacity(&buffer)
+            .map_err(|e| format!("poll buffer capacity: {e}"))?;
+        let len = (max_bytes.max(0) as usize).min(capacity);
+        if len == 0 {
+            return Ok(0);
+        }
+        // SAFETY: direct buffer is owned by the caller and capacity-bounded.
+        let slice = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        let written = bridge.shared().events.drain_into(slice);
+        Ok(written as jint)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativePollVideoFrame(
+    mut env: JNIEnv,
+    _class: JClass,
+    meta: JLongArray,
+) -> jobject {
+    jni_try!(ptr::null_mut(), {
+        let bridge = get_bridge()?;
+        let mut guard = bridge
+            .shared()
+            .video
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(pending) = guard.as_mut() else {
+            return Ok(ptr::null_mut());
+        };
+        if pending.delivered || pending.frame.data.is_empty() {
+            return Ok(ptr::null_mut());
+        }
+        pending.delivered = true;
+        let frame = &pending.frame;
+        let values: [jlong; 6] = [
+            i64::from(frame.monitor_id),
+            i64::from(frame.stream_gen),
+            i64::from(frame.frame_id),
+            i64::from(frame.flags.bits()),
+            frame.capture_ts_us as i64,
+            frame.data.len() as i64,
+        ];
+        env.set_long_array_region(&meta, 0, &values)
+            .map_err(|e| format!("write meta array: {e}"))?;
+        // SAFETY: the frame stays in `Shared::video` until
+        // `nativeReleaseVideoFrame`, so the pointer is valid for the caller's
+        // immediate copy (Kotlin copies synchronously then releases).
+        let buffer = unsafe {
+            env.new_direct_byte_buffer(frame.data.as_ptr() as *mut u8, frame.data.len())
+        }
+        .map_err(|e| format!("new direct byte buffer: {e}"))?;
+        Ok(buffer.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeReleaseVideoFrame(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Ok(bridge) = get_bridge() {
+        *bridge
+            .shared()
+            .video
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendAccessUnit(
+    env: JNIEnv,
+    _class: JClass,
+    buffer: JByteBuffer,
+    offset: jint,
+    length: jint,
+    width: jint,
+    height: jint,
+    rotation_deg: jint,
+    capture_ts_us: jlong,
+    _flags: jint,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let (ptr, len) = direct_buffer_range(&env, &buffer, offset, length)?;
+        // SAFETY: range validated against the direct buffer capacity.
+        let data = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+        bridge.send_access_unit(
+            data,
+            width.max(2) as u32,
+            height.max(2) as u32,
+            u16::try_from(rotation_deg.clamp(0, 359)).unwrap_or(0),
+            capture_ts_us as u64,
+        )?;
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendInputBatch(
+    env: JNIEnv,
+    _class: JClass,
+    buffer: JByteBuffer,
+    offset: jint,
+    length: jint,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let (ptr, len) = direct_buffer_range(&env, &buffer, offset, length)?;
+        // SAFETY: range validated against the direct buffer capacity.
+        let bytes = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let events = decode_input_events(bytes).map_err(|e| format!("decode input batch: {e}"))?;
+        if events.is_empty() {
+            return Ok(0);
+        }
+        if bridge.send_input_events(events) {
+            Ok(0)
+        } else {
+            Err("no active session".to_string())
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendIme(
+    mut env: JNIEnv,
+    _class: JClass,
+    op: jint,
+    text: JString,
+    arg: jint,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let text = jstr(&mut env, &text)?;
+        let ime = match op {
+            0 => proto::ImeEvent::Preedit {
+                text,
+                cursor: arg.max(0) as u32,
+            },
+            1 => proto::ImeEvent::Commit { text },
+            2 => proto::ImeEvent::DeleteBackward {
+                count: arg.max(0) as u32,
+            },
+            3 => proto::ImeEvent::EditorAction(match arg {
+                0 => proto::EditorAction::Enter,
+                1 => proto::EditorAction::Tab,
+                2 => proto::EditorAction::Done,
+                3 => proto::EditorAction::Next,
+                4 => proto::EditorAction::Search,
+                _ => proto::EditorAction::Send,
+            }),
+            other => return Err(format!("unknown IME op {other}")),
+        };
+        if bridge.send_input_events(vec![proto::InputEvent::Ime(ime)]) {
+            Ok(0)
+        } else {
+            Err("no active session".to_string())
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendSelectMonitor(
+    _env: JNIEnv,
+    _class: JClass,
+    monitor_id: jint,
+    max_width: jint,
+    max_height: jint,
+    target_fps: jint,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let sent = bridge.send_select_monitor(
+            monitor_id.clamp(0, 255) as u8,
+            max_width.clamp(1, 65_535) as u16,
+            max_height.clamp(1, 65_535) as u16,
+            target_fps.clamp(1, 240) as u16,
+        );
+        if sent { Ok(0) } else { Err("no active session".to_string()) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendPli(
+    _env: JNIEnv,
+    _class: JClass,
+    monitor_id: jint,
+    last_good_frame_id: jint,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let sent = bridge.send_pli(
+            monitor_id.clamp(0, 255) as u8,
+            u32::try_from(last_good_frame_id).unwrap_or(0),
+        );
+        if sent { Ok(0) } else { Err("no active session".to_string()) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendBitrateHint(
+    _env: JNIEnv,
+    _class: JClass,
+    monitor_id: jint,
+    target_kbps: jint,
+    rtt_us: jint,
+    loss_ppm: jint,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let sent = bridge.send_bitrate_hint(
+            monitor_id.clamp(0, 255) as u8,
+            target_kbps.max(0) as u32,
+            rtt_us.max(0) as u32,
+            loss_ppm.max(0) as u32,
+        );
+        if sent { Ok(0) } else { Err("no active session".to_string()) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendClipboard(
+    mut env: JNIEnv,
+    _class: JClass,
+    _seq: jlong,
+    text: JString,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let text = jstr(&mut env, &text)?;
+        if text.len() > proto::MAX_CLIPBOARD_BYTES {
+            return Err("clipboard text too large".to_string());
+        }
+        if bridge.send_clipboard(text) {
+            Ok(0)
+        } else {
+            Err("no active session".to_string())
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeReportDisplay(
+    _env: JNIEnv,
+    _class: JClass,
+    width: jint,
+    height: jint,
+    dpi_scale: jfloat,
+    refresh_mhz: jint,
+    rotation_deg: jint,
+) {
+    if let Ok(bridge) = get_bridge() {
+        bridge.report_display(
+            width.max(2) as u32,
+            height.max(2) as u32,
+            dpi_scale,
+            refresh_mhz.max(1) as u32,
+            u16::try_from(rotation_deg.clamp(0, 359)).unwrap_or(0),
+        );
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeHostCaptureStopped(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    if let Ok(bridge) = get_bridge() {
+        bridge.host_capture_stopped();
+    }
+}

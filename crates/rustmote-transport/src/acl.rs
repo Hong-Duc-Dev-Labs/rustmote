@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use iroh::{EndpointId, PublicKey, SecretKey};
 use rustmote_core::PeerPermissions;
@@ -68,10 +68,21 @@ struct AclFile {
     peers: Vec<PairedPeer>,
 }
 
-/// Local allowlist of paired peers, optionally persisted atomically to disk.
+/// Shared secret store with a `Debug` impl so `AclStore` stays debuggable.
+struct SharedSecretStore(Arc<dyn SecretStore>);
+
+impl std::fmt::Debug for SharedSecretStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SecretStore")
+    }
+}
+
+/// Local allowlist of paired peers, optionally persisted atomically to disk
+/// or through an OS-backed [`SecretStore`] (Android Keystore on mobile).
 #[derive(Debug)]
 pub struct AclStore {
     path: Option<PathBuf>,
+    secret: Option<(SharedSecretStore, &'static str)>,
     peers: HashMap<[u8; 32], PairedPeer>,
 }
 
@@ -80,6 +91,7 @@ impl AclStore {
     pub fn in_memory() -> Self {
         Self {
             path: None,
+            secret: None,
             peers: HashMap::new(),
         }
     }
@@ -87,28 +99,34 @@ impl AclStore {
     /// Load the ACL from `path` (empty when the file does not exist yet).
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, TransportError> {
         let path = path.into();
-        let mut store = Self {
-            path: Some(path.clone()),
-            peers: HashMap::new(),
+        let peers = match fs::read(&path) {
+            Ok(bytes) => decode_acl(&bytes)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(err) => return Err(TransportError::Acl(err.to_string())),
         };
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let file: AclFile = postcard::from_bytes(&bytes)
-                    .map_err(|e| TransportError::Acl(format!("corrupt ACL file: {e}")))?;
-                if file.version != ACL_FILE_VERSION {
-                    return Err(TransportError::Acl(format!(
-                        "unsupported ACL version {}",
-                        file.version
-                    )));
-                }
-                for peer in file.peers {
-                    store.peers.insert(peer.endpoint_id, peer);
-                }
-                Ok(store)
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(store),
-            Err(err) => Err(TransportError::Acl(err.to_string())),
-        }
+        Ok(Self {
+            path: Some(path),
+            secret: None,
+            peers,
+        })
+    }
+
+    /// Load the ACL from `store[name]` (empty when absent) and persist every
+    /// mutation back through the same secret store. Used by `rustmote-android-bridge`
+    /// so the paired-peer list lives in Android Keystore-encrypted storage.
+    pub fn with_secret_store(
+        store: Arc<dyn SecretStore>,
+        name: &'static str,
+    ) -> Result<Self, TransportError> {
+        let peers = match store.load(name)? {
+            Some(bytes) => decode_acl(&bytes)?,
+            None => HashMap::new(),
+        };
+        Ok(Self {
+            path: None,
+            secret: Some((SharedSecretStore(store), name)),
+            peers,
+        })
     }
 
     #[must_use]
@@ -116,20 +134,21 @@ impl AclStore {
         self.path.as_deref()
     }
 
-    /// Persist `peers` durably: write temp file, fsync, then atomically rename.
+    /// Persist `peers` durably: secret store or temp file + fsync + atomic rename.
     /// The in-memory map is only updated after this succeeds.
-    fn persist(path: &Option<PathBuf>, peers: &HashMap<[u8; 32], PairedPeer>) -> Result<(), TransportError> {
+    fn persist(
+        path: &Option<PathBuf>,
+        secret: &Option<(SharedSecretStore, &'static str)>,
+        peers: &HashMap<[u8; 32], PairedPeer>,
+    ) -> Result<(), TransportError> {
+        if let Some((store, name)) = secret {
+            let bytes = encode_acl(peers)?;
+            return store.0.store(name, &bytes);
+        }
         let Some(path) = path else {
             return Ok(());
         };
-        let mut sorted: Vec<PairedPeer> = peers.values().cloned().collect();
-        sorted.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
-        let file = AclFile {
-            version: ACL_FILE_VERSION,
-            peers: sorted,
-        };
-        let bytes = postcard::to_allocvec(&file)
-            .map_err(|e| TransportError::Acl(format!("encode ACL: {e}")))?;
+        let bytes = encode_acl(peers)?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -151,7 +170,7 @@ impl AclStore {
     }
 
     fn commit(&mut self, next: HashMap<[u8; 32], PairedPeer>) -> Result<(), TransportError> {
-        Self::persist(&self.path, &next)?;
+        Self::persist(&self.path, &self.secret, &next)?;
         self.peers = next;
         Ok(())
     }
@@ -226,6 +245,32 @@ pub fn peer_key(id: &EndpointId) -> [u8; 32] {
     *id.as_bytes()
 }
 
+fn decode_acl(bytes: &[u8]) -> Result<HashMap<[u8; 32], PairedPeer>, TransportError> {
+    let file: AclFile = postcard::from_bytes(bytes)
+        .map_err(|e| TransportError::Acl(format!("corrupt ACL payload: {e}")))?;
+    if file.version != ACL_FILE_VERSION {
+        return Err(TransportError::Acl(format!(
+            "unsupported ACL version {}",
+            file.version
+        )));
+    }
+    Ok(file
+        .peers
+        .into_iter()
+        .map(|peer| (peer.endpoint_id, peer))
+        .collect())
+}
+
+fn encode_acl(peers: &HashMap<[u8; 32], PairedPeer>) -> Result<Vec<u8>, TransportError> {
+    let mut sorted: Vec<PairedPeer> = peers.values().cloned().collect();
+    sorted.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
+    let file = AclFile {
+        version: ACL_FILE_VERSION,
+        peers: sorted,
+    };
+    postcard::to_allocvec(&file).map_err(|e| TransportError::Acl(format!("encode ACL: {e}")))
+}
+
 /// OS-backed secret storage (DPAPI on Windows in `rustmote-win-host`,
 /// Android Keystore in `rustmote-android-bridge`, in-memory for tests).
 pub trait SecretStore: Send + Sync {
@@ -286,4 +331,42 @@ pub fn load_or_create_device_secret(store: &dyn SecretStore) -> Result<SecretKey
     let secret = SecretKey::generate();
     store.store(DEVICE_SECRET_KEY_NAME, &secret.to_bytes())?;
     Ok(secret)
+}
+
+#[cfg(test)]
+mod acl_secret_store_tests {
+    use super::*;
+    use rustmote_core::PeerPermissions;
+
+    #[test]
+    fn secret_store_backed_acl_roundtrips_mutations() {
+        let shared: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let id = SecretKey::generate().public();
+        let mut acl = AclStore::with_secret_store(shared.clone(), "rustmote/acl").unwrap();
+        assert!(acl.is_empty());
+
+        let peer = PairedPeer {
+            endpoint_id: *id.as_bytes(),
+            display_name: "Phone".to_string(),
+            permissions: PeerPermissions::VIEW_SCREEN | PeerPermissions::CONTROL_INPUT,
+            paired_at_us: 1,
+            last_seen_us: 2,
+        };
+        acl.allow(peer.clone()).unwrap();
+        acl.set_permissions(&id, PeerPermissions::ALL).unwrap();
+        acl.touch(&id, 99).unwrap();
+
+        // Reload through a fresh store handle: every mutation was persisted.
+        drop(acl);
+        let reloaded = AclStore::with_secret_store(shared.clone(), "rustmote/acl").unwrap();
+        let got = reloaded.get(&id).expect("peer persisted");
+        assert_eq!(got.display_name, "Phone");
+        assert_eq!(got.permissions, PeerPermissions::ALL);
+        assert_eq!(got.last_seen_us, 99);
+
+        let mut reloaded = reloaded;
+        reloaded.revoke(&id).unwrap();
+        let empty = AclStore::with_secret_store(shared, "rustmote/acl").unwrap();
+        assert!(empty.is_empty());
+    }
 }

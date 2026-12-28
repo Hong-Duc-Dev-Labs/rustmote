@@ -1,0 +1,20 @@
+[package]
+name = "rustmote-android-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "JNI bridge between the Rustmote core/media/transport crates and the Android Kotlin shell."
+
+[lib]
+name = "rustmote_android"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+bytes = "1"
+iroh = "1.7"
+jni = "0.21"
+rustmote-core = { path = "../rustmote-core" }
+rustmote-media = { path = "../rustmote-media" }
+rustmote-proto = { path = "../rustmote-proto" }
+rustmote-transport = { path = "../rustmote-transport" }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }

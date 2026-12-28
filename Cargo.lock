@@ -4217,6 +4217,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustmote-android-bridge"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "iroh",
+ "jni 0.21.1",
+ "rustmote-core",
+ "rustmote-media",
+ "rustmote-proto",
+ "rustmote-transport",
+ "tokio",
+]
+
+[[package]]
 name = "rustmote-core"
 version = "0.1.0"
 
