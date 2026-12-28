@@ -1,0 +1,34 @@
+# Rust
+/target
+**/*.rs.bk
+
+# Native Shell (nsh) build outputs
+/dist
+/.nsh
+**/nsh-build/
+**/*.nshpkg
+**/*.secret
+
+# Android / Gradle
+/android/.gradle
+/android/build
+/android/app/build
+/android/local.properties
+*.apk
+*.aab
+*.ap_
+*.dex
+*.keystore
+*.jks
+
+# IDE & OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local secrets & logs
+.env
+.env.*
+*.log

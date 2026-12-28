@@ -1,0 +1,525 @@
+use std::fmt;
+
+/// Opaque stable identifier for a physical or virtual display output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct MonitorId(pub u32);
+
+/// Core contract error returned by UI-agnostic trait implementations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoreError {
+    NotReady(&'static str),
+    MonitorNotFound(MonitorId),
+    InvalidFrame(&'static str),
+    Disconnected,
+    Backend(String),
+}
+
+impl fmt::Display for CoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotReady(msg) => write!(f, "not ready: {msg}"),
+            Self::MonitorNotFound(id) => write!(f, "monitor {} not found", id.0),
+            Self::InvalidFrame(msg) => write!(f, "invalid frame: {msg}"),
+            Self::Disconnected => write!(f, "disconnected"),
+            Self::Backend(msg) => write!(f, "backend error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CoreError {}
+
+/// Physical pixel rectangle in virtual desktop space (origins may be negative).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RectPx {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl RectPx {
+    #[must_use]
+    pub const fn contains(&self, px_x: i32, px_y: i32) -> bool {
+        let right = self.x.saturating_add(self.width as i32);
+        let bottom = self.y.saturating_add(self.height as i32);
+        px_x >= self.x && px_x < right && px_y >= self.y && px_y < bottom
+    }
+
+    /// Normalize a physical pixel coordinate on this monitor to `[0.0, 1.0]`.
+    /// Returns `None` if the monitor has zero width or height.
+    #[must_use]
+    pub fn normalize(&self, px_x: i32, px_y: i32) -> Option<(f32, f32)> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let max_x = (self.width - 1).max(1) as f64;
+        let max_y = (self.height - 1).max(1) as f64;
+        let rel_x = (f64::from(px_x) - f64::from(self.x)).clamp(0.0, max_x);
+        let rel_y = (f64::from(px_y) - f64::from(self.y)).clamp(0.0, max_y);
+        Some(((rel_x / max_x) as f32, (rel_y / max_y) as f32))
+    }
+
+    /// Map normalized `[0.0, 1.0]` coordinates back to physical pixels within this monitor.
+    /// Non-finite inputs are clamped to `0.0`.
+    #[must_use]
+    pub fn denormalize(&self, u: f32, v: f32) -> Option<(i32, i32)> {
+        if self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let u = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
+        let v = if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let max_x = (self.width - 1) as f64;
+        let max_y = (self.height - 1) as f64;
+        let dx = (f64::from(u) * max_x).round() as i32;
+        let dy = (f64::from(v) * max_y).round() as i32;
+        Some((self.x.saturating_add(dx), self.y.saturating_add(dy)))
+    }
+}
+
+/// Describes one physical or virtual display in the host topology.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MonitorInfo {
+    pub id: MonitorId,
+    pub name: String,
+    pub bounds_px: RectPx,
+    pub dpi_scale: f32,
+    pub refresh_mhz: u32,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+}
+
+/// Immutable snapshot of all monitors at a monotonic topology generation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DisplayTopology {
+    pub generation: u64,
+    pub monitors: Vec<MonitorInfo>,
+}
+
+impl DisplayTopology {
+    #[must_use]
+    pub fn monitor(&self, id: MonitorId) -> Option<&MonitorInfo> {
+        self.monitors.iter().find(|m| m.id == id)
+    }
+
+    #[must_use]
+    pub fn primary(&self) -> Option<&MonitorInfo> {
+        self.monitors
+            .iter()
+            .find(|m| m.is_primary)
+            .or_else(|| self.monitors.first())
+    }
+
+    /// Normalize a desktop physical pixel coordinate against a specific monitor.
+    #[must_use]
+    pub fn normalize_point(&self, id: MonitorId, px_x: i32, px_y: i32) -> Option<(f32, f32)> {
+        self.monitor(id)?.bounds_px.normalize(px_x, px_y)
+    }
+
+    /// Denormalize `[0.0, 1.0]` coordinates for a specific monitor to physical desktop pixels.
+    #[must_use]
+    pub fn denormalize_point(&self, id: MonitorId, u: f32, v: f32) -> Option<(i32, i32)> {
+        self.monitor(id)?.bounds_px.denormalize(u, v)
+    }
+
+    /// Locate which monitor contains a physical desktop coordinate and return its normalized `(u, v)`.
+    #[must_use]
+    pub fn locate_normalized(&self, px_x: i32, px_y: i32) -> Option<(MonitorId, f32, f32)> {
+        let mon = self
+            .monitors
+            .iter()
+            .find(|m| m.bounds_px.contains(px_x, px_y))?;
+        let (u, v) = mon.bounds_px.normalize(px_x, px_y)?;
+        Some((mon.id, u, v))
+    }
+}
+
+/// Host-side provider for display topology enumeration and hotplug notifications.
+pub trait MonitorProvider: Send + Sync {
+    fn topology(&self) -> Result<DisplayTopology, CoreError>;
+
+    /// Subscribe to topology changes (hotplug, DPI/mode changes, virtual display attach/detach).
+    fn subscribe(
+        &self,
+        listener: Box<dyn Fn(DisplayTopology) + Send + Sync>,
+    ) -> Result<(), CoreError>;
+}
+
+/// Clockwise rotation of the encoded video surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FrameRotation {
+    #[default]
+    Deg0,
+    Deg90,
+    Deg180,
+    Deg270,
+}
+
+/// Per-frame timing and topology metadata passed alongside the native handle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameMeta {
+    pub monitor_id: MonitorId,
+    /// Monotonic epoch incremented on resize/rotation/monitor switch so stale frames are dropped.
+    pub stream_gen: u8,
+    pub capture_ts_us: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rotation: FrameRotation,
+}
+
+/// Platform-neutral handle to a decoded video frame (zero-copy GPU handle or software fallback).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeFrameHandle {
+    /// Windows DXGI / D3D11 NT shared texture handle (`HANDLE` as `usize`).
+    D3d11SharedHandle(usize),
+    /// Android `AHardwareBuffer*` pointer (opaque `usize` across FFI).
+    AndroidHardwareBuffer(usize),
+    /// Android `Surface` / `SurfaceView` direct-decode presentation token (frame rendered by `MediaCodec`).
+    AndroidSurfacePresent { surface_id: u64, presentation_ts_ns: i64 },
+    /// Software/low-copy fallback NV12 buffer.
+    Nv12Buffer {
+        y_plane: Vec<u8>,
+        uv_plane: Vec<u8>,
+        y_stride: u32,
+        uv_stride: u32,
+    },
+}
+
+/// A decoded video frame handed to a `VideoSink` without blocking the decoder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFrame {
+    pub meta: FrameMeta,
+    pub handle: NativeFrameHandle,
+}
+
+/// Presentation target implemented by UI shells (`nsh-gpu`, Android `SurfaceView`, Win32 `wgpu`).
+pub trait VideoSink: Send {
+    fn submit_frame(&mut self, frame: DecodedFrame) -> Result<(), CoreError>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerButton {
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TouchPhase {
+    Down,
+    Move,
+    Up,
+    Cancel,
+}
+
+/// Platform-neutral keyboard modifier flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Modifiers {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+}
+
+impl Modifiers {
+    #[must_use]
+    pub const fn any_shortcut(self) -> bool {
+        self.ctrl || self.alt || self.meta
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorAction {
+    Enter,
+    Tab,
+    Done,
+    Next,
+    Search,
+    Send,
+}
+
+/// Strictly UTF-8 IME event decoupled from Win32 `WM_IME_*`, EVKey `VK_BACK`+`WM_CHAR`,
+/// and Android `InputConnection`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImeEvent {
+    Preedit { text: String, cursor: usize },
+    Commit { text: String },
+    DeleteBackward { count: u32 },
+    EditorAction(EditorAction),
+}
+
+/// Unified input stream produced by any UI shell (`InputSource`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum InputEvent {
+    PointerMoveNormalized {
+        monitor_id: MonitorId,
+        u: f32,
+        v: f32,
+    },
+    PointerButton {
+        button: PointerButton,
+        pressed: bool,
+    },
+    Scroll {
+        dx: f32,
+        dy: f32,
+    },
+    Touch {
+        id: u32,
+        phase: TouchPhase,
+        monitor_id: MonitorId,
+        u: f32,
+        v: f32,
+    },
+    RawKey {
+        scancode: u32,
+        pressed: bool,
+        modifiers: Modifiers,
+    },
+    Ime(ImeEvent),
+}
+
+/// Input emitter implemented by UI viewports (Win32/`nsh`, Android `NshView` or `SurfaceView`).
+pub trait InputSource: Send {
+    fn poll_event(&mut self) -> Option<InputEvent>;
+}
+
+/// Pure UTF-8 text buffer state machine modeling both IMM32/TSF preedit+commit
+/// and hook-based Vietnamese IMEs (EVKey/UniKey `DeleteBackward` + `Commit`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImeCompositionState {
+    committed: String,
+    preedit: String,
+    preedit_cursor: usize,
+}
+
+impl ImeCompositionState {
+    #[must_use]
+    pub fn committed(&self) -> &str {
+        &self.committed
+    }
+
+    #[must_use]
+    pub fn preedit(&self) -> &str {
+        &self.preedit
+    }
+
+    #[must_use]
+    pub fn preedit_cursor(&self) -> usize {
+        self.preedit_cursor
+    }
+
+    /// Full visible text combining committed text and active preedit.
+    #[must_use]
+    pub fn visible_text(&self) -> String {
+        let mut out = String::with_capacity(self.committed.len() + self.preedit.len());
+        out.push_str(&self.committed);
+        out.push_str(&self.preedit);
+        out
+    }
+
+    pub fn apply(&mut self, event: &ImeEvent) {
+        match event {
+            ImeEvent::Preedit { text, cursor } => {
+                self.preedit.clear();
+                self.preedit.push_str(text);
+                let char_len = self.preedit.chars().count();
+                self.preedit_cursor = (*cursor).min(char_len);
+            }
+            ImeEvent::Commit { text } => {
+                self.preedit.clear();
+                self.preedit_cursor = 0;
+                self.committed.push_str(text);
+            }
+            ImeEvent::DeleteBackward { count } => {
+                let mut remaining = *count as usize;
+                while remaining > 0 && self.preedit.pop().is_some() {
+                    remaining -= 1;
+                }
+                self.preedit_cursor = self.preedit_cursor.min(self.preedit.chars().count());
+                while remaining > 0 && self.committed.pop().is_some() {
+                    remaining -= 1;
+                }
+            }
+            ImeEvent::EditorAction(EditorAction::Enter) => {
+                self.preedit.clear();
+                self.preedit_cursor = 0;
+                self.committed.push('\n');
+            }
+            ImeEvent::EditorAction(EditorAction::Tab) => {
+                self.preedit.clear();
+                self.preedit_cursor = 0;
+                self.committed.push('\t');
+            }
+            ImeEvent::EditorAction(_) => {
+                if !self.preedit.is_empty() {
+                    self.committed.push_str(&self.preedit);
+                    self.preedit.clear();
+                    self.preedit_cursor = 0;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mixed_dpi_topology() -> DisplayTopology {
+        DisplayTopology {
+            generation: 1,
+            monitors: vec![
+                // Left monitor at negative X origin, 100% DPI (1920x1080)
+                MonitorInfo {
+                    id: MonitorId(1),
+                    name: "DELL-100".to_string(),
+                    bounds_px: RectPx {
+                        x: -1920,
+                        y: 0,
+                        width: 1920,
+                        height: 1080,
+                    },
+                    dpi_scale: 1.0,
+                    refresh_mhz: 60_000,
+                    is_primary: false,
+                    is_virtual: false,
+                },
+                // Primary laptop monitor at origin (0,0), 150% DPI (2560x1440)
+                MonitorInfo {
+                    id: MonitorId(2),
+                    name: "LAPTOP-150".to_string(),
+                    bounds_px: RectPx {
+                        x: 0,
+                        y: 0,
+                        width: 2560,
+                        height: 1440,
+                    },
+                    dpi_scale: 1.5,
+                    refresh_mhz: 144_000,
+                    is_primary: true,
+                    is_virtual: false,
+                },
+                // Extended virtual mobile monitor on the right (2400x1080, 20:9)
+                MonitorInfo {
+                    id: MonitorId(3),
+                    name: "SM-G977N-VDD".to_string(),
+                    bounds_px: RectPx {
+                        x: 2560,
+                        y: 180,
+                        width: 2400,
+                        height: 1080,
+                    },
+                    dpi_scale: 2.0,
+                    refresh_mhz: 60_000,
+                    is_primary: false,
+                    is_virtual: true,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn mixed_dpi_and_negative_origin_roundtrip_within_1px() {
+        let topo = mixed_dpi_topology();
+        let samples = [
+            (MonitorId(1), -1920, 0),
+            (MonitorId(1), -960, 540),
+            (MonitorId(1), -1, 1079),
+            (MonitorId(2), 0, 0),
+            (MonitorId(2), 1280, 720),
+            (MonitorId(2), 2559, 1439),
+            (MonitorId(3), 2560, 180),
+            (MonitorId(3), 3760, 720),
+            (MonitorId(3), 4959, 1259),
+        ];
+
+        for (id, x, y) in samples {
+            let (found_id, u, v) = topo.locate_normalized(x, y).expect("point inside monitor");
+            assert_eq!(found_id, id);
+            assert!((0.0..=1.0).contains(&u));
+            assert!((0.0..=1.0).contains(&v));
+
+            let (rx, ry) = topo.denormalize_point(id, u, v).expect("denormalize");
+            assert!((rx - x).abs() <= 1, "x drift > 1px: got {rx}, expected {x}");
+            assert!((ry - y).abs() <= 1, "y drift > 1px: got {ry}, expected {y}");
+        }
+    }
+
+    #[test]
+    fn coordinate_clamps_out_of_bounds_and_non_finite() {
+        let rect = RectPx {
+            x: 100,
+            y: -50,
+            width: 1920,
+            height: 1080,
+        };
+        assert_eq!(rect.denormalize(-0.5, 2.0), Some((100, 1029)));
+        assert_eq!(rect.denormalize(f32::NAN, f32::INFINITY), Some((100, -50)));
+
+        let degenerate = RectPx {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 1080,
+        };
+        assert_eq!(degenerate.normalize(0, 0), None);
+        assert_eq!(degenerate.denormalize(0.5, 0.5), None);
+    }
+
+    #[test]
+    fn ime_state_handles_evkey_telex_delete_backward_and_commit() {
+        let mut state = ImeCompositionState::default();
+        // Simulate EVKey typing "Tiếng Việt có dấu ă â đ ê ô ơ ư" via VK_BACK + WM_CHAR bursts:
+        // "Tieng" -> EVKey replaces "eng" with "ếng" via DeleteBackward(3) + Commit("ếng")
+        state.apply(&ImeEvent::Commit {
+            text: "Tieng".to_string(),
+        });
+        state.apply(&ImeEvent::DeleteBackward { count: 3 });
+        state.apply(&ImeEvent::Commit {
+            text: "ếng ".to_string(),
+        });
+        // "Viet" -> DeleteBackward(3) + Commit("iệt ")
+        state.apply(&ImeEvent::Commit {
+            text: "Viet".to_string(),
+        });
+        state.apply(&ImeEvent::DeleteBackward { count: 3 });
+        state.apply(&ImeEvent::Commit {
+            text: "iệt ".to_string(),
+        });
+        // Remaining accented characters committed directly
+        state.apply(&ImeEvent::Commit {
+            text: "có dấu ă â đ ê ô ơ ư".to_string(),
+        });
+
+        assert_eq!(state.committed(), "Tiếng Việt có dấu ă â đ ê ô ơ ư");
+        assert_eq!(state.preedit(), "");
+    }
+
+    #[test]
+    fn ime_state_handles_imm32_preedit_and_multibyte_backspace() {
+        let mut state = ImeCompositionState::default();
+        state.apply(&ImeEvent::Preedit {
+            text: "Tiế".to_string(),
+            cursor: 99,
+        });
+        assert_eq!(state.preedit_cursor(), 3);
+        assert_eq!(state.visible_text(), "Tiế");
+
+        // Backspace removes whole UTF-8 scalar values, never corrupts bytes
+        state.apply(&ImeEvent::DeleteBackward { count: 1 });
+        assert_eq!(state.preedit(), "Ti");
+        assert_eq!(state.preedit_cursor(), 2);
+
+        state.apply(&ImeEvent::Commit {
+            text: "Tiếng Việt".to_string(),
+        });
+        assert_eq!(state.committed(), "Tiếng Việt");
+        assert_eq!(state.preedit(), "");
+
+        // Delete beyond committed length is safe (no panic)
+        state.apply(&ImeEvent::DeleteBackward { count: 100 });
+        assert_eq!(state.committed(), "");
+    }
+}

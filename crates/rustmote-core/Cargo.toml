@@ -1,0 +1,8 @@
+[package]
+name = "rustmote-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UI-agnostic core traits, display topology coordinate mapping, and UTF-8 IME contracts for Rustmote."
+
+[dependencies]
