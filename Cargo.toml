@@ -2,6 +2,9 @@
 resolver = "2"
 members = [
     "crates/rustmote-core",
+    "crates/rustmote-proto",
+    "crates/rustmote-media",
+    "crates/rustmote-transport",
     "crates/rustmote-ui-nsh",
 ]
 

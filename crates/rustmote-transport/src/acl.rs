@@ -1,0 +1,269 @@
+//! Persistent paired-peer ACL, permission flags and OS-keystore secret abstraction.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use iroh::{EndpointId, PublicKey, SecretKey};
+use rustmote_core::PeerPermissions;
+use serde::{Deserialize, Serialize, Serializer, Deserializer};
+
+use crate::TransportError;
+
+pub use rustmote_core::PeerPermissions as Permissions;
+
+pub const PERM_VIEW_SCREEN: PeerPermissions = PeerPermissions::VIEW_SCREEN;
+pub const PERM_CONTROL_INPUT: PeerPermissions = PeerPermissions::CONTROL_INPUT;
+pub const PERM_EXTENDED_DISPLAY: PeerPermissions = PeerPermissions::EXTENDED_DISPLAY;
+pub const PERM_CLIPBOARD: PeerPermissions = PeerPermissions::CLIPBOARD;
+
+pub const DEVICE_SECRET_KEY_NAME: &str = "rustmote/device-ed25519";
+const ACL_FILE_VERSION: u8 = 1;
+
+mod permission_bits {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(
+        permissions: &PeerPermissions,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(permissions.bits())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<PeerPermissions, D::Error> {
+        let bits = u8::deserialize(deserializer)?;
+        Ok(PeerPermissions::from_bits(bits))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairedPeer {
+    pub endpoint_id: [u8; 32],
+    pub display_name: String,
+    #[serde(with = "permission_bits")]
+    pub permissions: PeerPermissions,
+    pub paired_at_us: u64,
+    pub last_seen_us: u64,
+}
+
+impl PairedPeer {
+    #[must_use]
+    pub fn peer_id(&self) -> Option<EndpointId> {
+        PublicKey::from_bytes(&self.endpoint_id).ok()
+    }
+
+    #[must_use]
+    pub fn matches(&self, id: &EndpointId) -> bool {
+        self.endpoint_id == *id.as_bytes()
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct AclFile {
+    version: u8,
+    peers: Vec<PairedPeer>,
+}
+
+/// Local allowlist of paired peers, optionally persisted atomically to disk.
+#[derive(Debug)]
+pub struct AclStore {
+    path: Option<PathBuf>,
+    peers: HashMap<[u8; 32], PairedPeer>,
+}
+
+impl AclStore {
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            peers: HashMap::new(),
+        }
+    }
+
+    /// Load the ACL from `path` (empty when the file does not exist yet).
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, TransportError> {
+        let path = path.into();
+        let mut store = Self {
+            path: Some(path.clone()),
+            peers: HashMap::new(),
+        };
+        match fs::read(&path) {
+            Ok(bytes) => {
+                let file: AclFile = postcard::from_bytes(&bytes)
+                    .map_err(|e| TransportError::Acl(format!("corrupt ACL file: {e}")))?;
+                if file.version != ACL_FILE_VERSION {
+                    return Err(TransportError::Acl(format!(
+                        "unsupported ACL version {}",
+                        file.version
+                    )));
+                }
+                for peer in file.peers {
+                    store.peers.insert(peer.endpoint_id, peer);
+                }
+                Ok(store)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(store),
+            Err(err) => Err(TransportError::Acl(err.to_string())),
+        }
+    }
+
+    #[must_use]
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    fn save(&self) -> Result<(), TransportError> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let mut peers: Vec<PairedPeer> = self.peers.values().cloned().collect();
+        peers.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
+        let file = AclFile {
+            version: ACL_FILE_VERSION,
+            peers,
+        };
+        let bytes = postcard::to_allocvec(&file)
+            .map_err(|e| TransportError::Acl(format!("encode ACL: {e}")))?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent).map_err(|e| TransportError::Acl(e.to_string()))?;
+        }
+        let tmp = path.with_extension("tmp");
+        fs::write(&tmp, &bytes).map_err(|e| TransportError::Acl(e.to_string()))?;
+        fs::rename(&tmp, path).map_err(|e| TransportError::Acl(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn allow(&mut self, peer: PairedPeer) -> Result<(), TransportError> {
+        self.peers.insert(peer.endpoint_id, peer);
+        self.save()
+    }
+
+    pub fn revoke(&mut self, id: &EndpointId) -> Result<Option<PairedPeer>, TransportError> {
+        let removed = self.peers.remove(id.as_bytes());
+        if removed.is_some() {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn set_permissions(
+        &mut self,
+        id: &EndpointId,
+        permissions: PeerPermissions,
+    ) -> Result<bool, TransportError> {
+        if let Some(peer) = self.peers.get_mut(id.as_bytes()) {
+            peer.permissions = permissions;
+            self.save()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn touch(&mut self, id: &EndpointId, now_us: u64) -> Result<bool, TransportError> {
+        if let Some(peer) = self.peers.get_mut(id.as_bytes()) {
+            peer.last_seen_us = now_us;
+            self.save()?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    #[must_use]
+    pub fn get(&self, id: &EndpointId) -> Option<&PairedPeer> {
+        self.peers.get(id.as_bytes())
+    }
+
+    #[must_use]
+    pub fn contains(&self, id: &EndpointId) -> bool {
+        self.peers.contains_key(id.as_bytes())
+    }
+
+    pub fn peers(&self) -> impl Iterator<Item = &PairedPeer> {
+        self.peers.values()
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.peers.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.peers.is_empty()
+    }
+}
+
+/// Key of a peer in ACL and limiter maps.
+#[must_use]
+pub fn peer_key(id: &EndpointId) -> [u8; 32] {
+    *id.as_bytes()
+}
+
+/// OS-backed secret storage (DPAPI on Windows in `rustmote-win-host`,
+/// Android Keystore in `rustmote-android-bridge`, in-memory for tests).
+pub trait SecretStore: Send + Sync {
+    fn load(&self, name: &str) -> Result<Option<Vec<u8>>, TransportError>;
+    fn store(&self, name: &str, secret: &[u8]) -> Result<(), TransportError>;
+    fn delete(&self, name: &str) -> Result<(), TransportError>;
+}
+
+#[derive(Debug, Default)]
+pub struct MemorySecretStore {
+    entries: Mutex<HashMap<String, Vec<u8>>>,
+}
+
+impl MemorySecretStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl SecretStore for MemorySecretStore {
+    fn load(&self, name: &str) -> Result<Option<Vec<u8>>, TransportError> {
+        let guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Ok(guard.get(name).cloned())
+    }
+
+    fn store(&self, name: &str, secret: &[u8]) -> Result<(), TransportError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(name.to_string(), secret.to_vec());
+        Ok(())
+    }
+
+    fn delete(&self, name: &str) -> Result<(), TransportError> {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(name);
+        Ok(())
+    }
+}
+
+/// Load the persistent device Ed25519 key from `store`, generating and storing
+/// one on first launch.
+pub fn load_or_create_device_secret(store: &dyn SecretStore) -> Result<SecretKey, TransportError> {
+    if let Some(bytes) = store.load(DEVICE_SECRET_KEY_NAME)? {
+        let key_bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+            TransportError::SecretStore("stored device key has invalid length".to_string())
+        })?;
+        return Ok(SecretKey::from_bytes(&key_bytes));
+    }
+    let secret = SecretKey::generate();
+    store.store(DEVICE_SECRET_KEY_NAME, &secret.to_bytes())?;
+    Ok(secret)
+}
