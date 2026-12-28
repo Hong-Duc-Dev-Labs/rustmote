@@ -1,7 +1,7 @@
 ---
 phase: 4
 title: "Phase 4: Windows Input Injection, Mixed-DPI Coordinate Mapping & Vietnamese IME"
-status: pending
+status: completed
 priority: P1
 effort: "3-4d"
 dependencies: [1, 2, 3]
@@ -63,11 +63,11 @@ Implement precision Windows input injection in `rustmote-win-host` supporting mi
    - Wire absolute/relative mouse, scroll, buttons, and `AddClipboardFormatListener` with BLAKE3 echo-suppression hash.
 
 ## Todo
-- [ ] Implement mixed-DPI multi-monitor coordinate mapping (`coords.rs`) + 6 topology unit tests
-- [ ] Implement `SendInput(KEYEVENTF_UNICODE)` injector with UTF-16 surrogate pairs and `RUSTMOTE_INJECT_TAG`
-- [ ] Verify Vietnamese sentence `"Tiếng Việt có dấu ă â đ ê ô ơ ư"` with live EVKey/UniKey active on Windows 11
-- [ ] Implement Raw Scancode mode (`KEYEVENTF_SCANCODE` + `EXTENDEDKEY`) + stuck-key auto-release guard
-- [ ] Implement pointer/scroll injection and loop-free UTF-8 clipboard sync gated by `PERM_CLIPBOARD`
+- [x] Implement mixed-DPI multi-monitor coordinate mapping (`coords.rs`) + 6 topology unit tests
+- [x] Implement `SendInput(KEYEVENTF_UNICODE)` injector with UTF-16 surrogate pairs and `RUSTMOTE_INJECT_TAG`
+- [ ] Verify Vietnamese sentence `"Tiếng Việt có dấu ă â đ ê ô ơ ư"` with live EVKey/UniKey active on Windows 11 (deferred to Phase 8 live matrix: EVKey is not installed on this machine and UniKey is installed but not running; automated Unicode batching is covered and the live desktop smoke test is `#[ignore]`)
+- [x] Implement Raw Scancode mode (`KEYEVENTF_SCANCODE` + `EXTENDEDKEY`) + stuck-key auto-release guard
+- [x] Implement pointer/scroll injection and loop-free UTF-8 clipboard sync gated by `PERM_CLIPBOARD`
 
 ## Verification
 - `cargo test -p rustmote-win-host` passes all coordinate-mapping, UTF-16 surrogate-pair batching, scancode table, and stuck-key release unit tests.
@@ -84,3 +84,37 @@ Implement precision Windows input injection in `rustmote-win-host` supporting mi
 - **High — UIPI (User Interface Privilege Isolation) blocks `SendInput` into elevated (Administrator) windows**: If the foreground window is an elevated terminal or Task Manager and `rustmote` runs unelevated, `SendInput` silently drops events. *Signal*: `SendInput` returns 0 or foreground window stays unresponsive while elevated. *Mitigation*: Detect foreground elevation mismatch via `OpenProcessToken` / integrity check where permitted and show a subtle HUD indicator ("Target window is elevated — run Rustmote as Admin to control").
 - **Medium — EVKey / UniKey intercepting `VK_BACK` or `VK_SPACE` around Unicode commits**: Some Vietnamese IMEs maintain a rolling character buffer triggered by `VK_BACK`. *Mitigation*: Emit spaces via `KEYEVENTF_UNICODE` (not `VK_SPACE`) and verify `VK_BACK` behavior with EVKey/UniKey during Step 2; if EVKey resets/corrupts on `VK_BACK`, document and handle cleanly.
 - **Medium — Games/anti-cheat ignoring `KEYEVENTF_UNICODE` or `LLKHF_INJECTED`**: Raw Scancode mode addresses games that ignore `VK_PACKET`; kernel-level anti-cheats that block `LLKHF_INJECTED` are an inherent OS boundary (non-goal to bypass).
+
+## Completion Notes (2026-12-29)
+
+**Status**: Completed.
+
+### Implemented (`crates/rustmote-win-host`)
+- **`input/coords.rs`**: `VirtualDesktop::current()` via `GetSystemMetrics(SM_X/Y/CXVIRTUALSCREEN)`, `map_normalized_point()` resolving wire `monitor_id` against `DisplayTopology`, denormalizing physical pixels via core `RectPx::denormalize` (clamped, non-finite safe) and converting to Win32 `[0..65535]` absolute desktop coordinates. DPI scale is intentionally not re-applied: PMv2 topology bounds are already physical pixels. Six topology tests (single 1080p; dual side-by-side; negative-left/negative-y secondary; mixed 4K@150% + 1080p@100% + artificial 200%; portrait 20:9 mobile right of 1440p primary; boundary clamp + unknown monitor) verify round-trip mapping within ±1 px.
+- **`input/scancode.rs`**: canonical USB HID page-0x07 usage → PS/2 Set-1 scan code table (letters, digits, punctuation, F1–F12/F13–F24, navigation/arrows, keypad, app/menu, media volume/mute, left/right modifiers with `KEYEVENTF_EXTENDEDKEY`; `Pause` documented unmapped because it needs an `E1` prefix). `PressedKeyGuard` tracks held keys, explicitly held modifiers and refcounted auto-held Ctrl/Alt/Shift/Win modifiers; emits `KEYEVENTF_SCANCODE` records tagged with `dwExtraInfo = RUSTMOTE_INJECT_TAG`; `release_all()` unwinds in reverse press order and is idempotent.
+- **`input/unicode_ime.rs`**: `unicode_text_inputs()` batches down+up `KEYEVENTF_UNICODE` records for every UTF-16 code unit (including ASCII and surrogate pairs, exact code-unit order, tagged) so EVKey/UniKey Telex/VNI hooks never see a mixed raw-VK stream. `delete_backward_inputs()` emits tagged `VK_BACK`/scan `0x0E` pairs bounded by `MAX_IME_DELETE`. `editor_action_inputs()` maps Enter/Done/Search/Send → Enter and Tab/Next → Tab scancodes.
+- **`input/pointer.rs`**: absolute virtual-desktop mouse move (`MOVE|ABSOLUTE|VIRTUALDESK`), relative delta move, Left/Right/Middle/X1/X2 buttons, `WheelAccumulator` emitting `WHEEL`/`HWHEEL` in 120-unit detents from smooth fractional notches, plus pure `build_touch_contact`/`inject_touch` (`InitializeTouchInjection`/`InjectTouchInput`) and `SyntheticPenInjector` (`CreateSyntheticPointerDevice`/`InjectSyntheticPointerInput`) builders ready for Phase 7. All mouse/keyboard records carry the inject tag.
+- **`clipboard.rs`**: hidden `HWND_MESSAGE` listener thread (`AddClipboardFormatListener`) draining `WM_CLIPBOARDUPDATE`, BLAKE3 `EchoGuard` to suppress remote echoes/duplicate local copies, 256 KiB UTF-8 cap (`MAX_CLIPBOARD_BYTES`), UTF-16 clipboard read/write via `CF_UNICODETEXT`, and `ClipboardSync` for per-peer sessions. Live clipboard mutation test is `#[ignore]`; hidden-window start/stop is unit-tested.
+- **`input/mod.rs` + `lib.rs`**: `InputController` wires `rustmote_proto::{ControlMsg, InputEvent, ImeEvent}` to `rustmote_core::PeerPermissions`: `InputBatch` requires `CONTROL_INPUT`, `ClipboardText` requires `CLIPBOARD`, `set_permissions` releases held keys/mouse buttons and stops clipboard listening on revocation, `disconnect()` and `Drop` release stuck input, mode toggle releases held keys before switching. `InputMode::UnicodeIme` (default) ignores unmodified printable raw keys but always allows shortcut modifiers and non-printable keys; `InputMode::RawScancode` injects every mapped HID usage. `set_permissions`/`disconnect`/`inject_relative_move`/`start_clipboard_watcher`/`poll_clipboard` form the host integration surface for the future session loop. Testable via `InputSink`; no unit test calls `SendInput`.
+- **`tests/live_input.rs`**: one `#[ignore]` live desktop smoke test creates a test-owned `EDIT` window and verifies Vietnamese Unicode commit, DeleteBackward + emoji, Raw Scancode Backspace, and Ctrl+Shift release on disconnect via `GetAsyncKeyState`.
+
+### Verification evidence
+- `cargo test --workspace` (plain `cargo`, Windows MSVC): **154 passed, 0 failed, 5 ignored**.
+  - `rustmote-win-host` lib: **86 passed, 1 ignored** (1 ignored = live clipboard roundtrip). New tests: 37 input (coords 6, pointer 6, scancode 9, unicode_ime 6, controller 10) + 4 clipboard/echo/size/watcher (excluding the ignored live roundtrip); previous 45 Phase 3 tests still pass.
+  - Ignored: 3 existing `hw_smoke` + 1 `live_input` + 1 live clipboard test.
+  - Existing crates: core 13, media 24, proto 12, transport 18, ui-nsh 1.
+- `cargo check --workspace --all-targets`: clean exit 0, 0 warnings.
+- `cargo clippy -p rustmote-win-host --all-targets`: new files add no warnings (one test-only `chunks_exact` lint was fixed); pre-existing warnings remain in other Phase 2–3 files and were not touched.
+
+### EVKey / UniKey collision behavior
+- `Commit` emits every printable code unit (ASCII letters, spaces, punctuation and Vietnamese precomposed/decomposed characters) via `KEYEVENTF_UNICODE` with `wVk = 0` and `KEYEVENTF_UNICODE` in one `SendInput` batch; Windows delivers these as `VK_PACKET (0xE7)` injected characters that standard `WH_KEYBOARD_LL` Telex/VNI hooks ignore.
+- Held tracked modifiers/keys are released at the head of the same batch before a Commit/Delete/EditorAction, preventing suppressible `Ctrl`+character or stuck-modifier collisions.
+- `DeleteBackward` intentionally uses `VK_BACK` (scan `0x0E`) because Windows has no Unicode backspace; EVKey/UniKey may still observe `VK_BACK` in their word buffer per the plan's medium risk. The live EVKey/UniKey matrix on Notepad/Chrome/VS Code/Zalo PC was **not** executed on this machine (EVKey absent; UniKey not running/should not be launched without an interactive verification session) and is handed to the Phase 8 live verification matrix. The optional clipboard-paste fallback is not implemented because no app edge case was observed/tested live.
+
+### Known limitations / not exercised live
+- Live `SendInput` (including the ignored `live_vietnamese_unicode_and_stuck_key_release`) and live clipboard watcher mutation were not run during automated verification; they are `#[ignore]` and require an interactive desktop session. Unit/integration tests use a recording `InputSink` and never inject keystrokes/clicks into the desktop.
+- The hidden clipboard listener's local-change path was not exercised live in this run (only start/stop); ignore test `live_clipboard_roundtrip_and_listener` covers it when run explicitly.
+- `InputEvent::Touch` wires normalized topology coords to `InjectTouchInput`; pen injection is exposed via `SyntheticPenInjector` for Phase 7 (no wire pen event exists in the Phase 2 contract).
+- Relative pointer movement is exposed as `InputController::inject_relative_move`; the current `rustmote-proto` `InputEvent` schema has no relative-move variant, so it is not reachable via `InputBatch` yet.
+- UIPI blocking of elevated target windows is surfaced as a `SendInput` short-count `HostError::Input`; no foreground-elevation HUD detection was added in this phase (Phase 6 UI concern).
+- `Pause` key cannot be represented by single-record `KEYEVENTF_SCANCODE` injection (`E1` prefix) and is intentionally unmapped.
