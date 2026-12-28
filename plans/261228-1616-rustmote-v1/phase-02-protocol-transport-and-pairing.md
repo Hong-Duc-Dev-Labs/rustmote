@@ -130,17 +130,29 @@ Datagram Binary Header (fixed 20 bytes, little-endian):
 2. **Bounded frame queues** (`crates/rustmote-media/src/reassembler.rs`): capped pending frame count with oldest-partial eviction, per-frame byte/chunk caps and max frame age.
 3. **Lightweight XOR/parity FEC for IDR recovery** (`crates/rustmote-media/src/fec.rs`, `packetizer.rs`): explicit XOR fast path when one parity shard suffices (single-loss recovery in 0 RTT without RS table work), scaled up to 10–20% Reed-Solomon parity under measured loss for 5% WAN loss, with keyframe-only cleanup and rate-limited PLI on unrecoverable bursts.
 
+### Code Review Fixes (2026-12-29)
+All 3 Blockers, 5 Majors and 4 Minors from the Phase 2 review (`4a97615^..f423b27`) were fixed with targeted regression tests:
+- **B1 pairing brute-force / MAC oracle**: client-first `Confirm` before host reveals `HostConfirm`; host sends no MAC/SAS in `Challenge`; serialized PIN handshakes (`pin_gate` rejects concurrent attempts as busy); per-window global failure budget (`MAX_WINDOW_FAILURES = 3`) alongside per-peer lockout; failed attempts and host rejection both rotate credentials and count failures.
+- **B2 approval timeout / early SAS**: client waits `PAIR_RESULT_TIMEOUT` (30 s approval + 3 s handshake) for `Result`; `on_sas` callback calls before host approval; approval timeout desync fixed.
+- **B3 revocation TOCTOU**: handshake completion atomically re-checks ACL, persists `last_seen` off the async worker (`spawn_blocking`), registers the connection under ACL write lock, and closes with `CLOSE_REVOKED` without surfacing `AcceptedSession` if revoked mid-handshake.
+- **M1 active registry leak / live permissions**: closed connections pruned via close-watcher and on every registry access; `AcceptedSession::check_control_permission` reads live ACL (set_permissions/revocation immediate); `SelectMonitor`, `PliRequest`, `BitrateHint` gated on `VIEW_SCREEN`.
+- **M2 SessionIo splitting / cancel safety**: `SessionIo::into_split() -> (SessionControlTx, SessionControlRx, SessionDatagrams)`; `SessionControlRx::recv_control` buffers partial bytes for cancel-safe `tokio::select!` use.
+- **M3 observable rotation**: `PairingHost::current_window_info()` + `window_watch()` publish rotated PIN/QR credentials after failed attempts/rejection.
+- **M4 reassembler accounting**: FEC parity bytes count toward `max_frame_bytes`; duplicate chunks/parity ignored before cap checks; FEC recovery shard workspace bounded by `max_frame_bytes`.
+- **M5 in-order P-frame emission**: completed P frames are held behind in-flight older frames (IDR bypasses incomplete older frames); ready frames drain in order on later pushes/polls.
+- **m1–m4 minor fixes**: multi-outstanding heartbeat ack matching + inbound heartbeats no longer suppress outbound cadence; transactional ACL persistence with `sync_all()`; `u16` FPS overflow, deterministic `AssembledFrame.flags`, complete SPS+PPS in-band check, `Vec` capacity; constant-time nonce compare, endpoint close on mDNS failure, `Malformed` zero-length control frame; removed dead/duplicated code (`PeerLimitExceeded`, `release_display`, unused serde hex helpers, `local_addr_for_remote`, `Datagram::into_encoded`).
+
 ### Verification Evidence
 - `cargo test --workspace` on Windows MSVC: see table below.
-- `cargo check -p rustmote-proto -p rustmote-media -p rustmote-core -p rustmote-transport --all-targets`: clean (0 warnings).
-- `ANDROID_NDK_HOME=D:\Android\Sdk\ndk\28.2.13676358 cargo ndk -t arm64-v8a check -p rustmote-proto -p rustmote-media -p rustmote-core -p rustmote-transport`: clean (51.4 s).
-- Disk unchanged/healthy (`C:` 89 GB free, `D:` 152 GB free); no temporary files left in the repo.
+- `cargo check --workspace --all-targets`: clean (0 warnings).
+- `ANDROID_NDK_HOME=D:\Android\Sdk\ndk\28.2.13676358 cargo ndk -t arm64-v8a check -p rustmote-proto -p rustmote-media -p rustmote-core -p rustmote-transport`: clean.
+- Temp test artifacts cleaned; no temporary files left in the repo.
 
 | Suite | Tests | Result |
 |---|---|---|
-| `rustmote-core` lib + `session_state` | 4 + 8 | 12 passed |
+| `rustmote-core` lib + `session_state` | 4 + 9 | 13 passed |
 | `rustmote-proto` `wire` | 12 | 12 passed |
-| `rustmote-media` `media` | 18 | 18 passed |
-| `rustmote-transport` `pairing_and_acl` | 10 | 10 passed |
+| `rustmote-media` `media` | 24 | 24 passed |
+| `rustmote-transport` lib + `pairing_and_acl` | 1 + 17 | 18 passed |
 | `rustmote-ui-nsh` lib (pre-existing) | 1 | 1 passed |
-| **Total (`cargo test --workspace`)** | **53** | **53 passed, 0 failed** |
+| **Total (`cargo test --workspace`)** | **68** | **68 passed, 0 failed** |
