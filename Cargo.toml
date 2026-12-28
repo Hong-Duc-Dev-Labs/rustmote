@@ -6,6 +6,7 @@ members = [
     "crates/rustmote-media",
     "crates/rustmote-transport",
     "crates/rustmote-ui-nsh",
+    "crates/rustmote-win-host",
 ]
 
 [workspace.package]
