@@ -18,3 +18,7 @@ rustmote-media = { path = "../rustmote-media" }
 rustmote-proto = { path = "../rustmote-proto" }
 rustmote-transport = { path = "../rustmote-transport" }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[dev-dependencies]
+# Host-side JNI regression tests (JniSecretStore exception clearing / LocalFrame).
+jni = { version = "0.21", features = ["invocation"] }

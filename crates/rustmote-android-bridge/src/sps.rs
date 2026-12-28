@@ -117,7 +117,7 @@ fn skip_scaling_list(reader: &mut BitReader<'_>, size: usize) -> Option<()> {
     for _ in 0..size {
         if next_scale != 0 {
             let delta_scale = reader.se()?;
-            next_scale = (last_scale + delta_scale + 256) % 256;
+            next_scale = (last_scale + delta_scale).rem_euclid(256);
         }
         last_scale = if next_scale == 0 {
             last_scale
@@ -175,13 +175,14 @@ impl<'a> BitReader<'a> {
         Some(value)
     }
 
+    /// H.264 Table 9-3 signed Exp-Golomb: codeNum 0,1,2,3,4,5 -> 0,+1,-1,+2,-2,+3.
     fn se(&mut self) -> Option<i32> {
         let code = self.ue()?;
-        let magnitude = (code / 2) as i32;
-        if code % 2 == 0 {
-            Some(magnitude)
+        let positive = (i64::from(code) + 1) / 2;
+        if code % 2 == 1 {
+            Some(positive as i32)
         } else {
-            Some(1 - magnitude)
+            Some(-(i64::from(code) / 2) as i32)
         }
     }
 
@@ -233,6 +234,14 @@ mod tests {
                 self.bit(0);
             }
             self.bits(code, len);
+        }
+        fn se(&mut self, value: i32) {
+            let code = if value > 0 {
+                (value as u32) * 2 - 1
+            } else {
+                (-value as u32) * 2
+            };
+            self.ue(code);
         }
         fn bytes(&self) -> Vec<u8> {
             let mut out = vec![0u8; self.bits.len().div_ceil(8)];
@@ -289,5 +298,71 @@ mod tests {
         assert_eq!(parse_sps_dimensions(&[0x68, 0xCE, 0x3C, 0x80]), None);
         assert_eq!(parse_sps_dimensions(&[0x67]), None);
         assert_eq!(access_unit_dimensions(&[0, 0, 0, 1, 0x65, 1, 2]), None);
+    }
+
+    #[test]
+    fn signed_exp_golomb_matches_h264_table_9_3() {
+        let mut w = BitWriter::new();
+        for value in [0i32, 1, -1, 2, -2, 3, -3, 7, -7] {
+            w.se(value);
+        }
+        let bytes = w.bytes();
+        let mut reader = BitReader::new(&bytes);
+        for expected in [0i32, 1, -1, 2, -2, 3, -3, 7, -7] {
+            assert_eq!(reader.se(), Some(expected));
+        }
+    }
+
+    /// High Profile (idc 100) SPS with chroma_format_idc=1 and a present
+    /// scaling list encoded with signed Exp-Golomb deltas (the path that used
+    /// to desynchronize on `se()` and `% 256`).
+    fn high_profile_sps_with_scaling_list(width: u32, height: u32) -> Vec<u8> {
+        let mut w = BitWriter::new();
+        w.bits(100, 8);
+        w.bits(0, 8);
+        w.bits(40, 8);
+        w.ue(0);
+        w.ue(1); // chroma_format_idc = 1
+        w.ue(0); // bit_depth_luma_minus8
+        w.ue(0); // bit_depth_chroma_minus8
+        w.bit(0); // qpprime_y_zero_transform_bypass_flag
+        w.bit(1); // seq_scaling_matrix_present_flag
+        for index in 0..8 {
+            if index == 0 {
+                w.bit(1);
+                let mut last_scale = 8i32;
+                let deltas: [i32; 16] = [
+                    -2, 1, -1, 2, -2, 1, 0, 1, -1, 2, -1, 1, 2, -2, 1, -1,
+                ];
+                for delta in deltas {
+                    let next_scale = (last_scale + delta).rem_euclid(256);
+                    if next_scale != 0 {
+                        w.se(delta);
+                    }
+                    last_scale = if next_scale == 0 { last_scale } else { next_scale };
+                }
+            } else {
+                w.bit(0);
+            }
+        }
+        w.ue(0); // log2_max_frame_num_minus4
+        w.ue(2); // pic_order_cnt_type (skip POC parsing)
+        w.ue(0); // max_num_ref_frames
+        w.bit(0); // gaps_in_frame_num_value_allowed_flag
+        w.ue(width.div_ceil(16) - 1);
+        w.ue(height.div_ceil(16) - 1);
+        w.bit(1); // frame_mbs_only_flag
+        w.bit(1); // direct_8x8_inference_flag
+        w.bit(0); // frame_cropping_flag
+        w.bit(0); // vui_parameters_present_flag
+        let mut out = vec![0x67];
+        out.extend_from_slice(&w.bytes());
+        out
+    }
+
+    #[test]
+    fn parses_high_profile_sps_with_scaling_lists() {
+        let sps = high_profile_sps_with_scaling_list(1920, 1088);
+        assert_eq!(parse_sps_dimensions(&sps), Some((1920, 1088)));
     }
 }

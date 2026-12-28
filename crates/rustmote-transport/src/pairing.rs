@@ -794,13 +794,16 @@ impl PairingHost {
             paired_at_us: now_us,
             last_seen_us: now_us,
         };
-        let persist_result = {
-            let mut acl = self
-                .acl
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Persisting the ACL may hit a slow OS keystore (Android Keystore
+        // Binder IPC + SharedPreferences commit); keep it off async workers.
+        let acl = Arc::clone(&self.acl);
+        let persist_result = tokio::task::spawn_blocking(move || {
+            let mut acl = acl.write().unwrap_or_else(|poisoned| poisoned.into_inner());
             acl.allow(peer)
-        };
+        })
+        .await
+        .map_err(|err| TransportError::SecretStore(format!("join: {err}")))
+        .and_then(|result| result);
         if let Err(err) = persist_result {
             let _ = self.record_failure(&peer_id, Instant::now(), unix_now_secs());
             let _ = send_result_and_wait(&mut send, &mut recv, false, Some("host error")).await;

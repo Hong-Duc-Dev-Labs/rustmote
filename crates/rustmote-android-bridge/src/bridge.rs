@@ -74,10 +74,20 @@ impl EventQueue {
     }
 
     /// Drain whole records into `out` (never splits a record) and return bytes written.
+    ///
+    /// A record larger than `out` at the head of the queue is dropped instead of
+    /// wedging every later event behind an undeliverable head-of-line record.
     pub fn drain_into(&self, out: &mut [u8]) -> usize {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut written = 0;
         while let Some(front) = guard.front() {
+            if front.len() > out.len() {
+                if written > 0 {
+                    break;
+                }
+                guard.pop_front();
+                continue;
+            }
             if written + front.len() > out.len() {
                 break;
             }
@@ -86,22 +96,6 @@ impl EventQueue {
             guard.pop_front();
         }
         written
-    }
-
-    pub fn clear(&self) {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clear();
-    }
-
-    pub fn len(&self) -> usize {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).len()
-    }
-
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
     }
 }
 
@@ -115,19 +109,39 @@ pub struct EncodedFrame {
     pub height: u32,
     pub rotation_deg: u16,
     pub capture_ts_us: u64,
+    /// `MediaCodec.BufferInfo.flags` from the Android encoder.
+    pub flags: u8,
 }
 
-pub struct PendingVideo {
-    pub frame: rustmote_media::AssembledFrame,
-    pub delivered: bool,
+/// `MediaCodec.BUFFER_FLAG_CODEC_CONFIG` (SPS/PPS-only output sample).
+pub const MEDIA_CODEC_FLAG_CODEC_CONFIG: u8 = 2;
+
+/// Metadata copied alongside a reassembled viewer frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VideoFrameMeta {
+    pub monitor_id: u8,
+    pub stream_gen: u8,
+    pub frame_id: u32,
+    pub flags: u8,
+    pub capture_ts_us: u64,
 }
 
 struct Outgoing {
     id: u64,
+    peer_id: Option<EndpointId>,
     control_tx: mpsc::UnboundedSender<ControlMsg>,
     frame_tx: Option<mpsc::Sender<EncodedFrame>>,
     close_tx: watch::Sender<bool>,
-    conn: Connection,
+    conn: Option<Connection>,
+}
+
+impl Outgoing {
+    fn close(mut self, reason: &str) {
+        let _ = self.close_tx.send(true);
+        if let Some(conn) = self.conn.take() {
+            conn.close(VarInt::from_u32(0), reason.as_bytes());
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -141,8 +155,13 @@ pub struct HostDisplay {
 
 pub struct Shared {
     pub events: EventQueue,
-    pub video: Mutex<Option<PendingVideo>>,
+    /// Latest reassembled viewer frame; copied out under the lock by
+    /// `copy_pending_frame`, so no raw pointer ever outlives the lock.
+    video: Mutex<Option<rustmote_media::AssembledFrame>>,
     outgoing: Mutex<Option<Outgoing>>,
+    /// Codec-config access units that could not enter a full frame channel;
+    /// keyed by session id and applied by the host session before the next IDR.
+    pending_csd: Mutex<Option<(u64, EncodedFrame)>>,
     host_display: Mutex<Option<HostDisplay>>,
     pub approvals: Mutex<HashMap<u64, oneshot::Sender<Option<PeerPermissions>>>>,
     next_request_id: AtomicU64,
@@ -158,6 +177,7 @@ impl Shared {
             events: EventQueue::default(),
             video: Mutex::new(None),
             outgoing: Mutex::new(None),
+            pending_csd: Mutex::new(None),
             host_display: Mutex::new(None),
             approvals: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(0),
@@ -190,9 +210,11 @@ impl Shared {
         self.next_batch_seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    pub fn frame_sender(&self) -> Option<mpsc::Sender<EncodedFrame>> {
+    fn outgoing_frame_sender(&self) -> Option<(u64, mpsc::Sender<EncodedFrame>)> {
         let guard = self.outgoing.lock().unwrap_or_else(|p| p.into_inner());
-        guard.as_ref().and_then(|out| out.frame_tx.clone())
+        guard
+            .as_ref()
+            .and_then(|out| out.frame_tx.clone().map(|tx| (out.id, tx)))
     }
 
     fn set_outgoing(&self, outgoing: Outgoing) {
@@ -202,16 +224,27 @@ impl Shared {
             .unwrap_or_else(|p| p.into_inner())
             .replace(outgoing);
         if let Some(old) = previous {
-            let _ = old.close_tx.send(true);
-            old.conn.close(VarInt::from_u32(0), b"replaced");
+            old.close("replaced");
         }
     }
 
-    fn clear_outgoing(&self, id: u64) {
+    /// Clear the outgoing session only when `id` is still the active one.
+    ///
+    /// Returns whether `id` was active; callers emit `Session::Disconnected`
+    /// only on `true` so a replaced session's teardown cannot kill the new one.
+    pub fn clear_outgoing(&self, id: u64) -> bool {
         let mut guard = self.outgoing.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.as_ref().is_some_and(|out| out.id == id) {
+        let was_active = guard.as_ref().is_some_and(|out| out.id == id);
+        if was_active {
             guard.take();
         }
+        if was_active {
+            let mut csd = self.pending_csd.lock().unwrap_or_else(|p| p.into_inner());
+            if csd.as_ref().is_some_and(|(sid, _)| *sid == id) {
+                *csd = None;
+            }
+        }
+        was_active
     }
 
     pub fn close_session(&self, reason: &str) {
@@ -221,25 +254,100 @@ impl Shared {
             .unwrap_or_else(|p| p.into_inner())
             .take();
         if let Some(old) = previous {
-            let _ = old.close_tx.send(true);
-            old.conn.close(VarInt::from_u32(0), reason.as_bytes());
+            old.close(reason);
         }
     }
 
+    /// Close the active session only if it belongs to `peer_id`.
+    fn close_session_for_peer(&self, peer_id: &EndpointId) -> bool {
+        let previous = {
+            let mut guard = self.outgoing.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.as_ref().is_some_and(|out| out.peer_id.as_ref() == Some(peer_id)) {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(old) = previous {
+            old.close("revoked");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Replace the pending viewer frame. Any previously pending frame simply
+    /// drops here; a frame already copied into the caller's buffer is owned by
+    /// the caller and can never be freed underneath it.
     pub fn set_video_frame(&self, frame: rustmote_media::AssembledFrame) {
-        let meta = Event::VideoFrame {
+        *self.video.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
+    }
+
+    /// Copy the pending viewer frame into `out`.
+    ///
+    /// Returns `Ok(None)` when no frame is pending, `Ok(Some((meta, len)))`
+    /// after copying (the pending slot is consumed), or `Err(required)` when
+    /// `out` is too small (the frame stays pending for a retry).
+    pub fn copy_pending_frame(
+        &self,
+        out: &mut [u8],
+    ) -> Result<Option<(VideoFrameMeta, usize)>, usize> {
+        let mut guard = self.video.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(frame) = guard.as_ref() else {
+            return Ok(None);
+        };
+        let len = frame.data.len();
+        if out.len() < len {
+            return Err(len);
+        }
+        out[..len].copy_from_slice(&frame.data);
+        let meta = VideoFrameMeta {
             monitor_id: frame.monitor_id,
             stream_gen: frame.stream_gen,
             frame_id: frame.frame_id,
             flags: frame.flags.bits(),
             capture_ts_us: frame.capture_ts_us,
-            size: frame.data.len() as u32,
         };
-        *self.video.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingVideo {
-            frame,
-            delivered: false,
-        });
-        self.push(meta);
+        *guard = None;
+        Ok(Some((meta, len)))
+    }
+
+    fn store_pending_csd(&self, session_id: u64, frame: EncodedFrame) {
+        *self.pending_csd.lock().unwrap_or_else(|p| p.into_inner()) = Some((session_id, frame));
+    }
+
+    fn take_pending_csd(&self, session_id: u64) -> Option<EncodedFrame> {
+        let mut guard = self.pending_csd.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.as_ref().is_some_and(|(sid, _)| *sid == session_id) {
+            guard.take().map(|(_, frame)| frame)
+        } else {
+            None
+        }
+    }
+
+    /// Revoke a paired peer from the persisted ACL and close its active session.
+    pub fn revoke_peer(&self, peer_id: &EndpointId) -> Result<bool, rustmote_transport::TransportError> {
+        let removed = {
+            let mut acl = self.acl.write().unwrap_or_else(|p| p.into_inner());
+            acl.revoke(peer_id)?.is_some()
+        };
+        self.close_session_for_peer(peer_id);
+        Ok(removed)
+    }
+
+    /// Drop approval waiters whose pairing request already timed out.
+    fn prune_approvals(&self) {
+        self.approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, sender| !sender.is_closed());
+    }
+
+    fn clear_approvals(&self) {
+        self.approvals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
     }
 
     pub fn set_host_display(&self, display: HostDisplay) -> Option<ControlMsg> {
@@ -359,6 +467,7 @@ pub struct AppBridge {
     secret: SecretKey,
     endpoint: Mutex<Option<Arc<RustmoteEndpoint>>>,
     host: Mutex<Option<HostRuntime>>,
+    viewer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl AppBridge {
@@ -381,6 +490,7 @@ impl AppBridge {
             secret,
             endpoint: Mutex::new(None),
             host: Mutex::new(None),
+            viewer_task: Mutex::new(None),
         })
     }
 
@@ -469,6 +579,7 @@ impl AppBridge {
                     PairModeKind::Qr => 1,
                     PairModeKind::Pin => 0,
                 };
+                shared.prune_approvals();
                 shared
                     .approvals
                     .lock()
@@ -502,6 +613,7 @@ impl AppBridge {
     pub fn stop_host(&self) {
         let host = self.host.lock().unwrap_or_else(|p| p.into_inner()).take();
         if let Some(host) = host {
+            self.shared.clear_approvals();
             self.shared.close_session("host stopped");
             self.runtime.spawn(async move {
                 host.pairing.close_window();
@@ -627,7 +739,7 @@ impl AppBridge {
                 Ok::<_, String>((outcome, host_id))
             }
             .await;
-            finish_pairing(&shared, result);
+            finish_pairing(&shared, result).await;
         });
         Ok(())
     }
@@ -679,7 +791,7 @@ impl AppBridge {
                 Ok::<_, String>((outcome, host_id))
             }
             .await;
-            finish_pairing(&shared, result);
+            finish_pairing(&shared, result).await;
         });
         Ok(())
     }
@@ -702,19 +814,50 @@ impl AppBridge {
             state: STATE_CONNECTING,
             detail: peer_id.to_string(),
         });
+        // Cancel any previous in-flight dial before starting a new one.
+        self.abort_viewer_task();
         let shared = self.shared.clone();
-        self.runtime.spawn(async move {
+        let handle = self.runtime.spawn(async move {
             run_viewer_session(shared, endpoint, peer_id, device_name).await;
         });
+        *self
+            .viewer_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(handle);
         Ok(())
     }
 
+    fn abort_viewer_task(&self) {
+        let handle = self
+            .viewer_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            handle.abort();
+        }
+    }
+
     pub fn disconnect(&self) {
+        // Cancel a dial/handshake still in progress, not just an established session.
+        self.abort_viewer_task();
         self.shared.close_session("disconnect");
         self.shared.push(Event::State {
             state: STATE_DISCONNECTED,
             detail: "disconnect".to_string(),
         });
+    }
+
+    /// Revoke a paired peer from the persisted ACL and drop any active session.
+    pub fn revoke_peer(&self, endpoint_id: &str) -> Result<(), String> {
+        let peer_id: EndpointId = endpoint_id
+            .trim()
+            .parse()
+            .map_err(|_| "invalid peer endpoint id".to_string())?;
+        self.shared
+            .revoke_peer(&peer_id)
+            .map_err(|err| format!("revoke peer: {err}"))?;
+        Ok(())
     }
 
     pub fn report_display(
@@ -742,6 +885,11 @@ impl AppBridge {
     }
 
     /// Queue one Annex-B access unit from the Android `MediaCodec` encoder.
+    ///
+    /// Full-frame channels drop non-config frames (the viewer's PLI recovers),
+    /// but a codec-config (SPS/PPS) sample is cached for the session instead of
+    /// being silently lost, so the next IDR never carries stale parameter sets.
+    #[allow(clippy::too_many_arguments)]
     pub fn send_access_unit(
         &self,
         data: Vec<u8>,
@@ -749,19 +897,31 @@ impl AppBridge {
         height: u32,
         rotation_deg: u16,
         capture_ts_us: u64,
+        flags: u8,
     ) -> Result<(), String> {
-        let Some(sender) = self.shared.frame_sender() else {
+        let Some((session_id, sender)) = self.shared.outgoing_frame_sender() else {
             return Err("no active host session".to_string());
         };
-        sender
-            .try_send(EncodedFrame {
-                data,
-                width,
-                height,
-                rotation_deg,
-                capture_ts_us,
-            })
-            .map_err(|_| "video frame queue full or closed".to_string())
+        let is_config = flags & MEDIA_CODEC_FLAG_CODEC_CONFIG != 0
+            || !split_annex_b(&data)
+                .iter()
+                .any(|nal| matches!(nal_unit_type(nal), Some(1..=5)));
+        let frame = EncodedFrame {
+            data,
+            width,
+            height,
+            rotation_deg,
+            capture_ts_us,
+            flags,
+        };
+        match sender.try_send(frame) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(frame)) if is_config => {
+                self.shared.store_pending_csd(session_id, frame);
+                Ok(())
+            }
+            Err(_) => Err("video frame queue full or closed".to_string()),
+        }
     }
 
     pub fn send_select_monitor(
@@ -786,21 +946,6 @@ impl AppBridge {
         })
     }
 
-    pub fn send_bitrate_hint(
-        &self,
-        monitor_id: u8,
-        target_kbps: u32,
-        rtt_us: u32,
-        loss_ppm: u32,
-    ) -> bool {
-        self.shared.send_control(ControlMsg::BitrateHint {
-            monitor_id,
-            target_kbps,
-            rtt_us,
-            loss_ppm,
-        })
-    }
-
     pub fn send_input_events(&self, events: Vec<rustmote_proto::InputEvent>) -> bool {
         if events.is_empty() {
             return true;
@@ -808,13 +953,6 @@ impl AppBridge {
         self.shared.send_control(ControlMsg::InputBatch {
             seq: self.shared.next_batch_seq(),
             events,
-        })
-    }
-
-    pub fn send_clipboard(&self, text: String) -> bool {
-        self.shared.send_control(ControlMsg::ClipboardText {
-            seq: self.shared.next_batch_seq(),
-            utf8: text,
         })
     }
 
@@ -827,16 +965,22 @@ impl AppBridge {
     }
 }
 
-fn finish_pairing(
+async fn finish_pairing(
     shared: &Shared,
     result: Result<(rustmote_transport::PairOutcome, EndpointId), String>,
 ) {
     match result {
         Ok((outcome, host_id)) => {
-            let stored = {
-                let mut acl = shared.acl.write().unwrap_or_else(|p| p.into_inner());
-                acl.allow(outcome.peer.clone())
-            };
+            // Keystore/SharedPreferences persistence must not run on a Tokio worker.
+            let acl = shared.acl.clone();
+            let peer = outcome.peer;
+            let stored = tokio::task::spawn_blocking(move || {
+                let mut acl = acl.write().unwrap_or_else(|p| p.into_inner());
+                acl.allow(peer)
+            })
+            .await
+            .map_err(|err| rustmote_transport::TransportError::SecretStore(format!("join: {err}")))
+            .and_then(|result| result);
             match stored {
                 Ok(()) => {
                     shared.push(Event::PairResult {
@@ -1013,10 +1157,11 @@ async fn run_host_session(shared: Arc<Shared>, session: AcceptedSession) {
     let session_id = shared.next_session_id();
     shared.set_outgoing(Outgoing {
         id: session_id,
+        peer_id,
         control_tx,
         frame_tx: Some(frame_tx),
         close_tx,
-        conn: conn.clone(),
+        conn: Some(conn.clone()),
     });
     shared.push(Event::Session {
         kind: SESSION_CONNECTED,
@@ -1038,6 +1183,19 @@ async fn run_host_session(shared: Arc<Shared>, session: AcceptedSession) {
     let mut send_error_reported = false;
 
     loop {
+        // Apply cached codec-config (SPS/PPS) that arrived while the frame
+        // channel was full, before the next IDR access unit is packetized.
+        if let Some(csd) = shared.take_pending_csd(session_id) {
+            if stream.observe(csd.width, csd.height, csd.rotation_deg) {
+                shared.push(Event::VideoConfig {
+                    monitor_id: ANDROID_HOST_MONITOR_ID,
+                    stream_gen: stream.stream_gen(),
+                    width: u16::try_from(csd.width).unwrap_or(u16::MAX),
+                    height: u16::try_from(csd.height).unwrap_or(u16::MAX),
+                });
+            }
+            packetizer.observe_access_unit(&csd.data);
+        }
         tokio::select! {
             biased;
             _ = close_rx.changed() => break,
@@ -1121,16 +1279,18 @@ async fn run_host_session(shared: Arc<Shared>, session: AcceptedSession) {
         }
     }
 
-    shared.clear_outgoing(session_id);
+    let was_active = shared.clear_outgoing(session_id);
     conn.close(VarInt::from_u32(0), b"closed");
-    shared.push(Event::Session {
-        kind: SESSION_DISCONNECTED,
-        detail: String::new(),
-    });
-    shared.push(Event::State {
-        state: STATE_IDLE,
-        detail: String::new(),
-    });
+    if was_active {
+        shared.push(Event::Session {
+            kind: SESSION_DISCONNECTED,
+            detail: String::new(),
+        });
+        shared.push(Event::State {
+            state: STATE_IDLE,
+            detail: String::new(),
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1168,14 +1328,15 @@ pub fn handle_viewer_datagram(
     datagram: Datagram,
     now: Instant,
 ) -> PushOutcome {
-    match datagram.header.kind {
+    let header = datagram.header;
+    match header.kind {
         DatagramKind::VideoChunk | DatagramKind::VideoFec => {
-            let outcome = reassembler.push(datagram, now);
+            let mut outcome = reassembler.push(datagram, now);
             if outcome.flush_decoder {
                 state.reset();
                 let stream_gen = reassembler.active_stream_gen().unwrap_or(0);
                 shared.push(Event::VideoConfig {
-                    monitor_id: ANDROID_HOST_MONITOR_ID,
+                    monitor_id: header.monitor_id,
                     stream_gen,
                     width: 0,
                     height: 0,
@@ -1187,7 +1348,7 @@ pub fn handle_viewer_datagram(
                     last_good_frame_id: pli.last_good_frame_id,
                 });
             }
-            if let Some(frame) = &outcome.frame {
+            if let Some(frame) = outcome.frame.take() {
                 if let Some((width, height)) = state.observe(frame.stream_gen, &frame.data) {
                     shared.push(Event::VideoConfig {
                         monitor_id: frame.monitor_id,
@@ -1196,8 +1357,6 @@ pub fn handle_viewer_datagram(
                         height,
                     });
                 }
-            }
-            if let Some(frame) = outcome.frame.clone() {
                 shared.set_video_frame(frame);
             }
             outcome
@@ -1205,7 +1364,7 @@ pub fn handle_viewer_datagram(
         DatagramKind::CursorPos => {
             if let Ok(pos) = CursorPosPayload::decode(&datagram.payload) {
                 shared.push(Event::CursorPos {
-                    monitor_id: datagram.header.monitor_id,
+                    monitor_id: header.monitor_id,
                     x_norm: pos.x_norm,
                     y_norm: pos.y_norm,
                 });
@@ -1296,10 +1455,11 @@ async fn run_viewer_session(
     let session_id = shared.next_session_id();
     shared.set_outgoing(Outgoing {
         id: session_id,
+        peer_id: Some(peer_id),
         control_tx: control_tx.clone(),
         frame_tx: None,
         close_tx,
-        conn: conn_tx.clone(),
+        conn: Some(conn_tx.clone()),
     });
     shared.push(Event::Session {
         kind: SESSION_CONNECTED,
@@ -1352,16 +1512,18 @@ async fn run_viewer_session(
         }
     }
 
-    shared.clear_outgoing(session_id);
+    let was_active = shared.clear_outgoing(session_id);
     conn_tx.close(VarInt::from_u32(0), b"closed");
-    shared.push(Event::Session {
-        kind: SESSION_DISCONNECTED,
-        detail: String::new(),
-    });
-    shared.push(Event::State {
-        state: STATE_DISCONNECTED,
-        detail: String::new(),
-    });
+    if was_active {
+        shared.push(Event::Session {
+            kind: SESSION_DISCONNECTED,
+            detail: String::new(),
+        });
+        shared.push(Event::State {
+            state: STATE_DISCONNECTED,
+            detail: String::new(),
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1369,7 +1531,7 @@ mod tests {
     use super::*;
     use crate::events::{
         EV_BITRATE, EV_CAPTURE_REQUEST, EV_CURSOR_POS, EV_ERROR, EV_INPUT_BATCH, EV_PLI,
-        EV_VIDEO_CONFIG, EV_VIDEO_FRAME, EVENT_RECORD_OVERHEAD,
+        EV_VIDEO_CONFIG, EVENT_RECORD_OVERHEAD,
     };
     use rustmote_proto::{DatagramFlags, DatagramHeader, InputEvent};
     use rustmote_transport::MemorySecretStore;
@@ -1538,13 +1700,15 @@ mod tests {
             );
         }
         let events = drain_events(&shared);
-        assert!(contains_kind(&events, EV_VIDEO_FRAME));
+        // Video metadata travels with the polled frame, not as a 60 fps event.
+        assert!(!contains_kind(&events, EV_VIDEO_CONFIG));
+        assert!(events.is_empty());
         {
             let slot = shared.video.lock().unwrap();
             let pending = slot.as_ref().expect("frame stored");
-            assert_eq!(pending.frame.frame_id, 10);
-            assert_eq!(pending.frame.stream_gen, 1);
-            assert_eq!(pending.frame.data, access_unit);
+            assert_eq!(pending.frame_id, 10);
+            assert_eq!(pending.stream_gen, 1);
+            assert_eq!(pending.data, access_unit);
         }
 
         // Cursor datagram maps to a CURSOR_POS event.
@@ -1645,6 +1809,255 @@ mod tests {
         assert!(!id.is_empty());
         let reloaded = AppBridge::new("SM-G977N".into(), store).unwrap();
         assert_eq!(reloaded.endpoint_id(), id, "device secret persisted");
+    }
+
+    #[test]
+    fn event_queue_skips_oversized_head_record_without_head_of_line_deadlock() {
+        let queue = EventQueue::default();
+        // Payload limit u16::MAX => record size 3 + 65535 = 65_538 bytes.
+        let big_text = "x".repeat(65_535 - 10);
+        queue.push(&Event::Clipboard {
+            seq: 1,
+            text: big_text,
+        });
+        queue.push(&Event::State {
+            state: STATE_IDLE,
+            detail: "after".into(),
+        });
+        // 64 KiB poll buffer cannot hold the 65_538-byte record: drop it.
+        let mut small = vec![0u8; 64 * 1024];
+        let written = queue.drain_into(&mut small);
+        assert!(written > 0, "small record behind oversized one must drain");
+        assert_eq!(small[0], crate::events::EV_STATE);
+        assert_eq!(queue.drain_into(&mut small), 0);
+
+        // With a >= 65_538-byte buffer the large record drains instead.
+        queue.push(&Event::Clipboard {
+            seq: 2,
+            text: "x".repeat(65_535 - 10),
+        });
+        let mut large = vec![0u8; 128 * 1024];
+        let written = queue.drain_into(&mut large);
+        assert_eq!(written, 3 + 65_535);
+    }
+
+    fn sample_frame(frame_id: u32, data: Vec<u8>) -> rustmote_media::AssembledFrame {
+        rustmote_media::AssembledFrame {
+            monitor_id: 1,
+            stream_gen: 2,
+            frame_id,
+            flags: DatagramFlags::from_bits(3).unwrap(),
+            capture_ts_us: 1234 + u64::from(frame_id),
+            data,
+        }
+    }
+
+    #[test]
+    fn copy_pending_frame_is_snapshot_safe_against_newer_frames() {
+        let (shared, _) = test_shared_with_peer(PeerPermissions::ALL);
+        shared.set_video_frame(sample_frame(1, vec![0xAA; 64]));
+
+        // Too-small destination leaves the frame pending and reports its size.
+        let mut tiny = [0u8; 8];
+        assert_eq!(shared.copy_pending_frame(&mut tiny), Err(64));
+
+        let mut out = [0u8; 64];
+        let (meta, len) = shared
+            .copy_pending_frame(&mut out)
+            .unwrap()
+            .expect("frame copied");
+        assert_eq!(len, 64);
+        assert_eq!(meta.frame_id, 1);
+        assert_eq!(meta.stream_gen, 2);
+        assert_eq!(meta.monitor_id, 1);
+        assert_eq!(meta.flags, 3);
+
+        // A newer frame arriving after the copy cannot free or alter `out`:
+        // the caller owns a full copy of the earlier access unit.
+        shared.set_video_frame(sample_frame(2, vec![0xBB; 96]));
+        assert!(out.iter().all(|byte| *byte == 0xAA));
+        // The newer frame is preserved in the slot (old release logic used to
+        // discard it when releasing the earlier delivered frame).
+        let mut next = [0u8; 128];
+        let (next_meta, next_len) = shared
+            .copy_pending_frame(&mut next)
+            .unwrap()
+            .expect("second frame copied");
+        assert_eq!(next_len, 96);
+        assert_eq!(next_meta.frame_id, 2);
+        assert!(next[..96].iter().all(|byte| *byte == 0xBB));
+        // Consumed slot yields None.
+        assert_eq!(shared.copy_pending_frame(&mut next), Ok(None));
+    }
+
+    fn test_outgoing(
+        id: u64,
+        peer_id: EndpointId,
+        frame_tx: Option<mpsc::Sender<EncodedFrame>>,
+    ) -> (Outgoing, watch::Receiver<bool>) {
+        let (control_tx, _control_rx) = mpsc::unbounded_channel();
+        let (close_tx, close_rx) = watch::channel(false);
+        (
+            Outgoing {
+                id,
+                peer_id: Some(peer_id),
+                control_tx,
+                frame_tx,
+                close_tx,
+                conn: None,
+            },
+            close_rx,
+        )
+    }
+
+    #[test]
+    fn clear_outgoing_reports_only_the_active_session() {
+        let (shared, peer) = test_shared_with_peer(PeerPermissions::ALL);
+        let (first, mut first_close) = test_outgoing(1, peer, None);
+        shared.set_outgoing(first);
+        // Replaced session id no longer matches: must not report active.
+        assert!(!shared.clear_outgoing(999));
+        assert!(shared.outgoing.lock().unwrap().is_some());
+        assert!(!*first_close.borrow_and_update());
+
+        // A replacement session signals the old session's close channel.
+        let (second, second_close) = test_outgoing(2, peer, None);
+        let second_close_check = second.close_tx.subscribe();
+        shared.set_outgoing(second);
+        assert!(*first_close.borrow_and_update(), "replaced session closed");
+        assert!(!*second_close_check.borrow());
+
+        assert!(shared.clear_outgoing(2));
+        assert!(shared.outgoing.lock().unwrap().is_none());
+        assert!(!*second_close.borrow());
+    }
+
+    #[test]
+    fn revoke_peer_removes_acl_entry_and_persists_it() {
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let acl = AclStore::with_secret_store(store.clone(), ACL_SECRET_NAME).unwrap();
+        let shared = Arc::new(Shared::new(Arc::new(RwLock::new(acl))));
+        let peer = SecretKey::generate().public();
+        {
+            let mut acl = shared.acl.write().unwrap();
+            acl.allow(rustmote_transport::PairedPeer {
+                endpoint_id: *peer.as_bytes(),
+                display_name: "PC".into(),
+                permissions: PeerPermissions::ALL,
+                paired_at_us: 1,
+                last_seen_us: 1,
+            })
+            .unwrap();
+        }
+        assert!(shared.acl.read().unwrap().contains(&peer));
+
+        // Revoking also closes an active session with that peer.
+        let (outgoing, mut close_rx) = test_outgoing(7, peer, None);
+        shared.set_outgoing(outgoing);
+        assert!(shared.revoke_peer(&peer).unwrap());
+        assert!(!shared.acl.read().unwrap().contains(&peer));
+        assert!(shared.outgoing.lock().unwrap().is_none());
+        assert!(*close_rx.borrow_and_update());
+        let reloaded = AclStore::with_secret_store(store, ACL_SECRET_NAME).unwrap();
+        assert!(!reloaded.contains(&peer), "revocation persisted");
+    }
+
+    #[test]
+    fn app_bridge_revoke_peer_and_pending_csd_session_scoping() {
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let bridge = AppBridge::new("SM-G977N".into(), store).unwrap();
+        let peer = SecretKey::generate().public();
+        {
+            let mut acl = bridge.shared().acl.write().unwrap();
+            acl.allow(rustmote_transport::PairedPeer {
+                endpoint_id: *peer.as_bytes(),
+                display_name: "PC".into(),
+                permissions: PeerPermissions::ALL,
+                paired_at_us: 1,
+                last_seen_us: 1,
+            })
+            .unwrap();
+        }
+        bridge.revoke_peer(&peer.to_string()).unwrap();
+        assert!(!bridge.shared().acl.read().unwrap().contains(&peer));
+        assert!(bridge.revoke_peer("not-an-endpoint").is_err());
+
+        // Full frame channel: non-config units are rejected, CSD is cached.
+        let (frame_tx, _frame_rx) = mpsc::channel::<EncodedFrame>(1);
+        let (outgoing, _close_rx) = test_outgoing(42, peer, Some(frame_tx));
+        bridge.shared().set_outgoing(outgoing);
+        let vcl = vec![0, 0, 0, 1, 0x65, 0x88, 0x84];
+        bridge
+            .send_access_unit(vcl.clone(), 1080, 2400, 0, 1, 1)
+            .unwrap();
+        assert!(
+            bridge
+                .send_access_unit(vcl, 1080, 2400, 0, 2, 1)
+                .is_err(),
+            "second VCL frame dropped when channel is full"
+        );
+        // SPS+PPS only (no VCL) must not be lost.
+        let csd = vec![0, 0, 0, 1, 0x67, 0x64, 0x00, 0x1F, 0, 0, 0, 1, 0x68, 0xEE];
+        bridge
+            .send_access_unit(csd.clone(), 1080, 2400, 0, 3, 2)
+            .unwrap();
+        assert!(bridge.shared().take_pending_csd(999).is_none());
+        let cached = bridge
+            .shared()
+            .take_pending_csd(42)
+            .expect("CSD cached for active session");
+        assert_eq!(cached.data, csd);
+        assert_eq!(cached.flags, 2);
+        assert!(bridge.shared().take_pending_csd(42).is_none());
+    }
+
+    #[test]
+    fn approvals_prune_timed_out_waiters_and_clear_on_stop() {
+        let (shared, _) = test_shared_with_peer(PeerPermissions::ALL);
+        let (dead_tx, dead_rx) = oneshot::channel::<Option<PeerPermissions>>();
+        drop(dead_rx);
+        shared.approvals.lock().unwrap().insert(1, dead_tx);
+        let (live_tx, _live_rx) = oneshot::channel::<Option<PeerPermissions>>();
+        shared.approvals.lock().unwrap().insert(2, live_tx);
+        assert_eq!(shared.approvals.lock().unwrap().len(), 2);
+
+        shared.prune_approvals();
+        {
+            let guard = shared.approvals.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            assert!(guard.contains_key(&2));
+        }
+        shared.clear_approvals();
+        assert!(shared.approvals.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn disconnect_aborts_inflight_viewer_dial() {
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let bridge = AppBridge::new("SM-G977N".into(), store).unwrap();
+        let peer = SecretKey::generate().public();
+        {
+            let mut acl = bridge.shared().acl.write().unwrap();
+            acl.allow(rustmote_transport::PairedPeer {
+                endpoint_id: *peer.as_bytes(),
+                display_name: "PC".into(),
+                permissions: PeerPermissions::ALL,
+                paired_at_us: 1,
+                last_seen_us: 1,
+            })
+            .unwrap();
+        }
+        bridge.connect(&peer.to_string(), "SM-G977N").unwrap();
+        drop(drain_events(bridge.shared()));
+        bridge.disconnect();
+        // Give the aborted dial task time to be dropped by the runtime.
+        std::thread::sleep(Duration::from_millis(150));
+        let events = drain_events(bridge.shared());
+        assert!(
+            !contains_kind(&events, EV_ERROR),
+            "aborted dial must not emit a connect timeout error"
+        );
+        assert!(contains_kind(&events, crate::events::EV_STATE));
     }
 
     #[test]

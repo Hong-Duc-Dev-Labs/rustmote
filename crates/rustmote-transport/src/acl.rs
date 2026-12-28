@@ -322,14 +322,20 @@ impl SecretStore for MemorySecretStore {
 /// Load the persistent device Ed25519 key from `store`, generating and storing
 /// one on first launch.
 pub fn load_or_create_device_secret(store: &dyn SecretStore) -> Result<SecretKey, TransportError> {
-    if let Some(bytes) = store.load(DEVICE_SECRET_KEY_NAME)? {
-        let key_bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+    if let Some(mut bytes) = store.load(DEVICE_SECRET_KEY_NAME)? {
+        let mut key_bytes: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
             TransportError::SecretStore("stored device key has invalid length".to_string())
         })?;
-        return Ok(SecretKey::from_bytes(&key_bytes));
+        bytes.fill(0);
+        let secret = SecretKey::from_bytes(&key_bytes);
+        key_bytes.fill(0);
+        return Ok(secret);
     }
     let secret = SecretKey::generate();
-    store.store(DEVICE_SECRET_KEY_NAME, &secret.to_bytes())?;
+    let mut raw = secret.to_bytes();
+    let stored = store.store(DEVICE_SECRET_KEY_NAME, &raw);
+    raw.fill(0);
+    stored?;
     Ok(secret)
 }
 

@@ -24,7 +24,6 @@ pub const EV_PLI: u8 = 10;
 pub const EV_BITRATE: u8 = 11;
 pub const EV_CLIPBOARD: u8 = 12;
 pub const EV_VIDEO_CONFIG: u8 = 13;
-pub const EV_VIDEO_FRAME: u8 = 14;
 pub const EV_ERROR: u8 = 15;
 pub const EV_SESSION: u8 = 16;
 
@@ -34,7 +33,6 @@ pub const STATE_HOSTING: u8 = 1;
 pub const STATE_CONNECTING: u8 = 2;
 pub const STATE_CONNECTED: u8 = 3;
 pub const STATE_DISCONNECTED: u8 = 4;
-pub const STATE_ERROR: u8 = 5;
 
 /// `Event::Session` kinds.
 pub const SESSION_CONNECTED: u8 = 0;
@@ -146,14 +144,6 @@ pub enum Event {
         width: u16,
         height: u16,
     },
-    VideoFrame {
-        monitor_id: u8,
-        stream_gen: u8,
-        frame_id: u32,
-        flags: u8,
-        capture_ts_us: u64,
-        size: u32,
-    },
     Error {
         code: u32,
         detail: String,
@@ -180,7 +170,6 @@ impl Event {
             Self::Bitrate { .. } => EV_BITRATE,
             Self::Clipboard { .. } => EV_CLIPBOARD,
             Self::VideoConfig { .. } => EV_VIDEO_CONFIG,
-            Self::VideoFrame { .. } => EV_VIDEO_FRAME,
             Self::Error { .. } => EV_ERROR,
             Self::Session { .. } => EV_SESSION,
         }
@@ -301,21 +290,6 @@ impl Event {
                 payload.push(*stream_gen);
                 put_u16(&mut payload, *width);
                 put_u16(&mut payload, *height);
-            }
-            Self::VideoFrame {
-                monitor_id,
-                stream_gen,
-                frame_id,
-                flags,
-                capture_ts_us,
-                size,
-            } => {
-                payload.push(*monitor_id);
-                payload.push(*stream_gen);
-                payload.extend_from_slice(&frame_id.to_le_bytes());
-                payload.push(*flags);
-                put_u64(&mut payload, *capture_ts_us);
-                payload.extend_from_slice(&size.to_le_bytes());
             }
             Self::Error { code, detail } => {
                 payload.extend_from_slice(&code.to_le_bytes());
@@ -689,14 +663,6 @@ mod tests {
                 stream_gen: 2,
                 width: 1920,
                 height: 1080,
-            },
-            Event::VideoFrame {
-                monitor_id: 1,
-                stream_gen: 2,
-                frame_id: 99,
-                flags: 3,
-                capture_ts_us: 123_456,
-                size: 4096,
             },
             Event::Clipboard {
                 seq: 5,
