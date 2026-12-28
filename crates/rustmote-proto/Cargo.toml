@@ -1,0 +1,12 @@
+[package]
+name = "rustmote-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Versioned binary control and datagram wire schema for Rustmote."
+
+[dependencies]
+bytes = "1"
+postcard = { version = "1.1", default-features = false, features = ["alloc", "use-std"] }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
