@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -115,15 +116,17 @@ impl AclStore {
         self.path.as_deref()
     }
 
-    fn save(&self) -> Result<(), TransportError> {
-        let Some(path) = &self.path else {
+    /// Persist `peers` durably: write temp file, fsync, then atomically rename.
+    /// The in-memory map is only updated after this succeeds.
+    fn persist(path: &Option<PathBuf>, peers: &HashMap<[u8; 32], PairedPeer>) -> Result<(), TransportError> {
+        let Some(path) = path else {
             return Ok(());
         };
-        let mut peers: Vec<PairedPeer> = self.peers.values().cloned().collect();
-        peers.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
+        let mut sorted: Vec<PairedPeer> = peers.values().cloned().collect();
+        sorted.sort_by(|a, b| a.endpoint_id.cmp(&b.endpoint_id));
         let file = AclFile {
             version: ACL_FILE_VERSION,
-            peers,
+            peers: sorted,
         };
         let bytes = postcard::to_allocvec(&file)
             .map_err(|e| TransportError::Acl(format!("encode ACL: {e}")))?;
@@ -133,22 +136,39 @@ impl AclStore {
             fs::create_dir_all(parent).map_err(|e| TransportError::Acl(e.to_string()))?;
         }
         let tmp = path.with_extension("tmp");
-        fs::write(&tmp, &bytes).map_err(|e| TransportError::Acl(e.to_string()))?;
+        {
+            let mut handle =
+                fs::File::create(&tmp).map_err(|e| TransportError::Acl(e.to_string()))?;
+            handle
+                .write_all(&bytes)
+                .map_err(|e| TransportError::Acl(e.to_string()))?;
+            handle
+                .sync_all()
+                .map_err(|e| TransportError::Acl(e.to_string()))?;
+        }
         fs::rename(&tmp, path).map_err(|e| TransportError::Acl(e.to_string()))?;
         Ok(())
     }
 
+    fn commit(&mut self, next: HashMap<[u8; 32], PairedPeer>) -> Result<(), TransportError> {
+        Self::persist(&self.path, &next)?;
+        self.peers = next;
+        Ok(())
+    }
+
     pub fn allow(&mut self, peer: PairedPeer) -> Result<(), TransportError> {
-        self.peers.insert(peer.endpoint_id, peer);
-        self.save()
+        let mut next = self.peers.clone();
+        next.insert(peer.endpoint_id, peer);
+        self.commit(next)
     }
 
     pub fn revoke(&mut self, id: &EndpointId) -> Result<Option<PairedPeer>, TransportError> {
-        let removed = self.peers.remove(id.as_bytes());
-        if removed.is_some() {
-            self.save()?;
-        }
-        Ok(removed)
+        let mut next = self.peers.clone();
+        let Some(removed) = next.remove(id.as_bytes()) else {
+            return Ok(None);
+        };
+        self.commit(next)?;
+        Ok(Some(removed))
     }
 
     pub fn set_permissions(
@@ -156,23 +176,23 @@ impl AclStore {
         id: &EndpointId,
         permissions: PeerPermissions,
     ) -> Result<bool, TransportError> {
-        if let Some(peer) = self.peers.get_mut(id.as_bytes()) {
-            peer.permissions = permissions;
-            self.save()?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let mut next = self.peers.clone();
+        let Some(peer) = next.get_mut(id.as_bytes()) else {
+            return Ok(false);
+        };
+        peer.permissions = permissions;
+        self.commit(next)?;
+        Ok(true)
     }
 
     pub fn touch(&mut self, id: &EndpointId, now_us: u64) -> Result<bool, TransportError> {
-        if let Some(peer) = self.peers.get_mut(id.as_bytes()) {
-            peer.last_seen_us = now_us;
-            self.save()?;
-            Ok(true)
-        } else {
-            Ok(false)
-        }
+        let mut next = self.peers.clone();
+        let Some(peer) = next.get_mut(id.as_bytes()) else {
+            return Ok(false);
+        };
+        peer.last_seen_us = now_us;
+        self.commit(next)?;
+        Ok(true)
     }
 
     #[must_use]

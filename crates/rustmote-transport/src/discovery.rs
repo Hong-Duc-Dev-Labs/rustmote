@@ -1,7 +1,7 @@
 //! Local discovery: mDNS address lookup for LAN/USB-RNDIS peers plus explicit
 //! direct-address hinting when multicast is blocked.
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 
 use iroh::{Endpoint, EndpointAddr, EndpointId, RelayUrl};
 use iroh_mdns_address_lookup::MdnsAddressLookup;
@@ -38,17 +38,4 @@ pub fn endpoint_addr_with_hints(
         addr = addr.with_ip_addr(*socket);
     }
     addr
-}
-
-/// Local socket address used to reach `remote` (routes the direct path over
-/// the interface that owns `remote`'s subnet, e.g. an RNDIS tether).
-#[must_use]
-pub fn local_addr_for_remote(remote: SocketAddr) -> Option<SocketAddr> {
-    let bind: SocketAddr = match remote {
-        SocketAddr::V4(_) => "0.0.0.0:0".parse().ok()?,
-        SocketAddr::V6(_) => "[::]:0".parse().ok()?,
-    };
-    let socket = UdpSocket::bind(bind).ok()?;
-    socket.connect(remote).ok()?;
-    socket.local_addr().ok()
 }

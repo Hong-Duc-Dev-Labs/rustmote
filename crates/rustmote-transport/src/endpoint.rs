@@ -106,7 +106,13 @@ impl RustmoteEndpoint {
             endpoint.add_external_addr(*addr).await;
         }
         let mdns = if config.enable_mdns {
-            Some(attach_mdns(&endpoint)?)
+            match attach_mdns(&endpoint) {
+                Ok(mdns) => Some(mdns),
+                Err(err) => {
+                    endpoint.close().await;
+                    return Err(err);
+                }
+            }
         } else {
             None
         };

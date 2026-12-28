@@ -7,17 +7,15 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use iroh::endpoint::{
-    Connection, ReadExactError, RecvStream, SendDatagramError, SendStream, VarInt,
-};
+use iroh::endpoint::{Connection, RecvStream, SendDatagramError, SendStream, VarInt};
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::EndpointId;
 use rustmote_core::{
-    PeerPermissions, SessionError, SessionEvent, SessionRole, SessionState,
+    PeerPermissions, SessionError, SessionEvent, SessionPhase, SessionRole, SessionState,
 };
 use rustmote_proto::{
     ControlMsg, DATAGRAM_HEADER_LEN, Datagram, DatagramHeader, HostCapabilities, MAX_CONTROL_FRAME,
-    OsKind, PROTO_VERSION, decode_control, encode_control,
+    OsKind, PROTO_VERSION, ProtoError, decode_control, encode_control,
 };
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -36,10 +34,14 @@ pub const CLOSE_REVOKED: u32 = 5;
 
 /// Bidirectional session channel: one reliable control stream plus the
 /// connection's unreliable datagram plane (no head-of-line blocking).
+///
+/// Use [`SessionIo::into_split`] for concurrent full-duplex control and
+/// datagram I/O; the receive half's [`SessionControlRx::recv_control`] is
+/// cancel-safe.
 pub struct SessionIo {
     conn: Connection,
-    send: SendStream,
-    recv: RecvStream,
+    tx: SessionControlTx,
+    rx: SessionControlRx,
 }
 
 impl fmt::Debug for SessionIo {
@@ -58,7 +60,7 @@ impl SessionIo {
             .open_bi()
             .await
             .map_err(TransportError::from_display)?;
-        Ok(Self { conn, send, recv })
+        Ok(Self::from_streams(conn, send, recv))
     }
 
     /// Host side: accept the client's bidirectional control stream.
@@ -67,7 +69,29 @@ impl SessionIo {
             .accept_bi()
             .await
             .map_err(TransportError::from_display)?;
-        Ok(Self { conn, send, recv })
+        Ok(Self::from_streams(conn, send, recv))
+    }
+
+    /// Build from an already-opened bidirectional stream pair.
+    #[must_use]
+    pub fn from_streams(conn: Connection, send: SendStream, recv: RecvStream) -> Self {
+        let tx = SessionControlTx {
+            conn: conn.clone(),
+            send,
+        };
+        let rx = SessionControlRx {
+            conn: conn.clone(),
+            recv,
+            buf: Vec::new(),
+        };
+        Self { conn, tx, rx }
+    }
+
+    /// Split into independent send/receive/datagram handles for full-duplex I/O.
+    #[must_use]
+    pub fn into_split(self) -> (SessionControlTx, SessionControlRx, SessionDatagrams) {
+        let Self { conn, tx, rx } = self;
+        (tx, rx, SessionDatagrams { conn })
     }
 
     #[must_use]
@@ -82,31 +106,13 @@ impl SessionIo {
 
     /// Send a length-prefixed control message on the reliable stream.
     pub async fn send_control(&mut self, msg: &ControlMsg) -> Result<(), TransportError> {
-        let frame = encode_control(msg)?;
-        self.send
-            .write_all(&frame)
-            .await
-            .map_err(|e| TransportError::Io(e.to_string()))
+        self.tx.send_control(msg).await
     }
 
     /// Receive one length-prefixed, bounds-checked control message.
+    /// Cancel-safe: partial frames are retained in the receiver across drops.
     pub async fn recv_control(&mut self) -> Result<ControlMsg, TransportError> {
-        let mut len_buf = [0u8; 4];
-        self.recv
-            .read_exact(&mut len_buf)
-            .await
-            .map_err(map_read_exact)?;
-        let len = u32::from_le_bytes(len_buf) as usize;
-        if len == 0 || len > MAX_CONTROL_FRAME {
-            return Err(TransportError::Proto(rustmote_proto::ProtoError::FrameTooLarge(len)));
-        }
-        let mut frame = vec![0u8; 4 + len];
-        frame[..4].copy_from_slice(&len_buf);
-        self.recv
-            .read_exact(&mut frame[4..])
-            .await
-            .map_err(map_read_exact)?;
-        Ok(decode_control(&frame)?)
+        self.rx.recv_control().await
     }
 
     /// Connection's current maximum datagram size (direct or relay path).
@@ -117,29 +123,7 @@ impl SessionIo {
 
     /// Maximum payload bytes that fit after the 20-byte datagram header.
     pub fn datagram_payload_budget(&self) -> Result<usize, TransportError> {
-        let max = self
-            .conn
-            .max_datagram_size()
-            .ok_or(TransportError::DatagramsUnavailable)?;
-        max.checked_sub(DATAGRAM_HEADER_LEN)
-            .filter(|budget| *budget > 0)
-            .ok_or(TransportError::DatagramsUnavailable)
-    }
-
-    fn encode_datagram_checked(
-        &self,
-        header: &DatagramHeader,
-        payload: &[u8],
-    ) -> Result<Bytes, TransportError> {
-        let max = self
-            .conn
-            .max_datagram_size()
-            .ok_or(TransportError::DatagramsUnavailable)?;
-        let total = DATAGRAM_HEADER_LEN + payload.len();
-        if total > max {
-            return Err(TransportError::DatagramTooLarge { size: total, max });
-        }
-        Ok(Datagram::encode(header, payload)?)
+        datagram_payload_budget(&self.conn)
     }
 
     /// Non-blocking datagram send; oversized or buffer-blocked sends fail fast.
@@ -148,10 +132,7 @@ impl SessionIo {
         header: &DatagramHeader,
         payload: &[u8],
     ) -> Result<(), TransportError> {
-        let bytes = self.encode_datagram_checked(header, payload)?;
-        self.conn
-            .send_datagram(bytes)
-            .map_err(map_send_datagram)
+        send_datagram_nonblocking(&self.conn, header, payload)
     }
 
     /// Async datagram send that waits for send-buffer space.
@@ -160,21 +141,12 @@ impl SessionIo {
         header: &DatagramHeader,
         payload: &[u8],
     ) -> Result<(), TransportError> {
-        let bytes = self.encode_datagram_checked(header, payload)?;
-        self.conn
-            .send_datagram_wait(bytes)
-            .await
-            .map_err(map_send_datagram)
+        send_datagram_async(&self.conn, header, payload).await
     }
 
     /// Receive one video/cursor/audio datagram (zero-copy parse).
     pub async fn recv_datagram(&self) -> Result<Datagram, TransportError> {
-        let bytes = self
-            .conn
-            .read_datagram()
-            .await
-            .map_err(TransportError::from_display)?;
-        Ok(Datagram::parse(bytes)?)
+        recv_datagram(&self.conn).await
     }
 
     pub fn close(&self, code: u32, reason: &str) {
@@ -182,14 +154,184 @@ impl SessionIo {
     }
 }
 
-fn map_read_exact(err: ReadExactError) -> TransportError {
-    match err {
-        ReadExactError::FinishedEarly(0) => TransportError::StreamClosed,
-        ReadExactError::FinishedEarly(_) => {
-            TransportError::Proto(rustmote_proto::ProtoError::Truncated)
-        }
-        ReadExactError::ReadError(read) => TransportError::Io(read.to_string()),
+/// Reliable control-stream writer (half of a split [`SessionIo`]).
+pub struct SessionControlTx {
+    conn: Connection,
+    send: SendStream,
+}
+
+impl SessionControlTx {
+    /// Send a length-prefixed control message on the reliable stream.
+    pub async fn send_control(&mut self, msg: &ControlMsg) -> Result<(), TransportError> {
+        let frame = encode_control(msg)?;
+        self.send
+            .write_all(&frame)
+            .await
+            .map_err(|e| TransportError::Io(e.to_string()))
     }
+
+    #[must_use]
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+/// Reliable control-stream reader (half of a split [`SessionIo`]).
+pub struct SessionControlRx {
+    conn: Connection,
+    recv: RecvStream,
+    /// Accumulated stream bytes retained across cancelled `recv_control` calls.
+    buf: Vec<u8>,
+}
+
+impl SessionControlRx {
+    /// Receive one length-prefixed, bounds-checked control message.
+    ///
+    /// Cancel-safe: every byte read is stored in `self.buf` before the next
+    /// await, so dropping the future in a `tokio::select!` never loses framing.
+    pub async fn recv_control(&mut self) -> Result<ControlMsg, TransportError> {
+        loop {
+            if self.buf.len() >= 4 {
+                let len = u32::from_le_bytes([
+                    self.buf[0], self.buf[1], self.buf[2], self.buf[3],
+                ]) as usize;
+                if len == 0 {
+                    self.buf.clear();
+                    return Err(TransportError::Proto(ProtoError::Malformed(
+                        "zero-length control frame",
+                    )));
+                }
+                if len > MAX_CONTROL_FRAME {
+                    self.buf.clear();
+                    return Err(TransportError::Proto(ProtoError::FrameTooLarge(len)));
+                }
+                let total = 4 + len;
+                if self.buf.len() >= total {
+                    let frame: Vec<u8> = self.buf.drain(..total).collect();
+                    return Ok(decode_control(&frame)?);
+                }
+            }
+            let mut chunk = [0u8; 4096];
+            match self.recv.read(&mut chunk).await {
+                Ok(Some(n)) => self.buf.extend_from_slice(&chunk[..n]),
+                Ok(None) => {
+                    if self.buf.is_empty() {
+                        return Err(TransportError::StreamClosed);
+                    }
+                    self.buf.clear();
+                    return Err(TransportError::Proto(ProtoError::Truncated));
+                }
+                Err(err) => return Err(TransportError::Io(err.to_string())),
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+}
+
+/// Unreliable datagram handle (half of a split [`SessionIo`]).
+pub struct SessionDatagrams {
+    conn: Connection,
+}
+
+impl SessionDatagrams {
+    #[must_use]
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Connection's current maximum datagram size (direct or relay path).
+    #[must_use]
+    pub fn max_datagram_size(&self) -> Option<usize> {
+        self.conn.max_datagram_size()
+    }
+
+    /// Maximum payload bytes that fit after the 20-byte datagram header.
+    pub fn datagram_payload_budget(&self) -> Result<usize, TransportError> {
+        datagram_payload_budget(&self.conn)
+    }
+
+    /// Non-blocking datagram send; oversized or buffer-blocked sends fail fast.
+    pub fn try_send_datagram(
+        &self,
+        header: &DatagramHeader,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        send_datagram_nonblocking(&self.conn, header, payload)
+    }
+
+    /// Async datagram send that waits for send-buffer space.
+    pub async fn send_datagram_wait(
+        &self,
+        header: &DatagramHeader,
+        payload: &[u8],
+    ) -> Result<(), TransportError> {
+        send_datagram_async(&self.conn, header, payload).await
+    }
+
+    /// Receive one video/cursor/audio datagram (zero-copy parse).
+    pub async fn recv_datagram(&self) -> Result<Datagram, TransportError> {
+        recv_datagram(&self.conn).await
+    }
+
+    pub fn close(&self, code: u32, reason: &str) {
+        self.conn.close(VarInt::from_u32(code), reason.as_bytes());
+    }
+}
+
+fn datagram_payload_budget(conn: &Connection) -> Result<usize, TransportError> {
+    let max = conn
+        .max_datagram_size()
+        .ok_or(TransportError::DatagramsUnavailable)?;
+    max.checked_sub(DATAGRAM_HEADER_LEN)
+        .filter(|budget| *budget > 0)
+        .ok_or(TransportError::DatagramsUnavailable)
+}
+
+fn encode_datagram_checked(
+    conn: &Connection,
+    header: &DatagramHeader,
+    payload: &[u8],
+) -> Result<Bytes, TransportError> {
+    let max = conn
+        .max_datagram_size()
+        .ok_or(TransportError::DatagramsUnavailable)?;
+    let total = DATAGRAM_HEADER_LEN + payload.len();
+    if total > max {
+        return Err(TransportError::DatagramTooLarge { size: total, max });
+    }
+    Ok(Datagram::encode(header, payload)?)
+}
+
+fn send_datagram_nonblocking(
+    conn: &Connection,
+    header: &DatagramHeader,
+    payload: &[u8],
+) -> Result<(), TransportError> {
+    let bytes = encode_datagram_checked(conn, header, payload)?;
+    conn.send_datagram(bytes).map_err(map_send_datagram)
+}
+
+async fn send_datagram_async(
+    conn: &Connection,
+    header: &DatagramHeader,
+    payload: &[u8],
+) -> Result<(), TransportError> {
+    let bytes = encode_datagram_checked(conn, header, payload)?;
+    conn.send_datagram_wait(bytes)
+        .await
+        .map_err(map_send_datagram)
+}
+
+async fn recv_datagram(conn: &Connection) -> Result<Datagram, TransportError> {
+    let bytes = conn
+        .read_datagram()
+        .await
+        .map_err(TransportError::from_display)?;
+    Ok(Datagram::parse(bytes)?)
 }
 
 fn map_send_datagram(err: SendDatagramError) -> TransportError {
@@ -208,19 +350,46 @@ pub struct AcceptedSession {
     pub io: SessionIo,
     pub peer: PairedPeer,
     pub state: SessionState,
+    acl: Arc<RwLock<AclStore>>,
 }
 
 impl AcceptedSession {
-    /// Permission-gated check for an inbound control message.
+    /// Current permission bits from the live ACL (reflects `SessionServer::set_permissions`).
+    #[must_use]
+    pub fn current_permissions(&self) -> Option<PeerPermissions> {
+        let peer = self.peer.peer_id()?;
+        let acl = self
+            .acl
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        acl.get(&peer).map(|paired| paired.permissions)
+    }
+
+    /// Permission-gated check for an inbound control message, evaluated
+    /// against the live ACL so revocation and permission edits apply immediately.
     pub fn check_control_permission(&self, msg: &ControlMsg) -> Result<(), SessionError> {
-        match msg {
-            ControlMsg::InputBatch { .. } => self.state.require_permission(PeerPermissions::CONTROL_INPUT),
-            ControlMsg::ClipboardText { .. } => self.state.require_permission(PeerPermissions::CLIPBOARD),
-            ControlMsg::VirtualDisplayRequest { .. } => {
-                self.state.require_permission(PeerPermissions::EXTENDED_DISPLAY)
-            }
-            _ => Ok(()),
+        let required = match msg {
+            ControlMsg::SelectMonitor { .. }
+            | ControlMsg::PliRequest { .. }
+            | ControlMsg::BitrateHint { .. } => Some(PeerPermissions::VIEW_SCREEN),
+            ControlMsg::InputBatch { .. } => Some(PeerPermissions::CONTROL_INPUT),
+            ControlMsg::ClipboardText { .. } => Some(PeerPermissions::CLIPBOARD),
+            ControlMsg::VirtualDisplayRequest { .. } => Some(PeerPermissions::EXTENDED_DISPLAY),
+            _ => None,
+        };
+        let Some(required) = required else {
+            return Ok(());
+        };
+        if self.state.phase() != SessionPhase::Active {
+            return Err(SessionError::WrongPhase("session not active"));
         }
+        let Some(permissions) = self.current_permissions() else {
+            return Err(SessionError::PermissionDenied("peer is no longer paired"));
+        };
+        if !permissions.contains(required) {
+            return Err(SessionError::PermissionDenied("permission bit not granted"));
+        }
+        Ok(())
     }
 }
 
@@ -245,6 +414,13 @@ impl fmt::Debug for SessionServer {
             .field("handshake_timeout", &self.handshake_timeout)
             .finish()
     }
+}
+
+fn prune_closed_locked(map: &mut HashMap<[u8; 32], Vec<Connection>>) {
+    map.retain(|_, conns| {
+        conns.retain(|conn| conn.close_reason().is_none());
+        !conns.is_empty()
+    });
 }
 
 impl SessionServer {
@@ -276,11 +452,25 @@ impl SessionServer {
 
     #[must_use]
     pub fn active_connection_count(&self, id: &EndpointId) -> usize {
-        self.active
+        let mut active = self
+            .active
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(id.as_bytes())
-            .map_or(0, Vec::len)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_closed_locked(&mut active);
+        active.get(id.as_bytes()).map_or(0, Vec::len)
+    }
+
+    fn remove_connection(&self, id: &EndpointId, stable_id: usize) {
+        let mut active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(conns) = active.get_mut(id.as_bytes()) {
+            conns.retain(|conn| conn.stable_id() != stable_id);
+            if conns.is_empty() {
+                active.remove(id.as_bytes());
+            }
+        }
     }
 
     /// Accept one incoming session connection.
@@ -356,28 +546,105 @@ impl SessionServer {
             }
         };
 
-        {
-            let mut active = self
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            active.entry(peer_key(&remote)).or_default().push(conn.clone());
-        }
-        {
-            let now_us = unix_now_secs().saturating_mul(1_000_000);
-            let mut acl = self
-                .acl
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if acl.touch(&remote, now_us)? {
-                if let Some(updated) = acl.get(&remote) {
-                    peer = updated.clone();
+        // Atomically re-check ACL, update last_seen (persisted off the async
+        // worker), and register the connection under the same lock ordering
+        // as `revoke_peer` (ACL write -> active mutex). A peer revoked during
+        // the handshake is rejected here before any `AcceptedSession` is sent.
+        let acl = Arc::clone(&self.acl);
+        let active = Arc::clone(&self.active);
+        let conn_register = conn.clone();
+        let now_us = unix_now_secs().saturating_mul(1_000_000);
+        let registration = tokio::task::spawn_blocking(
+            move || -> Result<Option<PairedPeer>, TransportError> {
+                let mut acl_guard = acl
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !acl_guard.touch(&remote, now_us)? {
+                    return Ok(None);
                 }
+                let Some(updated) = acl_guard.get(&remote).cloned() else {
+                    return Ok(None);
+                };
+                {
+                    let mut active_guard = active
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    prune_closed_locked(&mut active_guard);
+                    active_guard
+                        .entry(peer_key(&remote))
+                        .or_default()
+                        .push(conn_register);
+                }
+                Ok(Some(updated))
+            },
+        )
+        .await;
+        let updated = match registration {
+            Ok(Ok(Some(updated))) => updated,
+            Ok(Ok(None)) => {
+                conn.close(
+                    VarInt::from_u32(CLOSE_REVOKED),
+                    b"rustmote: peer revoked",
+                );
+                return Err(TransportError::NotPaired);
             }
+            Ok(Err(err)) => {
+                conn.close(
+                    VarInt::from_u32(CLOSE_HANDSHAKE_FAILED),
+                    b"rustmote: acl failure",
+                );
+                return Err(err);
+            }
+            Err(join_err) => {
+                conn.close(
+                    VarInt::from_u32(CLOSE_HANDSHAKE_FAILED),
+                    b"rustmote: acl failure",
+                );
+                return Err(TransportError::Io(join_err.to_string()));
+            }
+        };
+        peer = updated;
+
+        // Close the revoke-after-register window: if the peer was removed after
+        // registration but before we emit the session, drop it now.
+        let still_paired = {
+            let acl_guard = self
+                .acl
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            acl_guard.contains(&remote)
+        };
+        if !still_paired {
+            self.remove_connection(&remote, conn.stable_id());
+            conn.close(
+                VarInt::from_u32(CLOSE_REVOKED),
+                b"rustmote: peer revoked",
+            );
+            return Err(TransportError::NotPaired);
         }
 
-        let accepted = AcceptedSession { io, peer, state };
+        // Prune the registry as soon as this connection closes (normal
+        // disconnect, idle timeout, or revocation).
+        {
+            let active_watch = Arc::clone(&self.active);
+            let conn_watch = conn.clone();
+            tokio::spawn(async move {
+                let _ = conn_watch.closed().await;
+                let mut guard = active_watch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                prune_closed_locked(&mut guard);
+            });
+        }
+
+        let accepted = AcceptedSession {
+            io,
+            peer,
+            state,
+            acl: Arc::clone(&self.acl),
+        };
         if self.accepted_tx.send(accepted).await.is_err() {
+            self.remove_connection(&remote, conn.stable_id());
             conn.close(
                 VarInt::from_u32(CLOSE_NO_CONSUMER),
                 b"rustmote: no session consumer",
@@ -389,12 +656,12 @@ impl SessionServer {
 
     /// Close every active connection for `id` (used on revocation/disconnect).
     pub fn close_peer_connections(&self, id: &EndpointId) -> usize {
-        let conns = self
+        let mut active = self
             .active
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(id.as_bytes())
-            .unwrap_or_default();
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        prune_closed_locked(&mut active);
+        let conns = active.remove(id.as_bytes()).unwrap_or_default();
         let count = conns.len();
         for conn in conns {
             conn.close(VarInt::from_u32(CLOSE_REVOKED), b"rustmote: revoked");
@@ -403,21 +670,18 @@ impl SessionServer {
     }
 
     /// Instant revocation: remove from ACL and terminate active connections.
-    pub fn revoke_peer(&self, id: &EndpointId) -> bool {
-        let removed = {
-            let mut acl = self
-                .acl
-                .write()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            acl.revoke(id)
-                .map(|removed| removed.is_some())
-                .unwrap_or(false)
-        };
+    pub fn revoke_peer(&self, id: &EndpointId) -> Result<bool, TransportError> {
+        let mut acl = self
+            .acl
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let removed = acl.revoke(id)?.is_some();
         self.close_peer_connections(id);
-        removed
+        Ok(removed)
     }
 
-    /// Update a paired peer's permissions live (applies to next inbound check).
+    /// Update a paired peer's permissions live; active sessions read the ACL
+    /// on every permission check.
     pub fn set_permissions(
         &self,
         id: &EndpointId,
@@ -429,7 +693,6 @@ impl SessionServer {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         acl.set_permissions(id, permissions)
     }
-
 }
 
 impl ProtocolHandler for SessionServer {

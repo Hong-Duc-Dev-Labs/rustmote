@@ -17,7 +17,9 @@ pub use pairing::{
     PairApprovalRequest, PairModeKind, PairOutcome, PairRequest, PairingHost, PairingWindowInfo,
     QrPairingPayload, SasCode, pair_with_pin, pair_with_qr,
 };
-pub use session::{AcceptedSession, SessionIo, SessionServer};
+pub use session::{
+    AcceptedSession, SessionControlRx, SessionControlTx, SessionDatagrams, SessionIo, SessionServer,
+};
 
 /// Pairing ALPN (opt-in, time-boxed out-of-band pairing channel).
 pub const ALPN_PAIR: &[u8] = b"rustmote/pair/1";

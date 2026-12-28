@@ -7,14 +7,15 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::Connection;
-use iroh::protocol::Router;
+use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::Endpoint;
 use rustmote_core::{PeerPermissions, SessionAction, SessionEvent, SessionRole};
 use rustmote_media::{FecMode, FrameReassembler, ReassemblerConfig, VideoPacketizer, join_annex_b};
 use rustmote_proto::{
     ControlMsg, DATAGRAM_HEADER_LEN, DatagramFlags, DatagramHeader, DatagramKind, HostCapabilities,
-    OsKind,
+    OsKind, ProtoError, decode_control, encode_control,
 };
+use rustmote_transport::pairing::{APPROVAL_TIMEOUT, MAX_WINDOW_FAILURES};
 use rustmote_transport::acl::{
     DEVICE_SECRET_KEY_NAME, load_or_create_device_secret, peer_key,
 };
@@ -26,7 +27,7 @@ use rustmote_transport::{
 };
 use tokio::sync::mpsc;
 
-const TEST_TIMEOUT: Duration = Duration::from_secs(15);
+const TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn dial_hints(ep: &Endpoint) -> Vec<SocketAddr> {
     let sockets = ep.bound_sockets();
@@ -59,6 +60,10 @@ enum ApprovalMode {
     All,
     Permissions(PeerPermissions),
     Reject,
+    /// Approval is decided manually by the test through `next_manual_approval`.
+    Manual,
+    /// Host user takes `delay` before approving with `PeerPermissions`.
+    Delayed(Duration, PeerPermissions),
 }
 
 struct HostHarness {
@@ -69,6 +74,7 @@ struct HostHarness {
     router: Router,
     accepted_rx: mpsc::Receiver<rustmote_transport::AcceptedSession>,
     approval_log_rx: mpsc::UnboundedReceiver<PairRequest>,
+    manual_approvals_rx: Option<mpsc::Receiver<PairApprovalRequest>>,
     approvals_seen: usize,
 }
 
@@ -99,17 +105,27 @@ impl HostHarness {
             .accept(ALPN_PAIR, pairing.clone())
             .accept(ALPN_SESSION, server.clone())
             .spawn();
-        tokio::spawn(async move {
-            while let Some(req) = approvals_rx.recv().await {
-                let _ = approval_log_tx.send(req.request.clone());
-                let decision = match mode {
-                    ApprovalMode::All => Some(PeerPermissions::ALL),
-                    ApprovalMode::Permissions(perms) => Some(perms),
-                    ApprovalMode::Reject => None,
-                };
-                let _ = req.respond.send(decision);
-            }
-        });
+        let manual_approvals_rx = if matches!(mode, ApprovalMode::Manual) {
+            Some(approvals_rx)
+        } else {
+            tokio::spawn(async move {
+                while let Some(req) = approvals_rx.recv().await {
+                    let _ = approval_log_tx.send(req.request.clone());
+                    let decision = match mode {
+                        ApprovalMode::All => Some(PeerPermissions::ALL),
+                        ApprovalMode::Permissions(perms) => Some(perms),
+                        ApprovalMode::Reject => None,
+                        ApprovalMode::Delayed(delay, perms) => {
+                            tokio::time::sleep(delay).await;
+                            Some(perms)
+                        }
+                        ApprovalMode::Manual => unreachable!(),
+                    };
+                    let _ = req.respond.send(decision);
+                }
+            });
+            None
+        };
         Self {
             ep,
             acl,
@@ -118,6 +134,7 @@ impl HostHarness {
             router,
             accepted_rx,
             approval_log_rx,
+            manual_approvals_rx,
             approvals_seen: 0,
         }
     }
@@ -134,6 +151,18 @@ impl HostHarness {
             .await
             .expect("approval timeout")
             .expect("approval log closed")
+    }
+
+    async fn next_manual_approval(&mut self) -> PairApprovalRequest {
+        self.approvals_seen += 1;
+        let rx = self
+            .manual_approvals_rx
+            .as_mut()
+            .expect("host harness not in Manual mode");
+        tokio::time::timeout(TEST_TIMEOUT, rx.recv())
+            .await
+            .expect("manual approval timeout")
+            .expect("manual approval channel closed")
     }
 
     async fn shutdown(self) {
@@ -163,7 +192,7 @@ async fn try_pair_pin(
     pin: &str,
 ) -> Result<PairOutcome, TransportError> {
     let conn = dial_pair(client, host).await?;
-    pair_with_pin(&conn, client.id(), "TestPhone", OsKind::Android, pin).await
+    pair_with_pin(&conn, client.id(), "TestPhone", OsKind::Android, pin, |_| {}).await
 }
 
 #[test]
@@ -306,7 +335,7 @@ async fn qr_pairing_persists_acl_and_nonce_is_single_use() {
 
     let outcome = tokio::time::timeout(
         TEST_TIMEOUT,
-        pair_with_qr(&conn, client.id(), "TestPhone", OsKind::Android, &payload),
+        pair_with_qr(&conn, client.id(), "TestPhone", OsKind::Android, &payload, |_| {}),
     )
     .await
     .expect("qr pairing timeout")
@@ -340,7 +369,7 @@ async fn qr_pairing_persists_acl_and_nonce_is_single_use() {
         .expect("dial pair replay");
     let replay = tokio::time::timeout(
         TEST_TIMEOUT,
-        pair_with_qr(&conn2, client.id(), "TestPhone", OsKind::Android, &payload),
+        pair_with_qr(&conn2, client.id(), "TestPhone", OsKind::Android, &payload, |_| {}),
     )
     .await
     .expect("replay timeout");
@@ -385,6 +414,7 @@ async fn qr_ticket_expiry_and_client_endpoint_binding_are_enforced() {
             "TestPhone",
             OsKind::Android,
             &expired_payload,
+            |_| {},
         ),
     )
     .await
@@ -401,9 +431,16 @@ async fn qr_ticket_expiry_and_client_endpoint_binding_are_enforced() {
         .connect_with_hints(host.ep.id(), None, &hints, ALPN_PAIR)
         .await
         .expect("dial pair");
-    let err = pair_with_qr(&conn, client.id(), "TestPhone", OsKind::Android, &forged)
-        .await
-        .expect_err("endpoint mismatch must fail");
+    let err = pair_with_qr(
+        &conn,
+        client.id(),
+        "TestPhone",
+        OsKind::Android,
+        &forged,
+        |_| {},
+    )
+    .await
+    .expect_err("endpoint mismatch must fail");
     assert!(
         format!("{err}").contains("does not match"),
         "unexpected error: {err}"
@@ -461,21 +498,30 @@ async fn wrong_pin_rotates_credentials_and_locks_out_after_three_failures() {
         .await
         .expect("timeout")
         .expect_err("wrong PIN rejected");
-    assert!(format!("{e1}").contains("mismatch"), "unexpected: {e1}");
+    assert!(
+        format!("{e1}").contains("authentication failed"),
+        "unexpected: {e1}"
+    );
 
     // The original PIN was rotated on the failed attempt, so it no longer works.
     let e2 = tokio::time::timeout(TEST_TIMEOUT, try_pair_pin(&client, &host.ep, &info.pin))
         .await
         .expect("timeout")
         .expect_err("rotated PIN rejected");
-    assert!(format!("{e2}").contains("mismatch"), "unexpected: {e2}");
+    assert!(
+        format!("{e2}").contains("authentication failed"),
+        "unexpected: {e2}"
+    );
 
     // Failure 3 triggers the 60 s lockout.
     let e3 = tokio::time::timeout(TEST_TIMEOUT, try_pair_pin(&client, &host.ep, wrong))
         .await
         .expect("timeout")
         .expect_err("third failure rejected");
-    assert!(format!("{e3}").contains("mismatch"), "unexpected: {e3}");
+    assert!(
+        format!("{e3}").contains("authentication failed"),
+        "unexpected: {e3}"
+    );
 
     // Even a freshly opened window with a fresh PIN is rejected while locked out.
     let fresh = host.open_window();
@@ -515,6 +561,13 @@ async fn host_rejection_keeps_acl_empty() {
     let approval = host.next_approval().await;
     assert_eq!(approval.endpoint_id, client.id());
     assert!(host.acl.read().unwrap().is_empty());
+    // Host rejection rotated credentials so the old PIN/QR cannot be reused.
+    let rotated = host
+        .pairing
+        .current_window_info()
+        .expect("window stays open after rejection");
+    assert_ne!(rotated.pin, info.pin);
+    assert_ne!(rotated.qr_text, info.qr_text);
 
     host.shutdown().await;
     client.close().await;
@@ -622,7 +675,8 @@ async fn paired_session_enforces_permissions_control_and_datagram_separation() {
         PeerPermissions::VIEW_SCREEN
     );
 
-    let (mut client_io, accepted) = connect_paired_session(&client, &mut host, "TestPhone").await;
+    let (mut client_io, mut accepted) =
+        connect_paired_session(&client, &mut host, "TestPhone").await;
     assert_eq!(accepted.state.role(), SessionRole::Host);
     assert_eq!(accepted.state.permissions(), PeerPermissions::VIEW_SCREEN);
     assert_eq!(accepted.peer.endpoint_id, peer_key(&client.id()));
@@ -644,36 +698,60 @@ async fn paired_session_enforces_permissions_control_and_datagram_separation() {
         orientation: rustmote_proto::Orientation::Landscape,
         position_hint: None,
     };
+    let select_monitor = ControlMsg::SelectMonitor {
+        monitor_id: 1,
+        max_width: 2560,
+        max_height: 1600,
+        target_fps: 60,
+    };
+    let pli = ControlMsg::PliRequest {
+        monitor_id: 0,
+        last_good_frame_id: 0,
+    };
+    let bitrate = ControlMsg::BitrateHint {
+        monitor_id: 1,
+        target_kbps: 8000,
+        rtt_us: 5000,
+        loss_ppm: 0,
+    };
     assert!(accepted.check_control_permission(&input).is_err());
     assert!(accepted.check_control_permission(&clipboard).is_err());
     assert!(accepted.check_control_permission(&vdd).is_err());
-    assert!(accepted
-        .check_control_permission(&ControlMsg::PliRequest {
-            monitor_id: 0,
-            last_good_frame_id: 0
-        })
-        .is_ok());
+    // VIEW_SCREEN gates monitor selection, PLI and bitrate hints.
+    assert!(accepted.check_control_permission(&select_monitor).is_ok());
+    assert!(accepted.check_control_permission(&pli).is_ok());
+    assert!(accepted.check_control_permission(&bitrate).is_ok());
 
-    // Live permission update + re-authorization on the active state.
+    // Live permission update applies immediately to the active session (no
+    // manual SessionState re-authorization required).
+    assert!(host
+        .server
+        .set_permissions(&client.id(), PeerPermissions::CONTROL_INPUT)
+        .unwrap());
+    assert!(accepted.check_control_permission(&input).is_ok());
+    assert!(accepted.check_control_permission(&clipboard).is_err());
+    assert!(accepted.check_control_permission(&vdd).is_err());
+    assert!(
+        accepted.check_control_permission(&select_monitor).is_err(),
+        "removing VIEW_SCREEN must immediately deny SelectMonitor"
+    );
+    assert!(accepted.check_control_permission(&pli).is_err());
+    assert!(accepted.check_control_permission(&bitrate).is_err());
+
     let updated = PeerPermissions::VIEW_SCREEN
         | PeerPermissions::CONTROL_INPUT
         | PeerPermissions::EXTENDED_DISPLAY
         | PeerPermissions::CLIPBOARD;
     assert!(host.server.set_permissions(&client.id(), updated).unwrap());
-    let mut state = accepted.state;
-    state
-        .step(
-            SessionEvent::Authorized {
-                permissions: updated,
-            },
-            Instant::now(),
-        )
-        .unwrap();
-    assert!(state.require_permission(PeerPermissions::CONTROL_INPUT).is_ok());
-    assert!(state.require_permission(PeerPermissions::EXTENDED_DISPLAY).is_ok());
-    assert!(state.require_permission(PeerPermissions::CLIPBOARD).is_ok());
+    assert!(accepted.check_control_permission(&input).is_ok());
+    assert!(accepted.check_control_permission(&clipboard).is_ok());
+    assert!(accepted.check_control_permission(&vdd).is_ok());
+    assert!(accepted.check_control_permission(&select_monitor).is_ok());
+    assert!(accepted.check_control_permission(&pli).is_ok());
+    assert!(accepted.check_control_permission(&bitrate).is_ok());
     // Heartbeat override keeps the state machine exercised over a live session.
-    let actions = state
+    let actions = accepted
+        .state
         .step(
             SessionEvent::HeartbeatReceived { ts_us: 42 },
             Instant::now(),
@@ -747,10 +825,10 @@ async fn paired_session_enforces_permissions_control_and_datagram_separation() {
 
     // Live revocation removes the ACL entry and closes the active connection.
     assert_eq!(host.server.active_connection_count(&client.id()), 1);
-    assert!(host.server.revoke_peer(&client.id()));
+    assert!(host.server.revoke_peer(&client.id()).unwrap());
     assert!(!host.acl.read().unwrap().contains(&client.id()));
     assert_eq!(host.server.active_connection_count(&client.id()), 0);
-    assert!(!host.server.revoke_peer(&client.id()));
+    assert!(!host.server.revoke_peer(&client.id()).unwrap());
     let closed = tokio::time::timeout(
         Duration::from_secs(4),
         client_io.connection().closed(),
@@ -917,4 +995,462 @@ async fn loopback_six_hundred_frame_stream_survives_five_percent_datagram_loss()
 
     host.shutdown().await;
     client.close().await;
+}
+
+// --- Review-fix regression tests (Blockers B1-B3, Majors M1-M3) ---
+
+#[tokio::test]
+async fn failed_pairing_rotates_credentials_observably_and_new_pin_pairs() {
+    let mut host = HostHarness::spawn(ApprovalMode::All).await;
+    let client = spawn_client().await;
+    let info1 = host.open_window();
+    let mut watch = host.pairing.window_watch();
+    assert_eq!(watch.borrow().as_ref().expect("open window").pin, info1.pin);
+
+    let wrong = if info1.pin == "000000" { "111111" } else { "000000" };
+    let err = tokio::time::timeout(TEST_TIMEOUT, try_pair_pin(&client, &host.ep, wrong))
+        .await
+        .expect("timeout")
+        .expect_err("wrong PIN rejected");
+    assert!(
+        format!("{err}").contains("authentication failed"),
+        "unexpected: {err}"
+    );
+
+    // UI can observe the rotated credentials via both the watch channel and getter.
+    tokio::time::timeout(TEST_TIMEOUT, watch.changed())
+        .await
+        .expect("watch update timeout")
+        .expect("watch channel closed");
+    let info2 = host
+        .pairing
+        .current_window_info()
+        .expect("window stays open after failed attempt");
+    assert_ne!(info2.pin, info1.pin, "PIN must rotate after failure");
+    assert_ne!(info2.qr_text, info1.qr_text, "QR ticket must rotate");
+    assert_ne!(
+        info2.payload.pairing_nonce, info1.payload.pairing_nonce,
+        "QR nonce must rotate"
+    );
+    assert_eq!(watch.borrow().as_ref().unwrap().pin, info2.pin);
+
+    // The rotated PIN works (failed attempt counted toward per-peer limiter but
+    // one failure leaves budget for a legitimate retry from the same peer).
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, try_pair_pin(&client, &host.ep, &info2.pin))
+        .await
+        .expect("timeout")
+        .expect("rotated PIN pairs");
+    let approval = host.next_approval().await;
+    assert_eq!(approval.sas, outcome.sas);
+    assert!(host.acl.read().unwrap().contains(&client.id()));
+    assert!(host.pairing.current_window_info().is_none());
+
+    host.shutdown().await;
+    client.close().await;
+}
+
+#[tokio::test]
+async fn sybil_distinct_endpoints_cannot_bypass_global_window_failure_budget() {
+    assert_eq!(MAX_WINDOW_FAILURES, 3);
+    let host = HostHarness::spawn(ApprovalMode::All).await;
+    let info = host.open_window();
+    let wrong = if info.pin == "000000" { "111111" } else { "000000" };
+
+    // Three failures from three distinct EndpointIds exhaust the window budget.
+    for attempt in 0..MAX_WINDOW_FAILURES {
+        let attacker = spawn_client().await;
+        assert_ne!(attacker.id(), info.payload.host_id().unwrap());
+        let err = tokio::time::timeout(TEST_TIMEOUT, try_pair_pin(&attacker, &host.ep, wrong))
+            .await
+            .expect("timeout")
+            .expect_err("wrong PIN rejected");
+        assert!(
+            format!("{err}").contains("authentication failed"),
+            "attempt {attempt} unexpected error: {err}"
+        );
+        attacker.close().await;
+    }
+    assert!(host.acl.read().unwrap().is_empty());
+    assert_eq!(host.approvals_seen, 0);
+
+    // A fourth fresh EndpointId with the current pin is rejected at the window
+    // level (global budget), even though its per-peer counter is untouched.
+    let attacker4 = spawn_client().await;
+    let current_pin = host
+        .pairing
+        .current_window_info()
+        .expect("window still open")
+        .pin;
+    let err = tokio::time::timeout(TEST_TIMEOUT, try_pair_pin(&attacker4, &host.ep, &current_pin))
+        .await
+        .expect("timeout")
+        .expect_err("window-level lockout must reject");
+    assert!(
+        format!("{err}").contains("locked"),
+        "unexpected window lock error: {err}"
+    );
+    assert_eq!(host.approvals_seen, 0);
+    assert!(host.acl.read().unwrap().is_empty());
+
+    attacker4.close().await;
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn client_waits_for_host_approval_beyond_handshake_timeout() {
+    let approval_delay = Duration::from_millis(3_600);
+    assert!(approval_delay > Duration::from_secs(3));
+    assert!(approval_delay < APPROVAL_TIMEOUT);
+    let mut host = HostHarness::spawn(ApprovalMode::Delayed(
+        approval_delay,
+        PeerPermissions::VIEW_SCREEN,
+    ))
+    .await;
+    let client = spawn_client().await;
+    let info = host.open_window();
+
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, try_pair_pin(&client, &host.ep, &info.pin))
+        .await
+        .expect("pair timeout")
+        .expect("slow human approval must succeed on client");
+    assert!(
+        started.elapsed() >= Duration::from_millis(3_500),
+        "approval delay was not exercised: {:?}",
+        started.elapsed()
+    );
+    let approval = host.next_approval().await;
+    assert_eq!(approval.sas, outcome.sas);
+    let acl = host.acl.read().unwrap();
+    let paired = acl.get(&client.id()).expect("host persisted peer");
+    assert_eq!(paired.permissions, PeerPermissions::VIEW_SCREEN);
+    drop(acl);
+    assert_eq!(outcome.peer.endpoint_id, peer_key(&host.ep.id()));
+
+    host.shutdown().await;
+    client.close().await;
+}
+
+#[tokio::test]
+async fn sas_callback_fires_before_host_approval_and_matches_host_dialog() {
+    let mut host = HostHarness::spawn(ApprovalMode::Manual).await;
+    let client = spawn_client().await;
+    let info = host.open_window();
+    let conn = dial_pair(&client, &host.ep).await.expect("dial pair");
+    let client_id = client.id();
+    let pin = info.pin.clone();
+    let (sas_tx, sas_rx) = tokio::sync::oneshot::channel();
+    let pair_task = tokio::spawn(async move {
+        pair_with_pin(
+            &conn,
+            client_id,
+            "TestPhone",
+            OsKind::Android,
+            &pin,
+            move |sas| {
+                let _ = sas_tx.send(sas);
+            },
+        )
+        .await
+    });
+
+    // Client UI gets the SAS while the host approval prompt is still pending.
+    let sas = tokio::time::timeout(TEST_TIMEOUT, sas_rx)
+        .await
+        .expect("SAS callback timeout")
+        .expect("SAS callback channel");
+    let approval = host.next_manual_approval().await;
+    assert_eq!(approval.request.sas, sas);
+    assert!(
+        !approval.respond.is_closed(),
+        "host must still be waiting for approval when client got SAS"
+    );
+    approval.respond.send(Some(PeerPermissions::ALL)).unwrap();
+
+    let outcome = tokio::time::timeout(TEST_TIMEOUT, pair_task)
+        .await
+        .expect("pair task timeout")
+        .expect("pair task join")
+        .expect("pair succeeds");
+    assert_eq!(outcome.sas, sas);
+    assert!(host.acl.read().unwrap().contains(&client_id));
+
+    host.shutdown().await;
+    client.close().await;
+}
+
+#[tokio::test]
+async fn revocation_during_handshake_rejects_without_surfacing_session() {
+    let mut host = HostHarness::spawn(ApprovalMode::All).await;
+    let client = spawn_client().await;
+    let info = host.open_window();
+    tokio::time::timeout(TEST_TIMEOUT, try_pair_pin(&client, &host.ep, &info.pin))
+        .await
+        .expect("timeout")
+        .expect("pair");
+    let _ = host.next_approval().await;
+
+    let conn = client
+        .connect_with_hints(
+            host.ep.id(),
+            None,
+            &dial_hints(host.ep.endpoint()),
+            ALPN_SESSION,
+        )
+        .await
+        .expect("dial session");
+
+    // Open the control stream with a partial Hello frame: this makes the stream
+    // visible to the host (so it sends its Hello and enters the handshake wait)
+    // while keeping the host handshake incomplete.
+    let (mut send, mut recv) = conn.open_bi().await.expect("open bi");
+    let hello_frame = encode_control(&ControlMsg::Hello {
+        proto_version: 1,
+        device_name: "RaceClient".to_string(),
+        os_kind: OsKind::Android,
+        capabilities: HostCapabilities::INPUT_HOST,
+    })
+    .unwrap();
+    send.write_all(&hello_frame[..2]).await.unwrap();
+
+    // Read the host Hello off the raw control stream.
+    let mut len_buf = [0u8; 4];
+    tokio::time::timeout(TEST_TIMEOUT, recv.read_exact(&mut len_buf))
+        .await
+        .expect("host hello timeout")
+        .expect("host hello length");
+    let len = u32::from_le_bytes(len_buf) as usize;
+    let mut frame = vec![0u8; 4 + len];
+    frame[..4].copy_from_slice(&len_buf);
+    tokio::time::timeout(TEST_TIMEOUT, recv.read_exact(&mut frame[4..]))
+        .await
+        .expect("host hello body timeout")
+        .expect("host hello body");
+    let host_hello = decode_control(&frame).expect("decode host hello");
+    assert!(matches!(host_hello, ControlMsg::Hello { .. }));
+
+    // Revoke while the handshake is in flight (connection not yet registered).
+    assert!(host.server.revoke_peer(&client.id()).unwrap());
+    assert!(!host.acl.read().unwrap().contains(&client.id()));
+    assert_eq!(host.server.active_connection_count(&client.id()), 0);
+
+    // Complete the Hello: server must re-check ACL, reject, and not surface a session.
+    let _ = send.write_all(&hello_frame[2..]).await;
+    let closed = tokio::time::timeout(TEST_TIMEOUT, conn.closed()).await;
+    assert!(
+        closed.is_ok(),
+        "revoked handshake connection must be closed by host"
+    );
+    let reason = format!("{:?}", conn.close_reason());
+    assert!(
+        reason.contains("peer revoked"),
+        "expected CLOSE_REVOKED, got {reason}"
+    );
+    assert!(
+        host.accepted_rx.try_recv().is_err(),
+        "revoked peer must not surface an AcceptedSession"
+    );
+    assert_eq!(host.server.active_connection_count(&client.id()), 0);
+
+    host.shutdown().await;
+    client.close().await;
+}
+
+#[tokio::test]
+async fn active_connection_registry_prunes_after_normal_disconnect() {
+    let mut host = HostHarness::spawn(ApprovalMode::All).await;
+    let client = spawn_client().await;
+    let info = host.open_window();
+    tokio::time::timeout(TEST_TIMEOUT, try_pair_pin(&client, &host.ep, &info.pin))
+        .await
+        .expect("timeout")
+        .expect("pair");
+    let _ = host.next_approval().await;
+
+    let (client_io, accepted) = connect_paired_session(&client, &mut host, "TestPhone").await;
+    assert_eq!(host.server.active_connection_count(&client.id()), 1);
+
+    // Normal client-initiated close (not revocation): registry must prune it.
+    client_io.close(0, "normal-disconnect");
+    let pruned = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if host.server.active_connection_count(&client.id()) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        pruned.is_ok(),
+        "closed Connection leaked in active registry"
+    );
+    drop(accepted);
+
+    host.shutdown().await;
+    client.close().await;
+}
+
+#[derive(Clone, Debug)]
+struct CaptureConn {
+    tx: mpsc::UnboundedSender<Connection>,
+}
+
+impl ProtocolHandler for CaptureConn {
+    async fn accept(&self, conn: Connection) -> Result<(), AcceptError> {
+        let _ = self.tx.send(conn.clone());
+        let _ = conn.closed().await;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn split_session_io_full_duplex_and_cancel_safe_control_framing() {
+    let host_ep = RustmoteEndpoint::bind(TransportConfig::lan_only(None))
+        .await
+        .expect("host bind");
+    let client_ep = spawn_client().await;
+    let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+    let router = Router::builder(host_ep.endpoint().clone())
+        .accept(&b"rustmote/test/1"[..], CaptureConn { tx: conn_tx })
+        .spawn();
+
+    let client_conn = client_ep
+        .connect_with_hints(
+            host_ep.id(),
+            None,
+            &dial_hints(host_ep.endpoint()),
+            b"rustmote/test/1",
+        )
+        .await
+        .expect("dial test alpn");
+    let host_conn = tokio::time::timeout(TEST_TIMEOUT, conn_rx.recv())
+        .await
+        .expect("accept timeout")
+        .expect("capture channel");
+    let frame1 = encode_control(&ControlMsg::Heartbeat { ts_us: 7 }).unwrap();
+    let (mut c_send, c_recv) = client_conn.open_bi().await.expect("open bi");
+    // QUIC makes a locally opened bidirectional stream visible to the peer
+    // once data is written; send a complete prelude frame (consumed by the
+    // host before the full-duplex phase) to trigger `accept_bi`.
+    let prelude = encode_control(&ControlMsg::Heartbeat { ts_us: 555 }).unwrap();
+    c_send.write_all(&prelude).await.unwrap();
+    let (mut h_send, h_recv) = tokio::time::timeout(TEST_TIMEOUT, host_conn.accept_bi())
+        .await
+        .expect("accept bi timeout")
+        .expect("accept bi");
+
+    let (mut c_tx, mut c_rx, c_dgrams) =
+        SessionIo::from_streams(client_conn.clone(), c_send, c_recv).into_split();
+
+    // 1. Cancel while only half of the length prefix has arrived from the host.
+    h_send.write_all(&frame1[..2]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let cancelled = tokio::time::timeout(Duration::from_millis(100), c_rx.recv_control()).await;
+    assert!(cancelled.is_err(), "partial length prefix must not yield a frame");
+    h_send.write_all(&frame1[2..]).await.unwrap();
+    let msg = tokio::time::timeout(TEST_TIMEOUT, c_rx.recv_control())
+        .await
+        .expect("recv timeout")
+        .expect("frame after length-prefix cancel");
+    assert_eq!(msg, ControlMsg::Heartbeat { ts_us: 7 });
+
+    // 2. Cancel while only part of the payload has arrived.
+    let frame2 = encode_control(&ControlMsg::ClipboardText {
+        seq: 9,
+        utf8: "xin chào".to_string(),
+    })
+    .unwrap();
+    let half = frame2.len() / 2;
+    h_send.write_all(&frame2[..half]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let cancelled = tokio::time::timeout(Duration::from_millis(100), c_rx.recv_control()).await;
+    assert!(cancelled.is_err(), "partial payload must not yield a frame");
+    h_send.write_all(&frame2[half..]).await.unwrap();
+    let msg = tokio::time::timeout(TEST_TIMEOUT, c_rx.recv_control())
+        .await
+        .expect("recv timeout")
+        .expect("frame after payload cancel");
+    assert_eq!(
+        msg,
+        ControlMsg::ClipboardText {
+            seq: 9,
+            utf8: "xin chào".to_string()
+        }
+    );
+
+    // 3. Zero-length control frame reports Malformed (not FrameTooLarge(0)).
+    h_send.write_all(&[0, 0, 0, 0]).await.unwrap();
+    let err = tokio::time::timeout(TEST_TIMEOUT, c_rx.recv_control())
+        .await
+        .expect("recv timeout")
+        .expect_err("zero-length frame must fail");
+    assert!(
+        matches!(err, TransportError::Proto(ProtoError::Malformed(_))),
+        "unexpected error: {err}"
+    );
+
+    // 4. Full duplex: send and receive controls + datagrams concurrently using
+    // the independent split halves.
+    let host_task = tokio::spawn(async move {
+        let (mut h_tx, mut h_rx, h_dgrams) =
+            SessionIo::from_streams(host_conn.clone(), h_send, h_recv).into_split();
+        let prelude_msg = tokio::time::timeout(TEST_TIMEOUT, h_rx.recv_control())
+            .await
+            .expect("prelude recv timeout")
+            .expect("prelude recv");
+        assert_eq!(prelude_msg, ControlMsg::Heartbeat { ts_us: 555 });
+        for i in 0..10u64 {
+            h_tx.send_control(&ControlMsg::Heartbeat { ts_us: 100 + i })
+                .await
+                .expect("host send");
+        }
+        for i in 0..10u64 {
+            let msg = tokio::time::timeout(TEST_TIMEOUT, h_rx.recv_control())
+                .await
+                .expect("host recv timeout")
+                .expect("host recv");
+            assert_eq!(msg, ControlMsg::Heartbeat { ts_us: i });
+        }
+        let dg = tokio::time::timeout(TEST_TIMEOUT, h_dgrams.recv_datagram())
+            .await
+            .expect("host datagram timeout")
+            .expect("host datagram");
+        assert_eq!(dg.header.frame_id, 9);
+    });
+    let send_task = tokio::spawn(async move {
+        for i in 0..10u64 {
+            c_tx.send_control(&ControlMsg::Heartbeat { ts_us: i })
+                .await
+                .expect("client send");
+        }
+        c_tx
+    });
+    for i in 0..10u64 {
+        let msg = tokio::time::timeout(TEST_TIMEOUT, c_rx.recv_control())
+            .await
+            .expect("client recv timeout")
+            .expect("client recv");
+        assert_eq!(msg, ControlMsg::Heartbeat { ts_us: 100 + i });
+    }
+    assert!(c_dgrams.max_datagram_size().is_some());
+    let header = DatagramHeader {
+        kind: DatagramKind::CursorPos,
+        monitor_id: 0,
+        flags: DatagramFlags::EMPTY,
+        stream_gen: 0,
+        frame_id: 9,
+        chunk_idx: 0,
+        chunk_count: 1,
+        capture_ts_us: 0,
+    };
+    c_dgrams
+        .try_send_datagram(&header, &[0u8; 8])
+        .expect("send datagram via split half");
+    let _c_tx = send_task.await.expect("send task");
+    host_task.await.expect("host task");
+
+    let _ = router.shutdown().await;
+    host_ep.close().await;
+    client_ep.close().await;
 }
