@@ -7,14 +7,22 @@
 #![cfg(windows)]
 
 pub mod capture;
+pub mod clipboard;
 pub mod cursor;
 pub mod encode;
 pub mod error;
 pub mod gpu;
+pub mod input;
 pub mod monitors;
 pub mod pipeline;
 
 pub use capture::{CaptureBackendKind, CaptureError, CapturedFrame, FrameSource, PointerUpdate};
+pub use clipboard::{ClipboardSync, ClipboardWatcher, EchoGuard, hash_clipboard_text};
+pub use input::coords::{PointerTarget, VirtualDesktop, map_normalized_point};
+pub use input::scancode::{PressedKeyGuard, Scancode, hid_to_scancode};
+pub use input::{
+    InputController, InputMode, InputSink, RUSTMOTE_INJECT_TAG, WindowsInputSink,
+};
 pub use cursor::{CursorDatagram, CursorShape, CursorTracker};
 pub use encode::{
     EncodedAccessUnit, EncoderKind, EncoderSettings, MfH264Encoder, SwH264Encoder,

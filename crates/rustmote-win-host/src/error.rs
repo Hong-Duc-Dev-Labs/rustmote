@@ -18,6 +18,12 @@ pub enum HostError {
     Pipeline(String),
     #[error("core error: {0}")]
     Core(#[from] CoreError),
+    #[error("input error: {0}")]
+    Input(String),
+    #[error("permission denied: {0}")]
+    PermissionDenied(&'static str),
+    #[error("clipboard error: {0}")]
+    Clipboard(String),
     #[error("media error: {0}")]
     Media(#[from] rustmote_media::MediaError),
     #[error("transport error: {0}")]
