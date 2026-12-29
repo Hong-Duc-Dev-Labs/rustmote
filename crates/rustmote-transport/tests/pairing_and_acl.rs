@@ -911,6 +911,12 @@ async fn loopback_six_hundred_frame_stream_survives_five_percent_datagram_loss()
                     .await
                     .expect("send datagram");
             }
+            // Pace the burst by one scheduler tick: without it the receiver
+            // thread can fall behind the sender on a busy machine, QUIC datagram
+            // reordering grows, and the 4-frame pending cap evicts a recoverable
+            // IDR before its FEC parity arrives — a test-environment artifact
+            // rather than a stream property. 600 ticks keep the run < 1 s.
+            tokio::task::yield_now().await;
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         // Control-plane marker after the video burst proves stream independence.

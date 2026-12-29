@@ -418,6 +418,11 @@ async fn video_audio_and_100mib_file_all_share_one_connection() {
     let received = blake3::hash(&fs::read(&saved).unwrap());
     assert_eq!(expected, received, "BLAKE3 mismatch on the received file");
 
+    // Read the negotiated audio flags before stopping the drain task: aborting
+    // it drops the DatagramPump it owns, which marks the audio session closed
+    // and clears every flag (a race that made this assertion flaky).
+    let viewer_flags = viewer_audio_pump.flags();
+    let host_flags = soak.host.pump.audio.flags();
     viewer_drain.abort();
     host_drain.abort();
     let mut samples = latencies.lock().unwrap().clone();
@@ -437,10 +442,8 @@ async fn video_audio_and_100mib_file_all_share_one_connection() {
         captured_mic.load(Ordering::Relaxed) >= 30,
         "viewer never encoded microphone frames"
     );
-    let host_flags = soak.host.pump.audio.flags();
     assert_ne!(host_flags & session_audio::REMOTE_MIC, 0, "host lost remote mic");
     assert_ne!(host_flags & session_audio::PLAYBACK, 0, "host lost playback");
-    let viewer_flags = viewer_audio_pump.flags();
     assert_ne!(viewer_flags & session_audio::MICROPHONE, 0, "viewer mic disabled");
     assert_ne!(viewer_flags & session_audio::PLAY_SYSTEM, 0, "viewer lost system playback");
     // Loopback QUIC latency: keep the v1 budget (p50 8.34 ms / p95 13.20 ms).
