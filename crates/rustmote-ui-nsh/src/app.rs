@@ -17,10 +17,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use iroh::endpoint::{Connection, VarInt};
 use iroh::protocol::Router;
-use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
+use iroh::{EndpointId, SecretKey, TransportAddr};
 use rustmote_core::{
     DisplayOrientation, DisplayPositionHint, DisplayTopology, FrameMeta, FrameRotation,
-    InputEvent as CoreInputEvent, MonitorId, PeerPermissions, VirtualDisplayBackend,
+    InputEvent as CoreInputEvent, MonitorId, PeerPermissions, SessionRole, VirtualDisplayBackend,
     VirtualDisplayGovernor, VirtualDisplaySpec,
 };
 use rustmote_media::{DecodeConfig, FrameReassembler, ReassemblerConfig, WinH264Decoder};
@@ -31,8 +31,13 @@ use rustmote_transport::pairing::APPROVAL_TIMEOUT;
 use rustmote_transport::{
     ALPN_PAIR, ALPN_SESSION, AcceptedSession, AclStore, PairApprovalRequest, PairModeKind,
     PairedPeer, PairingHost, RustmoteEndpoint, SessionDatagrams, SessionIo, SessionServer,
-    TransportConfig, TransportError, load_or_create_device_secret, pair_with_pin, pair_with_qr,
+    RelayConfig, SessionConsentRequest, SessionPermissionGuard, TransportConfig, TransportError, load_or_create_device_secret, pair_with_pin, pair_with_qr,
 };
+use rustmote_transport::file_transfer::{
+    DirectorySink, FileSession, ReceivePolicy, TransferHub, TransferInfo,
+};
+use rustmote_transport::session_audio::{self, DatagramPump, SessionAudio};
+use rustmote_win_host::audio::WindowsAudio;
 use rustmote_win_host::{
     ClipboardSync, DatagramSink, DpapiSecretStore, HostError, InputMode, LayoutPreference,
     LayoutStore, PipelineConfig, PipelineManager, StreamSelection, SudoVdaBackend,
@@ -67,6 +72,23 @@ pub struct PeerUi {
     pub permissions: u8,
     pub online: bool,
     pub last_seen_us: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioUi {
+    pub id: u64,
+    pub host: bool,
+    pub peer: String,
+    pub mic: bool,
+    pub speaker: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionPrompt {
+    pub id: u64,
+    pub device_name: String,
+    pub endpoint_id: String,
+    pub seconds_left: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +176,11 @@ pub struct AppSnapshot {
     pub host_status: String,
     pub pairing: Option<PairingUi>,
     pub pending_approvals: Vec<PendingApprovalUi>,
+    pub session_prompt: Option<SessionPrompt>,
+    pub audio: Vec<AudioUi>,
+    pub transfers: Vec<TransferInfo>,
+    pub transfer_sessions: Vec<FileSession>,
+    pub relay_status: String,
     pub peers: Vec<PeerUi>,
     pub viewer: ViewerUi,
     pub logs: Vec<String>,
@@ -390,6 +417,14 @@ enum DecodeJob {
 pub struct DesktopController {
     runtime: tokio::runtime::Runtime,
     secret: SecretKey,
+    store: Arc<DpapiSecretStore>,
+    relay: Mutex<RelayConfig>,
+    relay_status: Mutex<String>,
+    rebinding: AtomicBool,
+    session_requests: Mutex<BTreeMap<u64, SessionConsentRequest>>,
+    audio: Mutex<Vec<std::sync::Weak<SessionAudio>>>,
+    transfers: TransferHub,
+    transfer_seq: AtomicU64,
     acl: Arc<RwLock<AclStore>>,
     endpoint: tokio::sync::Mutex<Option<Arc<RustmoteEndpoint>>>,
     state: Mutex<UiState>,
@@ -547,6 +582,7 @@ impl DesktopController {
             .map_err(|err| format!("load device secret: {err}"))?;
         let acl = AclStore::with_secret_store(store.clone(), ACL_SECRET_NAME)
             .map_err(|err| format!("load ACL: {err}"))?;
+        let relay = RelayConfig::load(store.as_ref()).map_err(|e| format!("load relay: {e}"))?;
         let endpoint_id = secret.public().to_string();
         let data_dir = default_data_dir().unwrap_or_else(|| std::env::temp_dir().join("Rustmote"));
         let layout = Arc::new(LayoutStore::new(&data_dir));
@@ -574,6 +610,14 @@ impl DesktopController {
         Ok(Arc::new(Self {
             runtime,
             secret,
+            store,
+            relay_status: Mutex::new(relay_label(&relay)),
+            relay: Mutex::new(relay),
+            rebinding: AtomicBool::new(false),
+            session_requests: Mutex::new(BTreeMap::new()),
+            audio: Mutex::new(Vec::new()),
+            transfers: TransferHub::new(Arc::new(DirectorySink::new(download_dir()))),
+            transfer_seq: AtomicU64::new(1),
             acl: Arc::new(RwLock::new(acl)),
             endpoint: tokio::sync::Mutex::new(None),
             state: Mutex::new(state),
@@ -642,6 +686,17 @@ impl DesktopController {
             .iter()
             .map(|pending| pending.ui.clone())
             .collect();
+        let session_prompt = {
+            let mut requests = self.session_requests.lock().unwrap_or_else(|p| p.into_inner());
+            let now = Instant::now();
+            requests.retain(|_, req| req.expires_at > now && !req.respond.is_closed());
+            requests.first_key_value().map(|(&id, req)| SessionPrompt {
+                id,
+                device_name: req.peer.display_name.clone(),
+                endpoint_id: req.peer.peer_id().map(|id| id.to_string()).unwrap_or_default(),
+                seconds_left: req.expires_at.saturating_duration_since(now).as_secs() + 1,
+            })
+        };
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut viewer = state.viewer.clone();
         viewer.open_monitor_windows = self.registry.monitor_ids();
@@ -684,6 +739,11 @@ impl DesktopController {
             host_status: state.host_status.clone(),
             pairing: state.pairing.clone(),
             pending_approvals,
+            session_prompt,
+            audio: self.audio_snapshot(),
+            transfers: self.transfers.transfers(),
+            transfer_sessions: self.transfers.sessions(),
+            relay_status: self.relay_status.lock().unwrap_or_else(|p| p.into_inner()).clone(),
             peers,
             viewer,
             logs: state.logs.clone(),
@@ -779,12 +839,14 @@ impl DesktopController {
 
     async fn ensure_endpoint_async(&self) -> Result<Arc<RustmoteEndpoint>, TransportError> {
         let mut guard = self.endpoint.lock().await;
-        if let Some(endpoint) = guard.as_ref() {
+        if let Some(endpoint) = guard.as_ref().filter(|ep| !ep.endpoint().is_closed()) {
             return Ok(endpoint.clone());
         }
+        let relay = self.relay.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let endpoint = Arc::new(
             RustmoteEndpoint::bind(TransportConfig {
                 secret_key: Some(self.secret.clone()),
+                relay,
                 ..Default::default()
             })
             .await?,
@@ -799,9 +861,161 @@ impl DesktopController {
             .map_err(|err| format!("bind endpoint: {err}"))
     }
 
+    fn attach_audio(&self, audio: &Arc<SessionAudio>) -> WindowsAudio {
+        let mut sessions = self.audio.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.retain(|slot| slot.strong_count() > 0);
+        sessions.push(Arc::downgrade(audio));
+        WindowsAudio::start(audio)
+    }
+
+    fn audio_snapshot(&self) -> Vec<AudioUi> {
+        self.audio.lock().unwrap_or_else(|p| p.into_inner()).iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .filter_map(|audio| {
+                let flags = audio.flags();
+                (flags & session_audio::AVAILABLE != 0).then(|| AudioUi {
+                    id: audio.id(),
+                    host: audio.is_host(),
+                    peer: audio.peer_id().to_string(),
+                    mic: flags & session_audio::MICROPHONE != 0,
+                    speaker: flags & session_audio::SPEAKER != 0,
+                })
+            }).collect()
+    }
+
+    pub fn toggle_audio(&self, id: u64, microphone: bool) {
+        let session = self.audio.lock().unwrap_or_else(|p| p.into_inner()).iter()
+            .filter_map(std::sync::Weak::upgrade).find(|audio| audio.id() == id);
+        if let Some(audio) = session {
+            let flags = audio.flags();
+            if microphone {
+                audio.set_mic(flags & session_audio::MICROPHONE == 0);
+            } else {
+                audio.set_speaker(flags & session_audio::SPEAKER == 0);
+            }
+        }
+    }
+
+    pub fn relay_setting(&self) -> String {
+        self.relay.lock().unwrap_or_else(|p| p.into_inner()).setting()
+    }
+
+    fn next_transfer_session(&self) -> u64 {
+        self.transfer_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Primary viewer session allowed to send files right now (secondary
+    /// monitor windows never register a transfer session).
+    #[must_use]
+    pub fn viewer_transfer_session(&self) -> Option<u64> {
+        self.transfers
+            .sessions()
+            .into_iter()
+            .find(|session| !session.host)
+            .map(|session| session.id)
+    }
+
+    /// Host-side session streaming to one peer, if that peer is connected.
+    #[must_use]
+    pub fn host_transfer_session(&self, peer: &str) -> Option<u64> {
+        self.transfers
+            .sessions()
+            .into_iter()
+            .find(|session| session.host && session.peer == peer)
+            .map(|session| session.id)
+    }
+
+    pub fn send_file(&self, session: u64, path: &std::path::Path) -> Result<u64, String> {
+        self.transfers
+            .send_path(session, path)
+            .map_err(|err| err.to_string())
+    }
+
+    pub fn answer_transfer(&self, id: u64, accept: bool) {
+        self.transfers.decide(id, accept);
+    }
+
+    pub fn cancel_transfer(&self, id: u64) {
+        self.transfers.cancel(id);
+    }
+
+    /// Files dropped on the window go to the peer of the live viewer session.
+    fn send_dropped_files(&self) {
+        let dropped = self.bridge.take_dropped_files();
+        if dropped.is_empty() {
+            return;
+        }
+        let Some(session) = self.viewer_transfer_session() else {
+            self.log("Drag and drop needs an active session".to_string());
+            return;
+        };
+        for path in dropped {
+            match self.send_file(session, &path) {
+                Ok(_) => self.log(format!("Offering {}", path.display())),
+                Err(err) => self.log(format!("Cannot send {}: {err}", path.display())),
+            }
+        }
+    }
+
+    pub fn apply_relay(self: &Arc<Self>, setting: &str) {
+        if self.rebinding.swap(true, Ordering::AcqRel) { return; }
+        let controller = self.clone();
+        let setting_copy = setting.to_owned();
+        *self.relay_status.lock().unwrap_or_else(|p| p.into_inner()) = "Switching relay…".into();
+        self.runtime.spawn_blocking(move || {
+            let result = RelayConfig::from_setting(setting_copy.as_str())
+                .map_err(|e| e.to_string())
+                .and_then(|relay| {
+                    let label = relay_label(&relay);
+                    controller.rebind_endpoint(relay)?;
+                    Ok(label)
+                });
+            let status = result.unwrap_or_else(|err| format!("Relay error · {err}"));
+            controller.log(status.clone());
+            *controller.relay_status.lock().unwrap_or_else(|p| p.into_inner()) = status;
+            controller.rebinding.store(false, Ordering::Release);
+        });
+    }
+
+    /// Called only on the blocking pool. The endpoint lock serializes dials
+    /// with shutdown, so a new router cannot inherit the previous identity binding.
+    fn rebind_endpoint(self: &Arc<Self>, relay: RelayConfig) -> Result<(), String> {
+        relay.save(self.store.as_ref()).map_err(|e| e.to_string())?;
+        self.disconnect_viewer();
+        let router = self.take_host();
+        let restart = router.is_some();
+        self.runtime.block_on(async {
+            let mut slot = self.endpoint.lock().await;
+            if let Some(router) = router {
+                let _ = router.shutdown().await;
+            }
+            if let Some(old) = slot.take() {
+                old.endpoint().close().await;
+            }
+            *self.relay.lock().unwrap_or_else(|p| p.into_inner()) = relay;
+        });
+        let endpoint = self.ensure_endpoint()?;
+        if restart { self.start_host_on(endpoint)?; }
+        Ok(())
+    }
+
+    pub fn answer_session(&self, id: u64, allow: bool) {
+        let pending = self.session_requests.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        if let Some(request) = pending {
+            let _ = request.respond.send(allow && Instant::now() < request.expires_at);
+        }
+    }
+
     // -- Host mode ---------------------------------------------------------
 
     pub fn start_host(self: &Arc<Self>) -> Result<(), String> {
+        if self.rebinding.load(Ordering::Acquire) {
+            return Err("Relay switch in progress".into());
+        }
+        self.start_host_on(self.ensure_endpoint()?)
+    }
+
+    fn start_host_on(self: &Arc<Self>, endpoint: Arc<RustmoteEndpoint>) -> Result<(), String> {
         if self
             .host
             .lock()
@@ -810,7 +1024,6 @@ impl DesktopController {
         {
             return Ok(());
         }
-        let endpoint = self.ensure_endpoint()?;
         let provider =
             Arc::new(WinMonitorProvider::new().map_err(|err| format!("monitor provider: {err}"))?);
         let pipelines = Arc::new(
@@ -843,7 +1056,8 @@ impl DesktopController {
         let mut capabilities = HostCapabilities::SCREEN_HOST
             .union(HostCapabilities::INPUT_HOST)
             .union(HostCapabilities::UNICODE_IME)
-            .union(HostCapabilities::RAW_SCANCODE);
+            .union(HostCapabilities::RAW_SCANCODE)
+            .union(HostCapabilities::PRIMARY);
         if vdd_driver.is_ready() {
             capabilities.insert(HostCapabilities::VIRTUAL_DISPLAY);
         }
@@ -853,7 +1067,18 @@ impl DesktopController {
             capabilities,
             self.acl.clone(),
         );
-        let server = Arc::new(server);
+        let (consent_tx, mut consent_rx) = mpsc::channel(8);
+        let server = Arc::new(server.with_consent(consent_tx));
+        let controller = self.clone();
+        let consent_task = self.runtime.spawn(async move {
+            while let Some(request) = consent_rx.recv().await {
+                let mut pending = controller.session_requests.lock().unwrap_or_else(|p| p.into_inner());
+                pending.retain(|_, r| !r.respond.is_closed());
+                if pending.len() < 8 && !request.respond.is_closed() {
+                    pending.insert(controller.next_request_id(), request);
+                }
+            }
+        });
         let router = {
             let _enter = self.runtime.enter();
             Arc::new(
@@ -929,7 +1154,7 @@ impl DesktopController {
         host.tasks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .extend([approvals_task, sessions_task, window_task]);
+            .extend([approvals_task, sessions_task, window_task, consent_task]);
         *self.host.lock().unwrap_or_else(|p| p.into_inner()) = Some(host);
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -941,10 +1166,15 @@ impl DesktopController {
     }
 
     pub fn stop_host(&self) {
-        let host = self.host.lock().unwrap_or_else(|p| p.into_inner()).take();
-        let Some(host) = host else {
-            return;
-        };
+        if let Some(router) = self.take_host() {
+            // Router::shutdown also closes its endpoint, so remove it first.
+            self.runtime.block_on(self.endpoint.lock()).take();
+            self.runtime.spawn(async move { let _ = router.shutdown().await; });
+        }
+    }
+
+    fn take_host(&self) -> Option<Arc<Router>> {
+        let host = self.host.lock().unwrap_or_else(|p| p.into_inner()).take()?;
         host.pairing.close_window();
         {
             let acl = self.acl.read().unwrap_or_else(|p| p.into_inner());
@@ -963,10 +1193,7 @@ impl DesktopController {
         }
         host.vdd.shutdown();
         host.pipelines.shutdown();
-        let router = host.router.clone();
-        self.runtime.spawn(async move {
-            let _ = router.shutdown().await;
-        });
+        self.session_requests.lock().unwrap_or_else(|p| p.into_inner()).clear();
         self.approvals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -983,6 +1210,7 @@ impl DesktopController {
             state.host_status = "Host stopped".to_string();
             state.log("Host mode stopped; active sessions closed");
         }
+        Some(host.router)
     }
 
     pub fn toggle_host(self: &Arc<Self>) {
@@ -1115,6 +1343,10 @@ impl DesktopController {
                 .revoke(&id)
                 .map_err(|err| err.to_string())?;
         }
+        let outgoing = self.state.lock().unwrap_or_else(|p| p.into_inner()).viewer.peer_id.clone();
+        if outgoing == id.to_string() {
+            self.disconnect_viewer();
+        }
         self.log(format!("Revoked {}", short_id(endpoint_id)));
         Ok(())
     }
@@ -1183,7 +1415,7 @@ impl DesktopController {
                     DIAL_TIMEOUT,
                     endpoint
                         .endpoint()
-                        .connect(EndpointAddr::new(host_id), ALPN_PAIR),
+                        .connect(endpoint.peer_addr(host_id, None, &[]), ALPN_PAIR),
                 ) => result,
             };
             let conn = match dial {
@@ -1254,9 +1486,8 @@ impl DesktopController {
         let host_id = payload
             .host_id()
             .map_err(|err| format!("invalid QR host id: {err}"))?;
-        let addr = payload
-            .to_endpoint_addr()
-            .map_err(|err| format!("invalid QR address: {err}"))?;
+        let direct = payload.direct_addrs().map_err(|e| e.to_string())?;
+        let relay_hint = payload.relay().map_err(|e| e.to_string())?;
         self.abort_viewer();
         self.begin_viewer_teardown_state(Some(host_id.to_string()));
         let (generation, mut cancel_rx) = self.new_viewer_attempt();
@@ -1285,7 +1516,7 @@ impl DesktopController {
                 _ = wait_viewer_cancel(&mut cancel_rx) => return,
                 result = tokio::time::timeout(
                     DIAL_TIMEOUT,
-                    endpoint.endpoint().connect(addr, ALPN_PAIR),
+                    endpoint.endpoint().connect(endpoint.peer_addr(host_id, relay_hint, &direct), ALPN_PAIR),
                 ) => result,
             };
             let conn = match dial {
@@ -1986,6 +2217,7 @@ impl DesktopController {
 
     /// Periodic UI-side work: refresh FPS/bitrate and pointer capture geometry.
     pub fn tick(&self) {
+        self.send_dropped_files();
         let connected = self
             .state
             .lock()
@@ -2054,7 +2286,7 @@ impl DesktopController {
                 DIAL_TIMEOUT,
                 endpoint
                     .endpoint()
-                    .connect(EndpointAddr::new(peer_id), ALPN_SESSION),
+                    .connect(endpoint.peer_addr(peer_id, None, &[]), ALPN_SESSION),
             ) => result,
         };
         let conn = match dial {
@@ -2091,7 +2323,7 @@ impl DesktopController {
             proto_version: PROTO_VERSION,
             device_name: DEFAULT_DEVICE_NAME.to_string(),
             os_kind: OsKind::Windows,
-            capabilities: HostCapabilities::empty(),
+            capabilities: HostCapabilities::PRIMARY,
         };
         if let Err(err) = io.send_control(&hello).await {
             self.viewer_failed_if_current(generation, format!("send hello: {err}"));
@@ -2140,6 +2372,19 @@ impl DesktopController {
 
         let (mut tx, mut rx, dgrams) = io.into_split();
         let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMsg>();
+        let guard = SessionPermissionGuard::for_peer(self.acl.clone(), peer_id);
+        // Only this primary viewer accepts auxiliary file streams; monitor
+        // windows below register a capped session that rejects every stream.
+        let _transfer = self.transfers.attach(
+            self.next_transfer_session(),
+            conn.clone(),
+            guard.clone(),
+            capabilities,
+            ReceivePolicy::Viewer,
+        );
+        let mut pump = DatagramPump::start(SessionRole::Viewer, capabilities, guard,
+            dgrams.clone(), control_tx.clone());
+        let _devices = self.attach_audio(&pump.audio);
         let raw_scancode = self
             .router
             .lock()
@@ -2340,6 +2585,7 @@ impl DesktopController {
                     match ctrl {
                         Ok(msg) => {
                             last_rx = Instant::now();
+                            if pump.audio.handle_control(&msg) { continue; }
                             let reply = self.handle_viewer_control(
                                 &route,
                                 is_main,
@@ -2357,11 +2603,8 @@ impl DesktopController {
                         Err(_) => break,
                     }
                 }
-                dg = dgrams.recv_datagram() => {
-                    let datagram = match dg {
-                        Ok(datagram) => datagram,
-                        Err(_) => break,
-                    };
+                dg = pump.recv() => {
+                    let Some(datagram) = dg else { break };
                     last_rx = Instant::now();
                     let header = datagram.header;
                     match header.kind {
@@ -2506,7 +2749,7 @@ impl DesktopController {
                 DIAL_TIMEOUT,
                 endpoint
                     .endpoint()
-                    .connect(EndpointAddr::new(peer_id), ALPN_SESSION),
+                    .connect(endpoint.peer_addr(peer_id, None, &[]), ALPN_SESSION),
             ) => result,
         };
         let conn = match dial {
@@ -2560,6 +2803,16 @@ impl DesktopController {
             return;
         }
         let (mut tx, mut rx, dgrams) = io.into_split();
+        let guard = SessionPermissionGuard::for_peer(self.acl.clone(), peer_id);
+        let _transfer = self.transfers.attach(
+            self.next_transfer_session(),
+            conn.clone(),
+            guard.clone(),
+            HostCapabilities::empty(),
+            ReceivePolicy::Viewer,
+        );
+        let mut pump = DatagramPump::start(SessionRole::Viewer, HostCapabilities::empty(), guard,
+            dgrams.clone(), mpsc::unbounded_channel().0);
         let select = ControlMsg::SelectMonitor {
             monitor_id,
             max_width: max.0.max(2),
@@ -2651,11 +2904,8 @@ impl DesktopController {
                     Ok(_) => {}
                     Err(_) => break,
                 },
-                dg = dgrams.recv_datagram() => {
-                    let datagram = match dg {
-                        Ok(datagram) => datagram,
-                        Err(_) => break,
-                    };
+                dg = pump.recv() => {
+                    let Some(datagram) = dg else { break };
                     let header = datagram.header;
                     match header.kind {
                         DatagramKind::VideoChunk | DatagramKind::VideoFec => {
@@ -2878,6 +3128,17 @@ impl DesktopController {
             let _ = input.start_clipboard_watcher();
         }
         let (mut tx, mut rx, dgrams) = session.io.into_split();
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let _transfer = self.transfers.attach(
+            self.next_transfer_session(),
+            dgrams.connection().clone(),
+            permission_guard.clone(),
+            session.peer_capabilities,
+            ReceivePolicy::ApprovedHost,
+        );
+        let mut pump = DatagramPump::start(SessionRole::Host, session.peer_capabilities,
+            permission_guard.clone(), dgrams.clone(), control_tx);
+        let _devices = self.attach_audio(&pump.audio);
         register_host_session_online(
             &mut self.online.lock().unwrap_or_else(|p| p.into_inner()),
             &peer_key,
@@ -2920,6 +3181,7 @@ impl DesktopController {
                                 }
                                 continue;
                             }
+                            if pump.audio.handle_control(&msg) { continue; }
                             if let Err(err) = permission_guard.check_control_permission(&msg) {
                                 self.log(format!("Host denied {peer_name}: {err}"));
                                 match &msg {
@@ -3190,12 +3452,10 @@ impl DesktopController {
                         Err(_) => break,
                     }
                 }
-                dg = dgrams.recv_datagram() => {
-                    match dg {
-                        Ok(_) => { last_rx = Instant::now(); }
-                        Err(_) => break,
-                    }
+                Some(msg) = control_rx.recv() => {
+                    if tx.send_control(&msg).await.is_err() { break; }
                 }
+                _ = pump.recv() => break,
                 _ = tick.tick() => {
                     if last_rx.elapsed() > HEARTBEAT_DEAD {
                         break;
@@ -3384,6 +3644,22 @@ fn unix_now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0)
+}
+
+fn relay_label(config: &RelayConfig) -> String {
+    match config {
+        RelayConfig::Default => "Default relay".into(),
+        RelayConfig::Disabled => "LAN only".into(),
+        RelayConfig::Custom(_) => "Custom HTTPS relay".into(),
+    }
+}
+
+fn download_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("Downloads")
+        .join("Rustmote")
 }
 
 fn short_id(id: &str) -> String {

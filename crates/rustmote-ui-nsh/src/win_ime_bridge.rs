@@ -4,6 +4,7 @@
 //! `nsh_platform_windows::AppView::hwnd()`.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -27,10 +28,13 @@ use windows::Win32::{
                 VK_RWIN, VK_SCROLL, VK_SHIFT, VK_TAB, VK_UP,
             },
         },
-        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        Shell::{
+            DefSubclassProc, DragAcceptFiles, DragFinish, DragQueryFileW, HDROP,
+            RemoveWindowSubclass, SetWindowSubclass,
+        },
         WindowsAndMessaging::{
             GetClientRect, GetCursorPos, SendMessageW, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
-            WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
+            WM_DROPFILES, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
             WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
             WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
             WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
@@ -68,6 +72,8 @@ pub struct BridgeState {
     /// Optional test override for modifier keys when running automated Win32 message probes
     /// without mutating global desktop keyboard state.
     override_modifiers: Mutex<Option<Modifiers>>,
+    /// Files dropped on the window, drained by the controller tick.
+    dropped_files: Mutex<Vec<PathBuf>>,
 }
 
 impl BridgeState {
@@ -89,7 +95,18 @@ impl BridgeState {
             pressed_buttons: AtomicU8::new(0),
             surrogate: Mutex::new(0),
             override_modifiers: Mutex::new(None),
+            dropped_files: Mutex::new(Vec::new()),
         })
+    }
+
+    /// Files dragged onto the window since the last drain.
+    pub fn take_dropped_files(&self) -> Vec<PathBuf> {
+        std::mem::take(
+            &mut *self
+                .dropped_files
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+        )
     }
 
     /// Update the footer height used by pointer normalization.
@@ -279,6 +296,8 @@ impl RemoteInputBridge {
             }
             return Err("SetWindowSubclass failed");
         }
+        // SAFETY: `hwnd` is a live top-level window owned by this process.
+        unsafe { DragAcceptFiles(hwnd, true) };
         Ok(Self {
             hwnd,
             hook,
@@ -293,6 +312,7 @@ impl Drop for RemoteInputBridge {
         // SAFETY: remove if the window is still alive; the hook is freed once.
         unsafe {
             let _ = RemoveWindowSubclass(self.hwnd, Some(remote_subclass_proc), SUBCLASS_ID);
+            DragAcceptFiles(self.hwnd, false);
             if !self.hook.is_null() && !self.removed.swap(true, Ordering::AcqRel) {
                 drop(Box::from_raw(self.hook));
             }
@@ -522,6 +542,39 @@ unsafe extern "system" fn remote_subclass_proc(
         }
     }
     let state = &hook.state;
+
+    if msg == WM_DROPFILES {
+        // SAFETY: `wparam` carries an HDROP owned by this thread; paths are
+        // copied out before `DragFinish` releases the drop handle.
+        unsafe {
+            let drop = HDROP(wparam.0 as *mut core::ffi::c_void);
+            let count = DragQueryFileW(drop, u32::MAX, None);
+            let mut files = Vec::new();
+            for index in 0..count {
+                let len = DragQueryFileW(drop, index, None) as usize;
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len + 1];
+                let written = DragQueryFileW(drop, index, Some(&mut buf)) as usize;
+                if written == 0 {
+                    continue;
+                }
+                files.push(PathBuf::from(String::from_utf16_lossy(
+                    &buf[..written.min(len)],
+                )));
+            }
+            DragFinish(drop);
+            if !files.is_empty() {
+                state
+                    .dropped_files
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .extend(files);
+            }
+        }
+        return LRESULT(0);
+    }
 
     match msg {
         WM_KILLFOCUS | WM_CAPTURECHANGED => {

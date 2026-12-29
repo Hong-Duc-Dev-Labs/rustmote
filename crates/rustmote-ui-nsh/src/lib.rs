@@ -9,6 +9,8 @@
 
 #[cfg(windows)]
 pub mod app;
+#[cfg(windows)]
+pub mod file_picker;
 pub mod fonts;
 pub mod gpu_spike;
 pub mod hud;
@@ -40,6 +42,8 @@ use nsh_core::prelude::*;
 use nsh_gpu::GpuViewExt;
 #[cfg(windows)]
 use rustmote_core::PeerPermissions;
+#[cfg(windows)]
+use rustmote_transport::file_transfer::{TransferInfo, TransferState};
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 
@@ -110,6 +114,10 @@ pub fn set_main_hwnd(hwnd: isize) {
 }
 
 #[cfg(windows)]
+fn main_hwnd() -> windows::Win32::Foundation::HWND {
+    windows::Win32::Foundation::HWND(MAIN_HWND.load(Ordering::Acquire) as *mut core::ffi::c_void)
+}
+
 fn show_main_window_from_tray() {
     let hwnd = MAIN_HWND.load(Ordering::Acquire);
     if hwnd != 0 && CONTROLLER.get().is_some() {
@@ -172,6 +180,7 @@ pub fn App() -> impl IntoElement {
     let endpoint_input = signal(String::new());
     let pin_input = signal(String::new());
     let qr_input = signal(String::new());
+    let relay_input = signal(controller.relay_setting());
 
     // Install the Windows system tray icon: click restores the main window;
     // menu offers Show / Quit while Host mode keeps running in the background.
@@ -192,6 +201,9 @@ pub fn App() -> impl IntoElement {
         loop {
             timer(Duration::from_millis(150)).await;
             let next = poll_controller.snapshot();
+            if next.session_prompt.is_some() && snapshot.get_untracked().session_prompt.is_none() {
+                show_main_window_from_tray();
+            }
             let next_countdown = next
                 .pairing
                 .as_ref()
@@ -238,6 +250,7 @@ pub fn App() -> impl IntoElement {
                                 .child(pairing_section(controller.clone(), snapshot, qr_input))
                                 .child(approvals_section(controller.clone(), snapshot))
                                 .child(peers_section(controller.clone(), snapshot))
+                                .child(transfers_section(controller.clone(), snapshot))
                                 .child(viewer_section(
                                     controller.clone(),
                                     snapshot,
@@ -245,6 +258,7 @@ pub fn App() -> impl IntoElement {
                                     pin_input,
                                     qr_input,
                                 ))
+                                .child(relay_section(controller.clone(), snapshot, relay_input))
                                 .child(activity_section(snapshot)),
                         ),
                 )
@@ -260,6 +274,28 @@ pub fn App() -> impl IntoElement {
                         .child(viewport_footer(footer_controller, snapshot)),
                 ),
         )
+        .child(each(
+            move || snapshot.get().session_prompt.into_iter().collect::<Vec<_>>(),
+            |request| request.id,
+            move |request, _| {
+                let approve = controller.clone();
+                let deny = controller.clone();
+                view().absolute().left(px(0.)).top(px(0.)).size_full().z_index(50)
+                    .items_center().justify_center().bg(rgba(0x00000099))
+                    .on_press(|| {})
+                    .child(section_card().w(px(390.))
+                        .child(section_title("Allow a remote session?"))
+                        .child(text(move || request.get().device_name.clone())
+                            .text_color(rgb(ui::INK)).font_weight(FontWeight::SEMIBOLD))
+                        .child(text(move || short_endpoint(&request.get().endpoint_id))
+                            .text_color(rgb(ui::MUTE)).font_family(ui::MONO).text_xs())
+                        .child(text(move || format!("Uses current permissions · declines in {}s", request.get().seconds_left))
+                            .text_color(rgb(ui::MUTE)).text_sm())
+                        .child(view().flex_row().gap_2()
+                            .child(action_button("Decline", false, move || deny.answer_session(request.get_untracked().id, false)))
+                            .child(action_button("Allow once", true, move || approve.answer_session(request.get_untracked().id, true)))))
+            },
+        ))
 }
 
 #[cfg(windows)]
@@ -1220,7 +1256,7 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                             .child(action_button("Approve (SAS matches)", true, move || {
                                 approve_controller.approve_pairing(
                                     pending.get_untracked().id,
-                                    PeerPermissions::ALL.bits(),
+                                    PeerPermissions::DEFAULT_PAIRED.bits(),
                                 );
                             }))
                             .child(ghost_button(
@@ -1235,6 +1271,20 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                     )
             },
         ))
+}
+
+#[cfg(windows)]
+fn relay_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>, setting: Signal<String>) -> View {
+    section_card()
+        .child(section_title("Network"))
+        .child(text(move || snapshot.get().relay_status.clone()).text_color(rgb(ui::MUTE)).text_sm())
+        .child(text_field(setting, "https://relay.example.org"))
+        .child(view().flex_row().gap_1().flex_wrap()
+            .child(action_button("Default", false, move || setting.set(String::new())))
+            .child(action_button("LAN only", false, move || setting.set("lan".to_string())))
+            .child(action_button("Apply", true, move || controller.apply_relay(&setting.get_untracked()))))
+        .child(text("Applying ends active sessions. Clear the URL for the default relay.")
+            .text_xs().text_color(rgb(ui::MUTE)))
 }
 
 #[cfg(windows)]
@@ -1268,6 +1318,9 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                 let connect_controller = row_controller.clone();
                 let revoke_controller = row_controller.clone();
                 let perm_controller = row_controller.clone();
+                let audio_controller = row_controller.clone();
+                let transfer_controller = row_controller.clone();
+                let send_peer_controller = row_controller.clone();
                 view()
                     .flex_col()
                     .gap_2()
@@ -1368,13 +1421,28 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                                 0x08,
                                 "Clipboard",
                                 perm_controller.clone(),
-                            )),
+                            ))
+                            .child(perm_button(peer, PeerPermissions::AUDIO.bits(), "Audio", perm_controller.clone()))
+                            .child(perm_button(peer, PeerPermissions::FILE_TRANSFER.bits(), "Files", perm_controller.clone()))
+                            .child(perm_button(peer, PeerPermissions::UNATTENDED.bits(), "Unattended", perm_controller.clone())),
                     )
                     .child(
                         view()
                             .flex_row()
                             .flex_wrap()
                             .gap_2()
+                            .child(each(
+                                move || snapshot.get().audio.into_iter().filter(|a| a.host && a.peer == peer.get().endpoint_id).collect::<Vec<_>>(),
+                                |audio| audio.id,
+                                move |audio, _| audio_controls(audio_controller.clone(), audio),
+                            ))
+                            .child(ghost_button("Send file", ui::MUTE, ui::CTL_HOVER, move || {
+                                let peer_id = peer.get_untracked().endpoint_id;
+                                pick_and_send(
+                                    send_peer_controller.host_transfer_session(&peer_id),
+                                    send_peer_controller.clone(),
+                                );
+                            }))
                             .child(action_button("Connect", true, move || {
                                 let id = peer.get_untracked().endpoint_id;
                                 if let Err(err) = connect_controller.connect_peer(&id) {
@@ -1393,6 +1461,11 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                                 },
                             )),
                     )
+                    .child(each(
+                        move || snapshot.get().transfers.into_iter().filter(|t| t.peer == peer.get().endpoint_id && !t.state.finished()).collect::<Vec<_>>(),
+                        |transfer| transfer.id,
+                        move |transfer, _| transfer_row(transfer_controller.clone(), transfer),
+                    ))
             },
         ))
 }
@@ -1877,10 +1950,227 @@ fn hud_stat(
 }
 
 #[cfg(windows)]
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(windows)]
+fn transfer_state_label(state: TransferState) -> &'static str {
+    match state {
+        TransferState::Hashing => "Hashing…",
+        TransferState::Confirm => "Waiting for approval",
+        TransferState::Waiting => "Waiting for receiver",
+        TransferState::Transferring => "Transferring",
+        TransferState::Saving => "Saving",
+        TransferState::Complete => "Complete",
+        TransferState::Failed => "Failed",
+        TransferState::Cancelled => "Cancelled",
+    }
+}
+
+#[cfg(windows)]
+fn transfer_progress(info: &TransferInfo) -> f32 {
+    if info.total == 0 {
+        return if info.state == TransferState::Complete {
+            1.0
+        } else {
+            0.0
+        };
+    }
+    (info.bytes as f32 / info.total as f32).clamp(0.0, 1.0)
+}
+
+/// One compact transfer row: name, direction, progress and the actions the
+/// current state allows.
+#[cfg(windows)]
+fn transfer_row(controller: Arc<DesktopController>, info: ReadSignal<TransferInfo>) -> View {
+    let accept = controller.clone();
+    let decline = controller.clone();
+    let cancel = controller;
+    view()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded(px(ui::R_CTL))
+        .bg(rgb(ui::TILE))
+        .border_1()
+        .border_color(rgba(ui::EDGE_RGBA))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    text(move || {
+                        let transfer = info.get();
+                        let arrow = if transfer.incoming { "↓" } else { "↑" };
+                        format!("{arrow} {}", transfer.name)
+                    })
+                    .text_sm()
+                    .text_color(rgb(ui::INK)),
+                )
+                .child(
+                    text(move || transfer_state_label(info.get().state))
+                        .text_size(px(10.5))
+                        .font_family(ui::MONO)
+                        .text_color(rgb(ui::MUTE)),
+                ),
+        )
+        .child(
+            view()
+                .flex_col()
+                .gap_1()
+                .child(
+                    view()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded_full()
+                        .bg(rgba(ui::EDGE_RGBA))
+                        .overflow_hidden()
+                        .child(
+                            view()
+                                .h(px(4.0))
+                                .rounded_full()
+                                .bg(move || {
+                                    let transfer = info.get();
+                                    if transfer.state == TransferState::Failed {
+                                        rgb(ui::BAD)
+                                    } else {
+                                        rgb(ui::GOOD)
+                                    }
+                                })
+                                .w(move || relative(transfer_progress(&info.get()))),
+                        ),
+                )
+                .child(
+                    text(move || {
+                        let transfer = info.get();
+                        let mut line = format!(
+                            "{} / {}",
+                            human_bytes(transfer.bytes),
+                            human_bytes(transfer.total)
+                        );
+                        if transfer.resumed > 0 {
+                            line.push_str(&format!(" · resumed {}", human_bytes(transfer.resumed)));
+                        }
+                        if let Some(error) = &transfer.error {
+                            line.push_str(&format!(" · {error}"));
+                        }
+                        line
+                    })
+                    .text_size(px(10.5))
+                    .font_family(ui::MONO)
+                    .tabular_nums()
+                    .text_color(rgb(ui::MUTE)),
+                ),
+        )
+        .child(when(
+            move || info.get().state == TransferState::Confirm,
+            move || {
+                let yes = accept.clone();
+                let no = decline.clone();
+                view()
+                    .flex_row()
+                    .gap_2()
+                    .child(action_button("Accept", true, move || {
+                        yes.answer_transfer(info.get_untracked().id, true);
+                    }))
+                    .child(action_button("Decline", false, move || {
+                        no.answer_transfer(info.get_untracked().id, false);
+                    }))
+            },
+        ))
+        .child(when(
+            move || !info.get().state.finished(),
+            move || {
+                let abort = cancel.clone();
+                ghost_button("Cancel", ui::BAD, ui::BAD_SOFT, move || {
+                    abort.cancel_transfer(info.get_untracked().id);
+                })
+            },
+        ))
+}
+
+/// Resolve which session a "Send file" press should use, then hand the picked
+/// paths to the transfer hub (hashing happens off the UI thread).
+#[cfg(windows)]
+fn pick_and_send(session: Option<u64>, sender: Arc<DesktopController>) {
+    let Some(session) = session else {
+        log::warn!("Send file: no live session for this peer");
+        return;
+    };
+    let files = crate::file_picker::pick_files(main_hwnd(), "Send file");
+    for path in files {
+        if let Err(err) = sender.send_file(session, &path) {
+            log::warn!("send file {}: {err}", path.display());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn transfers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
+    let send = controller.clone();
+    section_card()
+        .child(section_title("File transfers"))
+        .child(
+            text(move || {
+                let snapshot = snapshot.get();
+                if snapshot.transfer_sessions.is_empty() {
+                    "Connect a device to send or receive files".to_string()
+                } else {
+                    format!(
+                        "{} active session(s) · saving to Downloads\\Rustmote",
+                        snapshot.transfer_sessions.len()
+                    )
+                }
+            })
+            .text_color(rgb(ui::MUTE))
+            .text_xs(),
+        )
+        .child(each(
+            move || {
+                let mut transfers: Vec<TransferInfo> = snapshot.get().transfers;
+                transfers.sort_by_key(|transfer| (transfer.state.finished(), transfer.id));
+                transfers
+            },
+            |transfer| transfer.id,
+            move |transfer, _| transfer_row(controller.clone(), transfer),
+        ))
+        .child(action_button("Send file…", false, move || {
+            pick_and_send(send.viewer_transfer_session(), send.clone());
+        }))
+}
+
+#[cfg(windows)]
+fn audio_controls(controller: Arc<DesktopController>, audio: ReadSignal<app::AudioUi>) -> View {
+    let mic = controller.clone();
+    view().flex_row().gap_1()
+        .child(toggle_chip("Speaker", move || audio.get().speaker, move || {
+            controller.toggle_audio(audio.get_untracked().id, false);
+        }))
+        .child(toggle_chip("Mic", move || audio.get().mic, move || {
+            mic.toggle_audio(audio.get_untracked().id, true);
+        }))
+}
+
+#[cfg(windows)]
 fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
     let prev_controller = controller.clone();
     let next_controller = controller.clone();
     let raw_controller = controller.clone();
+    let send_controller = controller.clone();
     let ms = |value: Option<f32>| -> String {
         value.map_or_else(|| "n/a".to_string(), |ms| format!("{ms:.1}ms"))
     };
@@ -1960,6 +2250,32 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                         .flex_row()
                         .items_center()
                         .gap_2()
+                        .child(each(
+                            move || snapshot.get().transfers.into_iter().filter(|t| !t.state.finished()).collect::<Vec<_>>(),
+                            |transfer| transfer.id,
+                            move |transfer, _| {
+                                text(move || {
+                                    let transfer = transfer.get();
+                                    let arrow = if transfer.incoming { "↓" } else { "↑" };
+                                    format!("{arrow}{} {:.0}%", transfer.name, transfer_progress(&transfer) * 100.0)
+                                })
+                                .text_size(px(10.5))
+                                .font_family(ui::MONO)
+                                .tabular_nums()
+                                .text_color(rgb(ui::MUTE))
+                            },
+                        ))
+                        .child(ghost_button("Send file", ui::MUTE, ui::CTL_HOVER, move || {
+                            pick_and_send(send_controller.viewer_transfer_session(), send_controller.clone());
+                        }))
+                        .child(each(
+                            move || snapshot.get().audio.into_iter().filter(|a| !a.host).collect::<Vec<_>>(),
+                            |audio| audio.id,
+                            {
+                                let audio_controller = controller.clone();
+                                move |audio, _| audio_controls(audio_controller.clone(), audio)
+                            },
+                        ))
                         .child(when(
                             move || snapshot.get().viewer.hud_visible,
                             move || {
@@ -2258,6 +2574,11 @@ mod tests {
             host_status: String::new(),
             pairing: None,
             pending_approvals: Vec::new(),
+            session_prompt: None,
+            audio: Vec::new(),
+            transfers: Vec::new(),
+            transfer_sessions: Vec::new(),
+            relay_status: String::new(),
             peers: Vec::new(),
             viewer: app::ViewerUi::default(),
             logs: Vec::new(),
