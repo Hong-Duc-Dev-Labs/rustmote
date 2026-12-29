@@ -26,8 +26,10 @@ use windows::Win32::Media::MediaFoundation::{
     MFNominalRange_16_235,
     MFTEnumEx, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT,
     MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_FRIENDLY_NAME_Attribute,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER,
+    MFT_OUTPUT_DATA_BUFFER,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFMediaType_Video,
     MFVideoFormat_H264, MFVideoFormat_NV12, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
@@ -341,6 +343,7 @@ fn activate_mft(
         if let Some(codec) = &codec {
             configure_codec(codec, settings);
         }
+        let events: IMFMediaEventGenerator = transform.cast()?;
 
         let output_info = unsafe { transform.GetOutputStreamInfo(0)? };
         let provides_samples =
@@ -358,13 +361,14 @@ fn activate_mft(
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
             transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
         }
-        let events: IMFMediaEventGenerator = transform.cast()?;
 
         Ok(MfH264Encoder {
-            activate: activate.clone(),
-            transform,
+            transform: transform.clone(),
             events,
             codec,
+            // `activate` is dropped last: the MFT must outlive its activation
+            // wrapper so `ShutdownObject` never races with a dangling reference.
+            activate: activate.clone(),
             settings: settings.clone(),
             encoder_name: friendly_name(activate),
             provides_samples,
@@ -376,17 +380,33 @@ fn activate_mft(
         })
     })();
     if configured.is_err() {
-        let _ = unsafe { activate.ShutdownObject() };
+        shutdown_mft(&transform, activate);
     }
     configured
 }
 
+/// Quiesce an asynchronous MFT and shut it down.
+///
+/// `ShutdownObject` must not race with queued work on the MFT's internal
+/// worker thread: end streaming, flush pending samples, detach the D3D11
+/// device manager, then shut the activation object down. Errors are ignored
+/// during teardown because partially configured MFTs may reject messages.
+fn shutdown_mft(transform: &IMFTransform, activate: &IMFActivate) {
+    let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0) };
+    let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0) };
+    let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0) };
+    let _ = unsafe { transform.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, 0) };
+    let _ = unsafe { activate.ShutdownObject() };
+}
+
 /// Media Foundation asynchronous hardware H.264 encoder bound to a D3D11 device.
 pub struct MfH264Encoder {
-    activate: IMFActivate,
     transform: IMFTransform,
     events: IMFMediaEventGenerator,
     codec: Option<ICodecAPI>,
+    // Declared last so it is released after the transform/event/codec
+    // references during drop, following `ShutdownObject`.
+    activate: IMFActivate,
     settings: EncoderSettings,
     encoder_name: String,
     provides_samples: bool,
@@ -628,7 +648,7 @@ impl MfH264Encoder {
     pub fn shutdown(&mut self) {
         if !self.shutdown_called {
             self.shutdown_called = true;
-            let _ = unsafe { self.activate.ShutdownObject() };
+            shutdown_mft(&self.transform, &self.activate);
         }
     }
 }
