@@ -4282,7 +4282,7 @@ dependencies = [
 
 [[package]]
 name = "rustmote-android-bridge"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -4297,7 +4297,7 @@ dependencies = [
 
 [[package]]
 name = "rustmote-bench-latency"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "iroh",
@@ -4316,11 +4316,11 @@ dependencies = [
 
 [[package]]
 name = "rustmote-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "rustmote-media"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytemuck",
  "bytes",
@@ -4336,7 +4336,7 @@ dependencies = [
 
 [[package]]
 name = "rustmote-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "postcard",
@@ -4346,7 +4346,7 @@ dependencies = [
 
 [[package]]
 name = "rustmote-transport"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytes",
@@ -4371,7 +4371,7 @@ dependencies = [
 
 [[package]]
 name = "rustmote-ui-nsh"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "env_logger",
@@ -4394,7 +4394,7 @@ dependencies = [
 
 [[package]]
 name = "rustmote-win-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "bytemuck",
