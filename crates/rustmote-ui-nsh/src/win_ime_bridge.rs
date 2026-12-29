@@ -600,11 +600,13 @@ unsafe extern "system" fn remote_subclass_proc(
     match msg {
         WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
         | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            let mut press_inside = false;
             if let Some((_, pressed)) = pointer_button(msg) {
                 if pressed {
                     let inside = pointer_client_point(hwnd, msg, lparam)
                         .and_then(|(x, y)| pointer_video_point(hwnd, x, y, state))
                         .is_some();
+                    press_inside = inside;
                     state.set_viewport_focused(inside);
                     if !inside {
                         // Clicking the sidebar/header/footer ends remote key capture.
@@ -615,6 +617,13 @@ unsafe extern "system" fn remote_subclass_proc(
             if state.pointer_capture.load(Ordering::Acquire)
                 && handle_pointer_message(hwnd, msg, wparam, lparam, state)
             {
+                if press_inside {
+                    // A captured press never reaches nsh, so a sidebar text field
+                    // would keep the caret and swallow local keystrokes while they
+                    // are forwarded remotely. Chain the press once so focus moves
+                    // to the viewport before the remote click is consumed.
+                    let _ = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+                }
                 return LRESULT(0);
             }
             return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };

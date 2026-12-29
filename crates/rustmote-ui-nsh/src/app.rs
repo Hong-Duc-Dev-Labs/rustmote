@@ -91,6 +91,13 @@ pub struct SessionPrompt {
     pub seconds_left: u64,
 }
 
+/// Peer awaiting an explicit revoke confirmation (destructive, no undo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevokeUi {
+    pub endpoint_id: String,
+    pub display_name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingApprovalUi {
     pub id: u64,
@@ -177,6 +184,7 @@ pub struct AppSnapshot {
     pub pairing: Option<PairingUi>,
     pub pending_approvals: Vec<PendingApprovalUi>,
     pub session_prompt: Option<SessionPrompt>,
+    pub revoke_prompt: Option<RevokeUi>,
     pub audio: Vec<AudioUi>,
     pub transfers: Vec<TransferInfo>,
     pub transfer_sessions: Vec<FileSession>,
@@ -422,6 +430,7 @@ pub struct DesktopController {
     relay_status: Mutex<String>,
     rebinding: AtomicBool,
     session_requests: Mutex<BTreeMap<u64, SessionConsentRequest>>,
+    revoke_request: Mutex<Option<RevokeUi>>,
     audio: Mutex<Vec<std::sync::Weak<SessionAudio>>>,
     transfers: TransferHub,
     transfer_seq: AtomicU64,
@@ -615,6 +624,7 @@ impl DesktopController {
             relay: Mutex::new(relay),
             rebinding: AtomicBool::new(false),
             session_requests: Mutex::new(BTreeMap::new()),
+            revoke_request: Mutex::new(None),
             audio: Mutex::new(Vec::new()),
             transfers: TransferHub::new(Arc::new(DirectorySink::new(download_dir()))),
             transfer_seq: AtomicU64::new(1),
@@ -740,6 +750,11 @@ impl DesktopController {
             pairing: state.pairing.clone(),
             pending_approvals,
             session_prompt,
+            revoke_prompt: self
+                .revoke_request
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
             audio: self.audio_snapshot(),
             transfers: self.transfers.transfers(),
             transfer_sessions: self.transfers.sessions(),
@@ -760,6 +775,12 @@ impl DesktopController {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .log(message);
+    }
+
+    /// Public sink for UI-originated failures so they land in the activity log
+    /// instead of only in `env_logger` output.
+    pub fn record(&self, message: impl Into<String>) {
+        self.log(message);
     }
 
     #[must_use]
@@ -1325,6 +1346,40 @@ impl DesktopController {
                 pending.ui.device_name, pending.ui.sas
             )
         });
+    }
+
+    /// Ask before revoking: the ACL entry is deleted and the peer must pair
+    /// again with QR/PIN, so a single misclick must not do it.
+    pub fn request_revoke(&self, endpoint_id: &str) {
+        let display_name = {
+            let acl = self.acl.read().unwrap_or_else(|p| p.into_inner());
+            acl.peers()
+                .find(|peer| peer.peer_id().is_some_and(|id| id.to_string() == endpoint_id))
+                .map(|peer| peer.display_name.clone())
+                .unwrap_or_else(|| short_id(endpoint_id))
+        };
+        *self
+            .revoke_request
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(RevokeUi {
+            endpoint_id: endpoint_id.to_string(),
+            display_name,
+        });
+    }
+
+    pub fn answer_revoke(&self, endpoint_id: &str, confirm: bool) {
+        let pending = self
+            .revoke_request
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        if !confirm || pending.as_ref().is_none_or(|ui| ui.endpoint_id != endpoint_id) {
+            return;
+        }
+        match self.revoke_peer(endpoint_id) {
+            Ok(()) => self.log(format!("Revoked {}", short_id(endpoint_id))),
+            Err(err) => self.log(format!("Revoke failed: {err}")),
+        }
     }
 
     pub fn revoke_peer(&self, endpoint_id: &str) -> Result<(), String> {

@@ -248,9 +248,14 @@ pub fn App() -> impl IntoElement {
                                 .p_2()
                                 .child(host_section(controller.clone(), snapshot))
                                 .child(pairing_section(controller.clone(), snapshot, qr_input))
-                                .child(approvals_section(controller.clone(), snapshot))
+                                .child(when(
+                                    move || !snapshot.get().pending_approvals.is_empty(),
+                                    {
+                                        let approvals = controller.clone();
+                                        move || approvals_section(approvals.clone(), snapshot)
+                                    },
+                                ))
                                 .child(peers_section(controller.clone(), snapshot))
-                                .child(transfers_section(controller.clone(), snapshot))
                                 .child(viewer_section(
                                     controller.clone(),
                                     snapshot,
@@ -258,12 +263,14 @@ pub fn App() -> impl IntoElement {
                                     pin_input,
                                     qr_input,
                                 ))
+                                .child(transfers_section(controller.clone(), snapshot))
                                 .child(relay_section(controller.clone(), snapshot, relay_input))
                                 .child(activity_section(snapshot)),
                         ),
                 )
                 .child(
                     view()
+                        .relative()
                         .flex_col()
                         .flex_1()
                         .h_full()
@@ -271,9 +278,70 @@ pub fn App() -> impl IntoElement {
                         .child(gpu_view().flex_1().focusable(true).renderer(move || {
                             ViewportRenderer::new(viewport_controller.main_viewport())
                         }))
+                        .child(when(
+                            move || !snapshot.get().viewer.connected,
+                            {
+                                let overlay = controller.clone();
+                                move || stage_overlay(overlay.clone(), snapshot)
+                            },
+                        ))
                         .child(viewport_footer(footer_controller, snapshot)),
                 ),
         )
+        .child(when(
+            move || snapshot.get().revoke_prompt.is_some(),
+            {
+                let confirm = controller.clone();
+                move || {
+                    let cancel = confirm.clone();
+                    let approve = confirm.clone();
+                    view()
+                        .absolute()
+                        .left(px(0.))
+                        .top(px(0.))
+                        .size_full()
+                        .z_index(50)
+                        .items_center()
+                        .justify_center()
+                        .bg(rgba(0x00000099))
+                        .on_press(|| {})
+                        .child(
+                            section_card()
+                                .w(px(390.))
+                                .child(section_title("Revoke this device?"))
+                                .child(
+                                    text(move || {
+                                        snapshot
+                                            .get()
+                                            .revoke_prompt
+                                            .map(|peer| peer.display_name)
+                                            .unwrap_or_default()
+                                    })
+                                    .text_color(rgb(ui::INK))
+                                    .font_weight(FontWeight::SEMIBOLD),
+                                )
+                                .child(
+                                    text("Its permissions are deleted and it must pair again with the QR code or PIN. This cannot be undone.")
+                                        .text_color(rgb(ui::MUTE))
+                                        .text_sm(),
+                                )
+                                .child(
+                                    view().flex_row().gap_2()
+                                        .child(ghost_button("Keep device", ui::INK, ui::CTL_HOVER, move || {
+                                            if let Some(peer) = snapshot.get_untracked().revoke_prompt {
+                                                cancel.answer_revoke(&peer.endpoint_id, false);
+                                            }
+                                        }))
+                                        .child(ghost_button("Revoke", ui::BAD, ui::BAD_SOFT, move || {
+                                            if let Some(peer) = snapshot.get_untracked().revoke_prompt {
+                                                approve.answer_revoke(&peer.endpoint_id, true);
+                                            }
+                                        })),
+                                ),
+                        )
+                }
+            },
+        ))
         .child(each(
             move || snapshot.get().session_prompt.into_iter().collect::<Vec<_>>(),
             |request| request.id,
@@ -726,7 +794,6 @@ fn header(snapshot: Signal<AppSnapshot>) -> View {
 
 #[cfg(windows)]
 fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
-    let open_controller = controller.clone();
     let close_controller = controller.clone();
     let tray_controller = controller.clone();
     let tray_controller_off = controller.clone();
@@ -784,11 +851,6 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                         })
                     },
                 ))
-                .child(action_button("Open Pairing", false, move || {
-                    if let Err(err) = open_controller.open_pairing_window() {
-                        log::warn!("open pairing: {err}");
-                    }
-                }))
                 .child(action_button("Close Pairing", false, move || {
                     close_controller.close_pairing_window();
                 })),
@@ -1102,16 +1164,13 @@ fn pairing_section(
                             .px_3()
                             .py_1()
                             .rounded_full()
-                            .bg(rgb(ui::WARN_SOFT))
-                            .border_1()
-                            .border_color(rgb(ui::WARN))
-                            .child(status_dot(ui::WARN))
+                            .bg(rgb(ui::CTL))
+                            .child(status_dot(ui::MUTE))
                             .child(
-                                text("No active pairing window")
+                                text("No device is waiting to pair")
                                     .text_size(px(11.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .font_family(ui::MONO)
-                                    .text_color(rgb(ui::WARN)),
+                                    .text_color(rgb(ui::MUTE)),
                             ),
                     )
                     .child(
@@ -1335,14 +1394,19 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                             .flex_row()
                             .items_center()
                             .justify_between()
+                            .gap_2()
                             .child(
-                                text(move || peer.get().display_name.clone())
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ui::INK)),
+                                view().flex_1().overflow_hidden().child(
+                                    text(move || peer.get().display_name.clone())
+                                        .truncate()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(ui::INK)),
+                                ),
                             )
                             .child(
                                 view()
+                                    .flex_shrink_0()
                                     .flex_row()
                                     .items_center()
                                     .gap_1()
@@ -1401,31 +1465,40 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                                     .text_color(rgb(ui::MUTE)),
                             )
                             .child(
-                                text(move || format!("0x{:02x}", peer.get().permissions))
-                                    .text_size(px(11.0))
-                                    .font_family(ui::MONO)
-                                    .tabular_nums()
-                                    .text_color(rgb(ui::MUTE)),
+                                text(move || {
+                                    let bits = peer.get().permissions;
+                                    let count = (0..7).filter(|bit| bits & (1 << bit) != 0).count();
+                                    match count {
+                                        0 => "no permissions".to_string(),
+                                        7 => "full access".to_string(),
+                                        n => format!("{n} of 7 permissions"),
+                                    }
+                                })
+                                .text_size(px(11.0))
+                                .text_color(rgb(ui::MUTE)),
                             ),
                     )
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap_1()
-                            .child(perm_button(peer, 0x01, "View", perm_controller.clone()))
-                            .child(perm_button(peer, 0x02, "Control", perm_controller.clone()))
-                            .child(perm_button(peer, 0x04, "Display", perm_controller.clone()))
-                            .child(perm_button(
-                                peer,
-                                0x08,
-                                "Clipboard",
-                                perm_controller.clone(),
-                            ))
-                            .child(perm_button(peer, PeerPermissions::AUDIO.bits(), "Audio", perm_controller.clone()))
-                            .child(perm_button(peer, PeerPermissions::FILE_TRANSFER.bits(), "Files", perm_controller.clone()))
-                            .child(perm_button(peer, PeerPermissions::UNATTENDED.bits(), "Unattended", perm_controller.clone())),
-                    )
+                    .child(perm_group(
+                        "SCREEN",
+                        &[
+                            (0x01, "View"),
+                            (0x02, "Control"),
+                            (0x04, "Display"),
+                            (0x08, "Clipboard"),
+                        ],
+                        peer,
+                        perm_controller.clone(),
+                    ))
+                    .child(perm_group(
+                        "SESSION",
+                        &[
+                            (PeerPermissions::AUDIO.bits(), "Audio"),
+                            (PeerPermissions::FILE_TRANSFER.bits(), "Files"),
+                            (PeerPermissions::UNATTENDED.bits(), "Unattended"),
+                        ],
+                        peer,
+                        perm_controller.clone(),
+                    ))
                     .child(
                         view()
                             .flex_row()
@@ -1455,9 +1528,7 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                                 ui::BAD_SOFT,
                                 move || {
                                     let id = peer.get_untracked().endpoint_id;
-                                    if let Err(err) = revoke_controller.revoke_peer(&id) {
-                                        log::warn!("revoke peer: {err}");
-                                    }
+                                    revoke_controller.request_revoke(&id);
                                 },
                             )),
                     )
@@ -1479,8 +1550,8 @@ fn perm_button(
 ) -> AnyElement {
     let toggle_controller = controller;
     view()
-        .px_2()
-        .py_1()
+        .px(px(7.0))
+        .py(px(2.0))
         .rounded_full()
         .cursor_pointer()
         .bg(move || {
@@ -1513,9 +1584,8 @@ fn perm_button(
         })
         .child(
             text(label)
-                .text_size(px(11.0))
+                .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
-                .font_family(ui::MONO)
                 .text_color(move || {
                     let p = peer.get();
                     if p.permissions & bit != 0 {
@@ -1526,6 +1596,39 @@ fn perm_button(
                 }),
         )
         .into_element()
+}
+
+/// One labelled permission row: a fixed-width caption keeps every chip of a
+/// peer tile aligned, so a 4-chip row never wraps unevenly at 360pt.
+#[cfg(windows)]
+fn perm_group(
+    label: &'static str,
+    items: &[(u8, &'static str)],
+    peer: ReadSignal<PeerUi>,
+    controller: Arc<DesktopController>,
+) -> View {
+    let mut chips = view().flex_row().flex_wrap().items_center().gap_1();
+    for (bit, name) in items {
+        chips = chips.child(perm_button(peer, *bit, name, controller.clone()));
+    }
+    view()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .child(
+            view()
+                .w(px(48.0))
+                .pt(px(4.0))
+                .flex_shrink_0()
+                .child(
+                    text(label)
+                        .text_size(px(9.5))
+                        .letter_spacing(px(0.6))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(ui::MUTE)),
+                ),
+        )
+        .child(chips)
 }
 
 #[cfg(windows)]
@@ -1666,21 +1769,53 @@ fn viewer_section(
                             .text_color(rgb(ui::INK)),
                         ),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap_2()
-                        .child(chip_label("HOST CAPS", ui::MUTE))
-                        .child(
-                            text(move || {
-                                format!("0x{:02x}", snapshot.get().viewer.host_capabilities)
-                            })
-                            .text_xs()
-                            .font_family(ui::MONO)
-                            .text_color(rgb(ui::MUTE)),
-                        ),
-                ),
+                .child(when(
+                    move || snapshot.get().viewer.connected,
+                    move || {
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(chip_label("HOST OFFERS", ui::MUTE))
+                            .child(
+                                view().flex_1().overflow_hidden().child(
+                                    text(move || {
+                                        let bits = snapshot.get().viewer.host_capabilities;
+                                        let mut names = Vec::new();
+                                        if bits & 1 != 0 {
+                                            names.push("screen");
+                                        }
+                                        if bits & 2 != 0 {
+                                            names.push("input");
+                                        }
+                                        if bits & 4 != 0 {
+                                            names.push("extra display");
+                                        }
+                                        if bits & 0x10 != 0 {
+                                            names.push("raw keys");
+                                        }
+                                        if bits & 0x20 != 0 {
+                                            names.push("system audio");
+                                        }
+                                        if bits & 0x40 != 0 {
+                                            names.push("microphone");
+                                        }
+                                        if bits & 0x80 != 0 {
+                                            names.push("files");
+                                        }
+                                        if names.is_empty() {
+                                            "no optional features".to_string()
+                                        } else {
+                                            names.join(" · ")
+                                        }
+                                    })
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(ui::MUTE)),
+                                ),
+                            )
+                    },
+                )),
         )
         .child(
             view()
@@ -1700,19 +1835,19 @@ fn viewer_section(
                             let pin = pin_input.get_untracked();
                             let endpoint = endpoint_input.get_untracked();
                             if let Err(err) = pin_controller.pair_with_pin(&endpoint, &pin) {
-                                log::warn!("pair with PIN: {err}");
+                                pin_controller.record(format!("Pair with PIN failed: {err}"));
                             }
                         }))
                         .child(action_button("Pair with QR payload", false, move || {
                             let qr = qr_input.get_untracked();
                             if let Err(err) = qr_controller.pair_with_qr_text(&qr) {
-                                log::warn!("pair with QR: {err}");
+                                qr_controller.record(format!("Pair with QR failed: {err}"));
                             }
                         }))
                         .child(action_button("Connect paired peer", true, move || {
                             let endpoint = endpoint_input.get_untracked();
                             if let Err(err) = connect_controller.connect_peer(&endpoint) {
-                                log::warn!("connect: {err}");
+                                connect_controller.record(format!("Connect failed: {err}"));
                             }
                         }))
                         .child(ghost_button(
@@ -1814,35 +1949,42 @@ fn viewer_section(
                 .font_family(ui::MONO)
                 .text_color(rgb(ui::MUTE)),
         )
-        .child(
-            text(move || {
-                let state = snapshot.get();
-                let viewer = &state.viewer;
-                format!(
-                    "Input: {} | Mouse: {} | HUD: {} | Multi-window: {} | Windows open: {:?}",
-                    state.input_mode_label,
-                    if viewer.pointer_capture { "capturing" } else { "off" },
-                    if viewer.hud_visible { "on" } else { "off" },
-                    if viewer.multi_window { "1-window-per-monitor" } else { "single-window" },
-                    viewer.open_monitor_windows
-                )
-            })
-            .text_color(rgb(ui::MUTE))
-            .text_xs(),
-        )
-        .child(
-            text(move || {
-                let state = snapshot.get();
-                format!(
-                    "Codec: {} | Clipboard sync events: {} | Zero-copy: {}",
-                    state.viewer.hud.codec,
-                    state.viewer.clipboard_events,
-                    state.viewer.viewport.zero_copy_imported
-                )
-            })
-            .text_color(rgb(ui::MUTE))
-            .text_xs(),
-        )
+        .child(when(
+            move || snapshot.get().viewer.connected,
+            move || {
+                view()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        text(move || {
+                            let state = snapshot.get();
+                            let viewer = &state.viewer;
+                            format!(
+                                "Input: {} · Mouse: {} · HUD: {} · {} window(s)",
+                                state.input_mode_label,
+                                if viewer.pointer_capture { "capturing" } else { "off" },
+                                if viewer.hud_visible { "on" } else { "off" },
+                                viewer.open_monitor_windows.len()
+                            )
+                        })
+                        .text_color(rgb(ui::MUTE))
+                        .text_xs(),
+                    )
+                    .child(
+                        text(move || {
+                            let state = snapshot.get();
+                            format!(
+                                "Codec: {} · Clipboard events: {} · Zero-copy: {}",
+                                state.viewer.hud.codec,
+                                state.viewer.clipboard_events,
+                                state.viewer.viewport.zero_copy_imported
+                            )
+                        })
+                        .text_color(rgb(ui::MUTE))
+                        .text_xs(),
+                    )
+            },
+        ))
 }
 
 #[cfg(windows)]
@@ -2013,18 +2155,22 @@ fn transfer_row(controller: Arc<DesktopController>, info: ReadSignal<TransferInf
                 .justify_between()
                 .gap_2()
                 .child(
-                    text(move || {
-                        let transfer = info.get();
-                        let arrow = if transfer.incoming { "↓" } else { "↑" };
-                        format!("{arrow} {}", transfer.name)
-                    })
-                    .text_sm()
-                    .text_color(rgb(ui::INK)),
+                    view().flex_1().overflow_hidden().child(
+                        text(move || {
+                            let transfer = info.get();
+                            let arrow = if transfer.incoming { "↓" } else { "↑" };
+                            format!("{arrow} {}", transfer.name)
+                        })
+                        .truncate()
+                        .text_sm()
+                        .text_color(rgb(ui::INK)),
+                    ),
                 )
                 .child(
                     text(move || transfer_state_label(info.get().state))
                         .text_size(px(10.5))
                         .font_family(ui::MONO)
+                        .flex_shrink_0()
                         .text_color(rgb(ui::MUTE)),
                 ),
         )
@@ -2092,8 +2238,18 @@ fn transfer_row(controller: Arc<DesktopController>, info: ReadSignal<TransferInf
                     }))
             },
         ))
+        // Only a running transfer can be cancelled; while a decision is
+        // pending the Accept/Decline pair is the whole choice set.
         .child(when(
-            move || !info.get().state.finished(),
+            move || {
+                matches!(
+                    info.get().state,
+                    TransferState::Hashing
+                        | TransferState::Waiting
+                        | TransferState::Transferring
+                        | TransferState::Saving
+                )
+            },
             move || {
                 let abort = cancel.clone();
                 ghost_button("Cancel", ui::BAD, ui::BAD_SOFT, move || {
@@ -2153,6 +2309,206 @@ fn transfers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
         }))
 }
 
+/// Aggregate footer indicator: one chip no matter how many files move.
+#[cfg(windows)]
+fn footer_transfer_chip(snapshot: Signal<AppSnapshot>) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .child(
+            text(move || {
+                let active: Vec<TransferInfo> = snapshot
+                    .get()
+                    .transfers
+                    .into_iter()
+                    .filter(|transfer| !transfer.state.finished())
+                    .collect();
+                match active
+                    .iter()
+                    .find(|transfer| transfer.state == TransferState::Transferring)
+                {
+                    Some(transfer) => format!(
+                        "⇅ {:.0}% · {} file(s)",
+                        transfer_progress(transfer) * 100.0,
+                        active.len()
+                    ),
+                    None => format!("⇅ {} file(s)", active.len()),
+                }
+            })
+            .text_size(px(10.5))
+            .font_family(ui::MONO)
+            .tabular_nums()
+            .text_color(rgb(ui::MUTE)),
+        )
+}
+
+#[cfg(windows)]
+fn overlay_step(index: &'static str, body: &'static str) -> View {
+    view()
+        .flex_row()
+        .items_start()
+        .gap_2()
+        .child(
+            view()
+                .w(px(18.0))
+                .h(px(18.0))
+                .flex_shrink_0()
+                .rounded_full()
+                .bg(rgb(ui::CTL))
+                .items_center()
+                .justify_center()
+                .child(
+                    text(index)
+                        .text_size(px(10.0))
+                        .font_family(ui::MONO)
+                        .text_color(rgb(ui::MUTE)),
+                ),
+        )
+        .child(
+            view().flex_1().child(
+                text(body)
+                    .text_size(px(12.0))
+                    .text_color(rgb(ui::MUTE)),
+            ),
+        )
+}
+
+/// Fills the otherwise empty stage while no viewer session exists: what to do
+/// next, the local device ID with a copy action, and one entry point.
+#[cfg(windows)]
+fn stage_overlay(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
+    let pair_controller = controller.clone();
+    let copy_controller = controller.clone();
+    view()
+        .absolute()
+        .left(px(0.0))
+        .top(px(0.0))
+        .right(px(0.0))
+        .bottom(px(0.0))
+        .items_center()
+        .justify_center()
+        .child(
+            view()
+                .flex_col()
+                .gap_3()
+                .w(px(438.0))
+                .p(px(20.0))
+                .rounded(px(ui::R_TILE))
+                .bg(rgb(ui::FRAME))
+                .border_1()
+                .border_color(rgba(ui::EDGE_RGBA))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_full()
+                        .bg(move || {
+                            if snapshot.get().viewer.connecting {
+                                rgb(ui::WARN_SOFT)
+                            } else {
+                                rgb(ui::CTL)
+                            }
+                        })
+                        .child(
+                            view()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .bg(move || {
+                                    if snapshot.get().viewer.connecting {
+                                        rgb(ui::WARN)
+                                    } else {
+                                        rgb(ui::MUTE)
+                                    }
+                                }),
+                        )
+                        .child(
+                            text(move || {
+                                if snapshot.get().viewer.connecting {
+                                    "Connecting…".to_string()
+                                } else {
+                                    "No active session".to_string()
+                                }
+                            })
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(ui::INK)),
+                        ),
+                )
+                .child(
+                    view().w_full().overflow_hidden().child(
+                        text(move || {
+                            let viewer = &snapshot.get().viewer;
+                            if viewer.status == "Idle" {
+                                "Ready — pair a phone here, or connect a device you already paired."
+                                    .to_string()
+                            } else {
+                                viewer.status.clone()
+                            }
+                        })
+                        .truncate()
+                        .text_size(px(12.0))
+                        .text_color(rgb(ui::MUTE)),
+                    ),
+                )
+                .child(
+                    view()
+                        .flex_col()
+                        .gap_2()
+                        .child(overlay_step(
+                            "1",
+                            "Start Host, then open the pairing window for a QR code or 6-digit PIN.",
+                        ))
+                        .child(overlay_step(
+                            "2",
+                            "Scan it from the Rustmote Android app — each pairing is confirmed with a 4-digit SAS.",
+                        ))
+                        .child(overlay_step(
+                            "3",
+                            "While viewing, drag files into this window to send them; audio toggles live in the footer.",
+                        )),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(chip_label("YOUR ID", ui::MUTE))
+                        .child(
+                            view().flex_1().overflow_hidden().child(
+                                text(move || snapshot.get().endpoint_id.clone())
+                                    .truncate()
+                                    .text_size(px(11.0))
+                                    .font_family(ui::MONO)
+                                    .text_color(rgb(ui::INK)),
+                            ),
+                        )
+                        .child(ghost_button("Copy", ui::INK, ui::CTL_HOVER, move || {
+                            let _ = set_clipboard_text(copy_controller.endpoint_id());
+                        })),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(action_button("Open pairing", true, move || {
+                            if let Err(err) = pair_controller.start_host() {
+                                pair_controller.record(format!("Start Host: {err}"));
+                                return;
+                            }
+                            if let Err(err) = pair_controller.open_pairing_window() {
+                                pair_controller.record(format!("Open pairing: {err}"));
+                            }
+                        })),
+                ),
+        )
+}
+
 #[cfg(windows)]
 fn audio_controls(controller: Arc<DesktopController>, audio: ReadSignal<app::AudioUi>) -> View {
     let mic = controller.clone();
@@ -2194,6 +2550,8 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                 .gap_2()
                 .child(
                     view()
+                        .flex_1()
+                        .overflow_hidden()
                         .flex_row()
                         .items_center()
                         .gap_3()
@@ -2201,73 +2559,92 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                             view()
                                 .w(px(8.0))
                                 .h(px(8.0))
+                                .flex_shrink_0()
                                 .rounded_full()
                                 .bg(move || {
-                                    let t = &snapshot.get().viewer.hud;
-                                    if t.rtt_ms.is_some() {
+                                    let viewer = &snapshot.get().viewer;
+                                    if viewer.connected && viewer.hud.rtt_ms.is_some() {
                                         rgb(ui::GOOD)
+                                    } else if viewer.connecting {
+                                        rgb(ui::WARN)
                                     } else {
                                         rgb(ui::MUTE)
                                     }
                                 }),
                         )
                         .child(
-                            text(move || {
-                                let t = snapshot.get().viewer.hud;
-                                format!(
-                                    "{} · {}x{} · {:.1} FPS",
-                                    t.path.as_str(),
-                                    t.resolution.0,
-                                    t.resolution.1,
-                                    t.fps
-                                )
-                            })
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .font_family(ui::MONO)
-                            .tabular_nums()
-                            .text_color(rgb(ui::INK)),
-                        )
-                        .child(
-                            view().flex_row().items_center().gap_1().child(
+                            view().flex_1().overflow_hidden().child(
                                 text(move || {
-                                    let t = snapshot.get().viewer.hud;
+                                    let state = snapshot.get();
+                                    // Idle: never present placeholder telemetry as real numbers.
+                                    if !state.viewer.connected {
+                                        return if state.viewer.connecting {
+                                            "Connecting · negotiating video…".to_string()
+                                        } else {
+                                            "Standby · no remote screen".to_string()
+                                        };
+                                    }
+                                    let t = state.viewer.hud;
                                     format!(
-                                        "RTT {}",
-                                        t.rtt_ms
-                                            .map_or_else(|| "—".to_string(), |rtt| format!("{rtt:.1}ms"))
+                                        "{} · {}x{} · {:.1} FPS",
+                                        t.path.as_str(),
+                                        t.resolution.0,
+                                        t.resolution.1,
+                                        t.fps
                                     )
                                 })
-                                .text_size(px(11.0))
+                                .truncate()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .font_family(ui::MONO)
                                 .tabular_nums()
-                                .text_color(rgb(ui::MUTE)),
+                                .text_color(rgb(ui::INK)),
                             ),
-                        ),
+                        )
+                        .child(when(
+                            move || snapshot.get().viewer.connected,
+                            move || {
+                                view().flex_row().items_center().gap_1().child(
+                                    text(move || {
+                                        let t = snapshot.get().viewer.hud;
+                                        format!(
+                                            "RTT {}",
+                                            t.rtt_ms
+                                                .map_or_else(|| "—".to_string(), |rtt| format!("{rtt:.1}ms"))
+                                        )
+                                    })
+                                    .text_size(px(11.0))
+                                    .font_family(ui::MONO)
+                                    .tabular_nums()
+                                    .text_color(rgb(ui::MUTE)),
+                                )
+                            },
+                        )),
                 )
                 .child(
                     view()
+                        .flex_shrink_0()
                         .flex_row()
+                        .flex_wrap()
                         .items_center()
+                        .justify_end()
                         .gap_2()
-                        .child(each(
-                            move || snapshot.get().transfers.into_iter().filter(|t| !t.state.finished()).collect::<Vec<_>>(),
-                            |transfer| transfer.id,
-                            move |transfer, _| {
-                                text(move || {
-                                    let transfer = transfer.get();
-                                    let arrow = if transfer.incoming { "↓" } else { "↑" };
-                                    format!("{arrow}{} {:.0}%", transfer.name, transfer_progress(&transfer) * 100.0)
+                        // One aggregate chip instead of one per file keeps the
+                        // footer inside 64pt even with several transfers.
+                        .child(when(
+                            move || snapshot.get().transfers.iter().any(|t| !t.state.finished()),
+                            move || footer_transfer_chip(snapshot),
+                        ))
+                        .child(when(
+                            move || snapshot.get().viewer.connected,
+                            {
+                                let send = send_controller.clone();
+                                move || ghost_button("Send file", ui::INK, ui::CTL_HOVER, {
+                                    let send = send.clone();
+                                    move || pick_and_send(send.viewer_transfer_session(), send.clone())
                                 })
-                                .text_size(px(10.5))
-                                .font_family(ui::MONO)
-                                .tabular_nums()
-                                .text_color(rgb(ui::MUTE))
                             },
                         ))
-                        .child(ghost_button("Send file", ui::MUTE, ui::CTL_HOVER, move || {
-                            pick_and_send(send_controller.viewer_transfer_session(), send_controller.clone());
-                        }))
                         .child(each(
                             move || snapshot.get().audio.into_iter().filter(|a| !a.host).collect::<Vec<_>>(),
                             |audio| audio.id,
@@ -2277,7 +2654,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                             },
                         ))
                         .child(when(
-                            move || snapshot.get().viewer.hud_visible,
+                            move || snapshot.get().viewer.hud_visible && snapshot.get().viewer.connected,
                             move || {
                                 let prev = prev_controller.clone();
                                 let next = next_controller.clone();
@@ -2330,7 +2707,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                             },
                         ))
                         .child(when(
-                            move || !snapshot.get().viewer.hud_visible,
+                            move || !snapshot.get().viewer.hud_visible && snapshot.get().viewer.connected,
                             move || {
                                 view()
                                     .flex_row()
@@ -2575,6 +2952,7 @@ mod tests {
             pairing: None,
             pending_approvals: Vec::new(),
             session_prompt: None,
+            revoke_prompt: None,
             audio: Vec::new(),
             transfers: Vec::new(),
             transfer_sessions: Vec::new(),
