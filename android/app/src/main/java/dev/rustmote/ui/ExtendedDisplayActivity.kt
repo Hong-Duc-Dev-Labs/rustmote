@@ -295,7 +295,11 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     }
 
     private fun applyToolbarVisibility(visible: Boolean) {
-        pillButton.visibility = if (visible) View.VISIBLE else View.GONE
+        // Keep the small corner pill reachable at all times (dimmed when the
+        // toolbar auto-hides) so users are never locked out of input mode,
+        // preset, rotation-lock or Disconnect, including in Display-Only mode.
+        pillButton.visibility = View.VISIBLE
+        pillButton.alpha = if (visible) 0.95f else 0.35f
         toolbar.visibility = if (visible && toolbar.visibility == View.VISIBLE) View.VISIBLE else View.GONE
         if (!visible) toolbar.visibility = View.GONE
     }
@@ -322,8 +326,31 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             videoAspectW,
             videoAspectH,
         )
-        viewport.layoutParams = FrameLayout.LayoutParams(fittedW, fittedH, Gravity.CENTER)
-        cursorOverlay.layoutParams = FrameLayout.LayoutParams(fittedW, fittedH, Gravity.CENTER)
+        val targetGravity = Gravity.CENTER
+        val viewportParams = viewport.layoutParams as? FrameLayout.LayoutParams
+        if (viewportParams == null || ExtendedDisplayPresets.layoutNeedsUpdate(
+                viewportParams.width,
+                viewportParams.height,
+                viewportParams.gravity,
+                fittedW,
+                fittedH,
+                targetGravity,
+            )
+        ) {
+            viewport.layoutParams = FrameLayout.LayoutParams(fittedW, fittedH, targetGravity)
+        }
+        val cursorParams = cursorOverlay.layoutParams as? FrameLayout.LayoutParams
+        if (cursorParams == null || ExtendedDisplayPresets.layoutNeedsUpdate(
+                cursorParams.width,
+                cursorParams.height,
+                cursorParams.gravity,
+                fittedW,
+                fittedH,
+                targetGravity,
+            )
+        ) {
+            cursorOverlay.layoutParams = FrameLayout.LayoutParams(fittedW, fittedH, targetGravity)
+        }
     }
 
     private fun sendSpec(spec: VirtualDisplayRequestSpec) {

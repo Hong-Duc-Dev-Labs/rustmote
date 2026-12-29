@@ -64,6 +64,19 @@ object ExtendedDisplayPresets {
         orientation == ORIENTATION_PORTRAIT || orientation == ORIENTATION_PORTRAIT_FLIPPED
 
     /**
+     * True only when the child's LayoutParams differ from the target fitted
+     * geometry. Prevents OnLayoutChangeListener → requestLayout() loops.
+     */
+    fun layoutNeedsUpdate(
+        currentW: Int,
+        currentH: Int,
+        currentGravity: Int,
+        targetW: Int,
+        targetH: Int,
+        targetGravity: Int,
+    ): Boolean = currentW != targetW || currentH != targetH || currentGravity != targetGravity
+
+    /**
      * Fit `videoW x videoH` inside `containerW x containerH` preserving aspect
      * ratio (letterbox/pillarbox) so SurfaceView rendering and touch mapping
      * never stretch when negotiated dimensions differ from the panel.

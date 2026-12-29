@@ -222,6 +222,30 @@ class ExtendedDisplayModelTest {
     }
 
     @Test
+    fun layout_params_guard_prevents_repeated_request_layout_loop() {
+        val center = 0x11 // android.view.Gravity.CENTER
+        // Initial MATCH_PARENT geometry triggers one layout update.
+        assertTrue(
+            ExtendedDisplayPresets.layoutNeedsUpdate(
+                currentW = -1,
+                currentH = -1,
+                currentGravity = -1,
+                targetW = 1920,
+                targetH = 1080,
+                targetGravity = center,
+            ),
+        )
+        // Once applied, identical dimensions/gravity must NOT request layout.
+        assertFalse(
+            ExtendedDisplayPresets.layoutNeedsUpdate(1920, 1080, center, 1920, 1080, center),
+        )
+        // Panel rotation changes fitted dimensions and updates once.
+        assertTrue(
+            ExtendedDisplayPresets.layoutNeedsUpdate(1920, 1080, center, 1080, 1920, center),
+        )
+    }
+
+    @Test
     fun floating_pill_auto_hides_after_three_seconds_and_touch_resets() {
         val pill = PillAutoHide(3000)
         assertFalse(pill.visible)
