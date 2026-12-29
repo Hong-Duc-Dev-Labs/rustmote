@@ -13,7 +13,12 @@ impl HostCapabilities {
     pub const VIRTUAL_DISPLAY: Self = Self(1 << 2);
     pub const UNICODE_IME: Self = Self(1 << 3);
     pub const RAW_SCANCODE: Self = Self(1 << 4);
-    pub const KNOWN_BITS: u8 = 0x1F;
+    pub const AUDIO_SYSTEM: Self = Self(1 << 5);
+    pub const AUDIO_MIC: Self = Self(1 << 6);
+    pub const FILE_TRANSFER: Self = Self(1 << 7);
+    pub const KNOWN_BITS: u8 = 0xFF;
+    /// Only the primary connection negotiates session-wide media and files.
+    pub const PRIMARY: Self = Self::AUDIO_SYSTEM.union(Self::AUDIO_MIC).union(Self::FILE_TRANSFER);
 
     #[must_use]
     pub const fn empty() -> Self {

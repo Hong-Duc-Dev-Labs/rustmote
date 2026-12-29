@@ -708,7 +708,7 @@ fn reserved_audio_kind_and_malformed_fec_are_dropped_without_poisoning_state() {
     let audio = Datagram::parse(
         Datagram::encode(
             &DatagramHeader {
-                kind: DatagramKind::AudioReserved,
+                kind: DatagramKind::Audio,
                 monitor_id: 0,
                 flags: DatagramFlags::EMPTY,
                 stream_gen: 0,

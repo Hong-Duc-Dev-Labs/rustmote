@@ -31,7 +31,12 @@ impl PeerPermissions {
     pub const CONTROL_INPUT: Self = Self(1 << 1);
     pub const EXTENDED_DISPLAY: Self = Self(1 << 2);
     pub const CLIPBOARD: Self = Self(1 << 3);
-    pub const ALL: Self = Self(0x0F);
+    pub const AUDIO: Self = Self(1 << 4);
+    pub const FILE_TRANSFER: Self = Self(1 << 5);
+    pub const UNATTENDED: Self = Self(1 << 6);
+    /// The historical grant. New features always require a local opt-in.
+    pub const DEFAULT_PAIRED: Self = Self(0x0F);
+    pub const ALL: Self = Self(0x7F);
 
     #[must_use]
     pub const fn from_bits(bits: u8) -> Self {
@@ -278,6 +283,9 @@ impl SessionState {
                     return Err(SessionError::WrongPhase("handshake incomplete"));
                 }
                 self.permissions = permissions;
+                // Local approval may legitimately outlive the heartbeat timeout.
+                self.last_rx_at = now;
+                self.last_tx_at = now;
                 self.phase = SessionPhase::Active;
                 Ok(Vec::new())
             }
@@ -303,7 +311,7 @@ impl SessionState {
     fn maybe_activate_viewer(&mut self) {
         if self.role == SessionRole::Viewer && self.hello_sent && self.hello_received {
             self.phase = SessionPhase::Active;
-            self.permissions = PeerPermissions::ALL;
+            self.permissions = PeerPermissions::DEFAULT_PAIRED;
         }
     }
 

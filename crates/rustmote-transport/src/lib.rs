@@ -3,7 +3,9 @@
 //! the `rustmote/session/1` accept gate.
 
 pub mod acl;
+pub mod session_audio;
 pub mod discovery;
+pub mod file_transfer;
 pub mod endpoint;
 pub mod pairing;
 pub mod session;
@@ -19,6 +21,7 @@ pub use pairing::{
 };
 pub use session::{
     AcceptedSession, SessionControlRx, SessionControlTx, SessionDatagrams, SessionIo, SessionServer,
+    SessionConsentRequest, SessionPermissionGuard,
 };
 
 /// Pairing ALPN (opt-in, time-boxed out-of-band pairing channel).

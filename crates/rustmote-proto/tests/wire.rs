@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use rustmote_proto::datagram::hex;
 use rustmote_proto::{
-    AUDIO_RESERVED_KIND, ControlMsg, CursorPosPayload, DATAGRAM_HEADER_LEN, Datagram,
+    AUDIO_RESERVED_KIND, AudioChannel, ControlMsg, CursorPosPayload, DATAGRAM_HEADER_LEN, Datagram,
     DatagramFlags, DatagramHeader, DatagramKind, EditorAction, HostCapabilities, ImeEvent,
     InputEvent, MAX_CLIPBOARD_BYTES, MAX_CONTROL_FRAME, Modifiers, MonitorInfo, Orientation,
     OsKind, PointerButton, PositionHint, ProtoError, TouchPhase, decode_control, encode_control,
@@ -165,6 +165,28 @@ fn host_metrics_rejects_negative_or_non_finite_values() {
         })
         .is_err()
     );
+}
+
+#[test]
+fn v1_postcard_ordinals_and_audio_extension_are_stable() {
+    let mut messages = sample_messages();
+    messages.extend([
+        ControlMsg::AudioStart { channel: AudioChannel::System, sample_rate_hz: 48_000, channels: 2 },
+        ControlMsg::AudioStop { channel: AudioChannel::System },
+        ControlMsg::AudioState { channel: AudioChannel::Mic, active: true },
+    ]);
+    let ordinals = [0, 1, 2, 3, 4, 4, 5, 6, 7, 8, 9, 10, 11, 13, 12, 12, 14, 15, 16];
+    assert_eq!(messages.len(), ordinals.len());
+    for (msg, ordinal) in messages.into_iter().zip(ordinals) {
+        let wire = encode_control(&msg).unwrap();
+        assert_eq!(wire[5], ordinal);
+        assert_eq!(decode_control(&wire).unwrap(), msg);
+    }
+    for (rate, channels) in [(44_100, 1), (48_000, 0), (48_000, 2), (48_000, 3)] {
+        assert!(encode_control(&ControlMsg::AudioStart {
+            channel: AudioChannel::Mic, sample_rate_hz: rate, channels
+        }).is_err());
+    }
 }
 
 #[test]
@@ -345,10 +367,10 @@ fn datagram_header_exact_20_byte_layout() {
 }
 
 #[test]
-fn audio_kind_five_reserved_roundtrip() {
+fn audio_kind_five_roundtrip() {
     assert_eq!(AUDIO_RESERVED_KIND, 5);
     let header = DatagramHeader {
-        kind: DatagramKind::AudioReserved,
+        kind: DatagramKind::Audio,
         monitor_id: 1,
         flags: DatagramFlags::EMPTY,
         stream_gen: 0,
@@ -360,10 +382,18 @@ fn audio_kind_five_reserved_roundtrip() {
     let encoded = Datagram::encode(&header, b"opus").unwrap();
     assert_eq!(encoded[0], 5);
     let parsed = Datagram::parse(encoded).unwrap();
-    assert_eq!(parsed.header.kind, DatagramKind::AudioReserved);
+    assert_eq!(parsed.header.kind, DatagramKind::Audio);
     assert_eq!(parsed.header.kind.as_u8(), AUDIO_RESERVED_KIND);
     assert!(parsed.header.kind.is_reserved_v1());
     assert_eq!(&parsed.payload[..], b"opus");
+    for bad in [
+        DatagramHeader { monitor_id: 2, ..header },
+        DatagramHeader { chunk_idx: 1, ..header },
+        DatagramHeader { chunk_count: 2, ..header },
+        DatagramHeader { flags: DatagramFlags::IDR, ..header },
+    ] {
+        assert!(Datagram::encode(&bad, b"opus").is_err());
+    }
 }
 
 #[test]

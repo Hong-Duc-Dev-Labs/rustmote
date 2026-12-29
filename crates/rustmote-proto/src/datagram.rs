@@ -19,7 +19,7 @@ pub enum DatagramKind {
     VideoFec = 2,
     CursorPos = 3,
     CursorShape = 4,
-    AudioReserved = 5,
+    Audio = 5,
 }
 
 impl DatagramKind {
@@ -34,7 +34,7 @@ impl DatagramKind {
             2 => Ok(Self::VideoFec),
             3 => Ok(Self::CursorPos),
             4 => Ok(Self::CursorShape),
-            5 => Ok(Self::AudioReserved),
+            5 => Ok(Self::Audio),
             other => Err(ProtoError::UnknownKind(other)),
         }
     }
@@ -42,7 +42,7 @@ impl DatagramKind {
     /// Reserved wire kind that v1 receivers must not treat as media.
     #[must_use]
     pub const fn is_reserved_v1(self) -> bool {
-        matches!(self, Self::AudioReserved)
+        matches!(self, Self::Audio)
     }
 }
 
@@ -130,9 +130,14 @@ impl DatagramHeader {
                     return Err(ProtoError::InvalidDatagram("chunk_idx >= chunk_count"));
                 }
             }
-            DatagramKind::CursorPos
-            | DatagramKind::CursorShape
-            | DatagramKind::AudioReserved => {}
+            DatagramKind::Audio => {
+                if self.monitor_id > 1 || self.chunk_idx != 0 || self.chunk_count != 1
+                    || self.flags != DatagramFlags::EMPTY
+                {
+                    return Err(ProtoError::InvalidDatagram("invalid audio channel, flags or framing"));
+                }
+            }
+            DatagramKind::CursorPos | DatagramKind::CursorShape => {}
         }
         Ok(())
     }

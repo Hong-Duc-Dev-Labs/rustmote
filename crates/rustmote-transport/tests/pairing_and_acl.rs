@@ -350,6 +350,7 @@ async fn qr_pairing_persists_acl_and_nonce_is_single_use() {
     assert_eq!(format!("{:04}", outcome.sas.0).len(), 4);
     assert_eq!(outcome.peer.endpoint_id, peer_key(&host.ep.id()));
     assert_eq!(outcome.peer.display_name, "WinHost");
+    assert_eq!(outcome.peer.permissions, PeerPermissions::DEFAULT_PAIRED);
 
     // Host persisted the peer with granted permissions.
     {
@@ -472,6 +473,7 @@ async fn pin_spake2_pairing_succeeds_with_matching_sas() {
     assert_eq!(approval.sas, outcome.sas);
     assert_eq!(outcome.peer.endpoint_id, peer_key(&host.ep.id()));
     assert_eq!(outcome.peer.display_name, "WinHost");
+    assert_eq!(outcome.peer.permissions, PeerPermissions::DEFAULT_PAIRED);
 
     let acl = host.acl.read().unwrap();
     let paired = acl.get(&client.id()).expect("host persisted client");

@@ -3,6 +3,9 @@
 //! keyframes, epoch-aware frame reassembly with rate-limited PLI, and AIMD
 //! bitrate control.
 
+pub mod audio_codec;
+pub mod audio_jitter;
+pub mod audio_packet;
 pub mod bitrate;
 pub mod fec;
 pub mod h264_nal;

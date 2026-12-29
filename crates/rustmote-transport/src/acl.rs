@@ -19,6 +19,10 @@ pub const PERM_CONTROL_INPUT: PeerPermissions = PeerPermissions::CONTROL_INPUT;
 pub const PERM_EXTENDED_DISPLAY: PeerPermissions = PeerPermissions::EXTENDED_DISPLAY;
 pub const PERM_CLIPBOARD: PeerPermissions = PeerPermissions::CLIPBOARD;
 
+pub const PERM_AUDIO: PeerPermissions = PeerPermissions::AUDIO;
+pub const PERM_FILE_TRANSFER: PeerPermissions = PeerPermissions::FILE_TRANSFER;
+pub const PERM_UNATTENDED: PeerPermissions = PeerPermissions::UNATTENDED;
+
 pub const DEVICE_SECRET_KEY_NAME: &str = "rustmote/device-ed25519";
 const ACL_FILE_VERSION: u8 = 1;
 
@@ -77,6 +81,18 @@ impl std::fmt::Debug for SharedSecretStore {
     }
 }
 
+/// A grant cannot become valid again after revocation. A fresh local decision
+/// creates a new lease, even if watch notifications were coalesced.
+#[derive(Debug, Clone)]
+pub struct PermissionLease(tokio_util::sync::CancellationToken);
+
+impl PermissionLease {
+    pub fn active(&self) -> bool { !self.0.is_cancelled() }
+    pub async fn revoked(&self) { self.0.cancelled().await }
+}
+
+type Grants = HashMap<([u8; 32], PeerPermissions), PermissionLease>;
+
 /// Local allowlist of paired peers, optionally persisted atomically to disk
 /// or through an OS-backed [`SecretStore`] (Android Keystore on mobile).
 #[derive(Debug)]
@@ -84,6 +100,9 @@ pub struct AclStore {
     path: Option<PathBuf>,
     secret: Option<(SharedSecretStore, &'static str)>,
     peers: HashMap<[u8; 32], PairedPeer>,
+    // Only permission changes wake active sessions, never last-seen updates.
+    changes: tokio::sync::watch::Sender<()>,
+    grants: Mutex<Grants>,
 }
 
 impl AclStore {
@@ -92,6 +111,8 @@ impl AclStore {
         Self {
             path: None,
             secret: None,
+            changes: tokio::sync::watch::channel(()).0,
+            grants: Mutex::default(),
             peers: HashMap::new(),
         }
     }
@@ -107,6 +128,8 @@ impl AclStore {
         Ok(Self {
             path: Some(path),
             secret: None,
+            changes: tokio::sync::watch::channel(()).0,
+            grants: Mutex::default(),
             peers,
         })
     }
@@ -125,6 +148,8 @@ impl AclStore {
         Ok(Self {
             path: None,
             secret: Some((SharedSecretStore(store), name)),
+            changes: tokio::sync::watch::channel(()).0,
+            grants: Mutex::default(),
             peers,
         })
     }
@@ -171,8 +196,30 @@ impl AclStore {
 
     fn commit(&mut self, next: HashMap<[u8; 32], PairedPeer>) -> Result<(), TransportError> {
         Self::persist(&self.path, &self.secret, &next)?;
+        let notify = next.len() != self.peers.len() || next.iter().any(|(id, peer)| {
+            self.peers.get(id).is_none_or(|old| old.permissions != peer.permissions)
+        });
         self.peers = next;
+        if notify {
+            self.grants.get_mut().unwrap_or_else(|e| e.into_inner()).retain(|(id, perm), lease| {
+                let keep = self.peers.get(id).is_some_and(|p| p.permissions.contains(*perm));
+                if !keep { lease.0.cancel(); }
+                keep
+            });
+            self.changes.send_replace(());
+        }
         Ok(())
+    }
+
+    pub fn lease(&self, id: &EndpointId, permission: PeerPermissions) -> Option<PermissionLease> {
+        if !self.get(id)?.permissions.contains(permission) { return None; }
+        let mut grants = self.grants.lock().unwrap_or_else(|p| p.into_inner());
+        Some(grants.entry((peer_key(id), permission))
+            .or_insert_with(|| PermissionLease(tokio_util::sync::CancellationToken::new())).clone())
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     pub fn allow(&mut self, peer: PairedPeer) -> Result<(), TransportError> {
@@ -343,6 +390,23 @@ pub fn load_or_create_device_secret(store: &dyn SecretStore) -> Result<SecretKey
 mod acl_secret_store_tests {
     use super::*;
     use rustmote_core::PeerPermissions;
+
+    #[test]
+    fn v1_acl_and_default_pairing_never_enable_new_permissions() {
+        // Frozen postcard v1 record: version, count, id, name, bits, timestamps.
+        let mut bytes = vec![1, 1];
+        bytes.extend_from_slice(&[42; 32]);
+        bytes.extend_from_slice(&[1, b'x', 0x0f, 0, 0]);
+        let old = decode_acl(&bytes).unwrap();
+        let bits = old[&[42; 32]].permissions;
+        assert_eq!(bits, PeerPermissions::DEFAULT_PAIRED);
+        assert_eq!(bits.bits(), 15);
+        for perm in [PERM_AUDIO, PERM_FILE_TRANSFER, PERM_UNATTENDED] {
+            assert!(!bits.contains(perm));
+            assert!(PeerPermissions::ALL.contains(perm));
+        }
+        assert_eq!(PeerPermissions::from_bits(0xff).bits(), 0x7f);
+    }
 
     #[test]
     fn secret_store_backed_acl_roundtrips_mutations() {

@@ -1,7 +1,7 @@
 //! `rustmote/session/1` transport: ACL gate, handshake, reliable control
 //! stream and unreliable datagram send/receive with dynamic MTU checks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -11,17 +11,17 @@ use iroh::endpoint::{Connection, RecvStream, SendDatagramError, SendStream, VarI
 use iroh::protocol::{AcceptError, ProtocolHandler};
 use iroh::EndpointId;
 use rustmote_core::{
-    PeerPermissions, SessionError, SessionEvent, SessionPhase, SessionRole, SessionState,
+    PeerPermissions, SessionError, SessionEvent, SessionRole, SessionState,
 };
 use rustmote_proto::{
     ControlMsg, DATAGRAM_HEADER_LEN, Datagram, DatagramHeader, HostCapabilities, MAX_CONTROL_FRAME,
     OsKind, PROTO_VERSION, ProtoError, decode_control, encode_control,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use crate::TransportError;
-use crate::acl::{AclStore, PairedPeer, peer_key};
+use crate::acl::{AclStore, PairedPeer, PermissionLease, peer_key};
 use crate::pairing::unix_now_secs;
 
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -31,6 +31,16 @@ pub const CLOSE_HANDSHAKE_FAILED: u32 = 2;
 pub const CLOSE_HANDSHAKE_TIMEOUT: u32 = 3;
 pub const CLOSE_NO_CONSUMER: u32 = 4;
 pub const CLOSE_REVOKED: u32 = 5;
+pub const CLOSE_DECLINED: u32 = 6;
+pub const SESSION_CONSENT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// One authenticated request. Dropping the response fails closed.
+#[derive(Debug)]
+pub struct SessionConsentRequest {
+    pub peer: PairedPeer,
+    pub respond: oneshot::Sender<bool>,
+    pub expires_at: Instant,
+}
 
 /// Bidirectional session channel: one reliable control stream plus the
 /// connection's unreliable datagram plane (no head-of-line blocking).
@@ -83,6 +93,7 @@ impl SessionIo {
             conn: conn.clone(),
             recv,
             buf: Vec::new(),
+            setup: VecDeque::new(),
         };
         Self { conn, tx, rx }
     }
@@ -182,6 +193,7 @@ pub struct SessionControlRx {
     recv: RecvStream,
     /// Accumulated stream bytes retained across cancelled `recv_control` calls.
     buf: Vec<u8>,
+    setup: VecDeque<ControlMsg>,
 }
 
 impl SessionControlRx {
@@ -190,6 +202,9 @@ impl SessionControlRx {
     /// Cancel-safe: every byte read is stored in `self.buf` before the next
     /// await, so dropping the future in a `tokio::select!` never loses framing.
     pub async fn recv_control(&mut self) -> Result<ControlMsg, TransportError> {
+        if let Some(msg) = self.setup.pop_front() {
+            return Ok(msg);
+        }
         loop {
             if self.buf.len() >= 4 {
                 let len = u32::from_le_bytes([
@@ -353,21 +368,47 @@ fn map_send_datagram(err: SendDatagramError) -> TransportError {
 /// policy implementation.
 #[derive(Debug, Clone)]
 pub struct SessionPermissionGuard {
-    peer: PairedPeer,
-    state: SessionState,
+    id: EndpointId,
+    pairing: Option<PermissionLease>,
     acl: Arc<RwLock<AclStore>>,
 }
 
 impl SessionPermissionGuard {
+    /// For the authenticated remote ID of a primary outgoing connection.
+    /// The local ACL is authoritative in both directions.
+    pub fn for_peer(acl: Arc<RwLock<AclStore>>, id: EndpointId) -> Self {
+        let pairing = acl.read().unwrap_or_else(|p| p.into_inner()).lease(&id, PeerPermissions::NONE);
+        Self { acl, id, pairing }
+    }
+
+    pub fn lease(&self, permission: PeerPermissions) -> Option<PermissionLease> {
+        let acl = self.acl.read().unwrap_or_else(|p| p.into_inner());
+        if !self.pairing.as_ref()?.active() { return None; }
+        acl.lease(&self.id, permission)
+    }
+
+    pub fn peer_id(&self) -> EndpointId {
+        self.id
+    }
+
+    pub fn changes(&self) -> watch::Receiver<()> {
+        self.acl.read().unwrap_or_else(|p| p.into_inner()).subscribe()
+    }
+
+    #[must_use]
+    pub fn has_permission(&self, permission: PeerPermissions) -> bool {
+        self.current_permissions().is_some_and(|bits| bits.contains(permission))
+    }
+
     /// Current permission bits from the live ACL.
     #[must_use]
     pub fn current_permissions(&self) -> Option<PeerPermissions> {
-        let peer = self.peer.peer_id()?;
         let acl = self
             .acl
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        acl.get(&peer).map(|paired| paired.permissions)
+        if !self.pairing.as_ref()?.active() { return None; }
+        acl.get(&self.id).map(|paired| paired.permissions)
     }
 
     /// Permission-gated check for an inbound control message.
@@ -383,14 +424,19 @@ impl SessionPermissionGuard {
             ControlMsg::VirtualDisplayRequest { .. } | ControlMsg::VirtualDisplayStop => {
                 Some(PeerPermissions::EXTENDED_DISPLAY)
             }
-            _ => None,
+            ControlMsg::AudioStart { .. }
+            | ControlMsg::AudioStop { .. }
+            | ControlMsg::AudioState { .. } => Some(PeerPermissions::AUDIO),
+            ControlMsg::Hello { .. } => return Err(SessionError::WrongPhase("duplicate hello")),
+            ControlMsg::DisplayTopology { .. }
+            | ControlMsg::VirtualDisplayAck { .. }
+            | ControlMsg::Heartbeat { .. }
+            | ControlMsg::HeartbeatAck { .. }
+            | ControlMsg::HostMetrics { .. } => None,
         };
         let Some(required) = required else {
             return Ok(());
         };
-        if self.state.phase() != SessionPhase::Active {
-            return Err(SessionError::WrongPhase("session not active"));
-        }
         let Some(permissions) = self.current_permissions() else {
             return Err(SessionError::PermissionDenied("peer is no longer paired"));
         };
@@ -407,6 +453,7 @@ pub struct AcceptedSession {
     pub io: SessionIo,
     pub peer: PairedPeer,
     pub state: SessionState,
+    pub peer_capabilities: HostCapabilities,
     acl: Arc<RwLock<AclStore>>,
 }
 
@@ -414,11 +461,12 @@ impl AcceptedSession {
     /// Permission checker usable after [`SessionIo::into_split`] consumes the I/O.
     #[must_use]
     pub fn permission_guard(&self) -> SessionPermissionGuard {
-        SessionPermissionGuard {
-            peer: self.peer.clone(),
-            state: self.state.clone(),
-            acl: self.acl.clone(),
-        }
+        SessionPermissionGuard::for_peer(self.acl.clone(), self.io.remote_id())
+    }
+
+    #[must_use]
+    pub fn has_permission(&self, permission: PeerPermissions) -> bool {
+        self.state.is_active() && self.permission_guard().has_permission(permission)
     }
 
     /// Current permission bits from the live ACL (reflects `SessionServer::set_permissions`).
@@ -445,6 +493,7 @@ pub struct SessionServer {
     active: Arc<Mutex<HashMap<[u8; 32], Vec<Connection>>>>,
     accepted_tx: mpsc::Sender<AcceptedSession>,
     handshake_timeout: Duration,
+    consent: Option<mpsc::Sender<SessionConsentRequest>>,
 }
 
 impl fmt::Debug for SessionServer {
@@ -481,9 +530,73 @@ impl SessionServer {
                 active: Arc::new(Mutex::new(HashMap::new())),
                 accepted_tx: tx,
                 handshake_timeout: DEFAULT_HANDSHAKE_TIMEOUT,
+                consent: None,
             },
             rx,
         )
+    }
+
+    /// Hosts using interactive session approval install this before routing.
+    #[must_use]
+    pub fn with_consent(mut self, consent: mpsc::Sender<SessionConsentRequest>) -> Self {
+        self.consent = Some(consent);
+        self
+    }
+
+    async fn request_consent(
+        &self,
+        channel: &mpsc::Sender<SessionConsentRequest>,
+        peer: &PairedPeer,
+        io: &mut SessionIo,
+    ) -> bool {
+        let (respond, mut decision) = oneshot::channel();
+        let request = SessionConsentRequest {
+            peer: peer.clone(),
+            respond,
+            expires_at: Instant::now() + SESSION_CONSENT_TIMEOUT,
+        };
+        let mut changes = {
+            let acl = self.acl.read().unwrap_or_else(|p| p.into_inner());
+            if !acl.contains(&io.remote_id()) || channel.try_send(request).is_err() {
+                return false;
+            }
+            acl.subscribe()
+        };
+        // v1 starts heartbeats immediately after Hello. Acknowledge those while
+        // waiting and retain only bounded setup messages. Never replay input,
+        // clipboard contents or microphone state collected before consent.
+        let mut setup = VecDeque::new();
+        let approved = timeout(SESSION_CONSENT_TIMEOUT, async {
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut decision => return result.unwrap_or(false),
+                    _ = changes.changed() => {
+                        let acl = self.acl.read().unwrap_or_else(|p| p.into_inner());
+                        if !acl.contains(&io.remote_id()) { return false; }
+                    }
+                    msg = io.recv_control() => match msg {
+                        Ok(ControlMsg::Heartbeat { ts_us }) => {
+                            if io.send_control(&ControlMsg::HeartbeatAck { echo_ts_us: ts_us }).await.is_err() {
+                                return false;
+                            }
+                        }
+                        Ok(msg @ (ControlMsg::SelectMonitor { .. } | ControlMsg::InputMode { .. }
+                            | ControlMsg::VirtualDisplayRequest { .. } | ControlMsg::VirtualDisplayStop
+                            | ControlMsg::AudioStart { .. } | ControlMsg::AudioStop { .. })) => {
+                            if setup.len() >= 8 { return false; }
+                            setup.push_back(msg);
+                        }
+                        Err(_) | Ok(ControlMsg::Hello { .. }) => return false,
+                        Ok(_) => {}
+                    },
+                }
+            }
+        }).await.unwrap_or(false);
+        if approved {
+            io.rx.setup = setup;
+        }
+        approved
     }
 
     #[must_use]
@@ -517,12 +630,13 @@ impl SessionServer {
     /// Accept one incoming session connection.
     pub async fn accept_connection(&self, conn: Connection) -> Result<(), TransportError> {
         let remote = conn.remote_id();
-        let peer = {
+        let (peer, pairing, unattended) = {
             let acl = self
                 .acl
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            acl.get(&remote).cloned()
+            (acl.get(&remote).cloned(), acl.lease(&remote, PeerPermissions::NONE),
+             acl.lease(&remote, PeerPermissions::UNATTENDED))
         };
         let Some(mut peer) = peer else {
             // Reject before accepting any stream or reading any control bytes.
@@ -546,6 +660,7 @@ impl SessionServer {
             let ControlMsg::Hello {
                 proto_version,
                 device_name,
+                capabilities,
                 ..
             } = msg
             else {
@@ -560,16 +675,10 @@ impl SessionServer {
                 },
                 Instant::now(),
             )?;
-            state.step(
-                SessionEvent::Authorized {
-                    permissions: peer.permissions,
-                },
-                Instant::now(),
-            )?;
-            Ok::<_, TransportError>((io, state))
+            Ok::<_, TransportError>((io, state, capabilities))
         };
 
-        let (io, state) = match timeout(self.handshake_timeout, handshake).await {
+        let (mut io, mut state, peer_capabilities) = match timeout(self.handshake_timeout, handshake).await {
             Ok(Ok(value)) => value,
             Ok(Err(err)) => {
                 conn.close(
@@ -587,6 +696,15 @@ impl SessionServer {
             }
         };
 
+        let mut auto_approved = false;
+        if let Some(channel) = &self.consent {
+            auto_approved = peer.permissions.contains(PeerPermissions::UNATTENDED);
+            if !auto_approved && !self.request_consent(channel, &peer, &mut io).await {
+                conn.close(VarInt::from_u32(CLOSE_DECLINED), b"rustmote: session declined");
+                return Ok(());
+            }
+        }
+
         // Atomically re-check ACL, update last_seen (persisted off the async
         // worker), and register the connection under the same lock ordering
         // as `revoke_peer` (ACL write -> active mutex). A peer revoked during
@@ -600,6 +718,11 @@ impl SessionServer {
                 let mut acl_guard = acl
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !pairing.is_some_and(|p| p.active())
+                    || (auto_approved && !unattended.is_some_and(|p| p.active()))
+                {
+                    return Ok(None);
+                }
                 if !acl_guard.touch(&remote, now_us)? {
                     return Ok(None);
                 }
@@ -678,9 +801,11 @@ impl SessionServer {
             });
         }
 
+        state.step(SessionEvent::Authorized { permissions: peer.permissions }, Instant::now())?;
         let accepted = AcceptedSession {
             io,
             peer,
+            peer_capabilities,
             state,
             acl: Arc::clone(&self.acl),
         };
@@ -759,31 +884,28 @@ mod tests {
         };
         let mut acl = AclStore::in_memory();
         acl.allow(peer.clone()).unwrap();
-        let now = Instant::now();
-        let mut state = SessionState::new(SessionRole::Host, now);
-        state
-            .step(SessionEvent::HelloSent, now)
-            .expect("hello sent");
-        state
-            .step(
-                SessionEvent::HelloReceived {
-                    proto_version: PROTO_VERSION,
-                    device_name_len: 4,
-                },
-                now,
-            )
-            .expect("hello received");
-        state
-            .step(SessionEvent::Authorized { permissions }, now)
-            .expect("authorized");
-        (
-            SessionPermissionGuard {
-                peer,
-                state,
-                acl: Arc::new(RwLock::new(acl)),
-            },
-            id,
-        )
+        (SessionPermissionGuard::for_peer(Arc::new(RwLock::new(acl)), id), id)
+    }
+
+    #[test]
+    fn audio_grant_is_live_and_revoke_is_fail_closed() {
+        use rustmote_proto::AudioChannel::Mic;
+        let (guard, id) = active_guard(PeerPermissions::DEFAULT_PAIRED);
+        let mut changes = guard.changes();
+        let messages = [
+            ControlMsg::AudioStart { channel: Mic, sample_rate_hz: 48_000, channels: 1 },
+            ControlMsg::AudioStop { channel: Mic },
+            ControlMsg::AudioState { channel: Mic, active: true },
+        ];
+        assert!(messages.iter().all(|m| guard.check_control_permission(m).is_err()));
+        guard.acl.write().unwrap().set_permissions(&id, PeerPermissions::AUDIO).unwrap();
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        assert!(messages.iter().all(|m| guard.check_control_permission(m).is_ok()));
+        guard.acl.write().unwrap().revoke(&id).unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert!(!guard.has_permission(PeerPermissions::AUDIO));
+        assert!(messages.iter().all(|m| guard.check_control_permission(m).is_err()));
     }
 
     #[test]

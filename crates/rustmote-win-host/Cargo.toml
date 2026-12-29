@@ -7,6 +7,8 @@ description = "Windows host capture, zero-copy hardware H.264 encode, cursor sep
 
 [target.'cfg(windows)'.dependencies]
 blake3 = "1"
+bytemuck = "1"
+wasapi = "0.27"
 bytes = "1"
 openh264 = { version = "0.9", default-features = false, features = ["source"] }
 rustmote-core = { path = "../rustmote-core" }
@@ -29,6 +31,8 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Media_MediaFoundation",
     "Win32_Security",
     "Win32_Security_Cryptography",

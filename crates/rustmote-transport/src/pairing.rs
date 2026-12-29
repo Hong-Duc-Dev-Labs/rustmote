@@ -150,8 +150,7 @@ impl QrPairingPayload {
     pub fn relay(&self) -> Result<Option<RelayUrl>, TransportError> {
         match &self.relay_url {
             None => Ok(None),
-            Some(raw) => raw
-                .parse()
+            Some(raw) => crate::endpoint::parse_relay_url(raw)
                 .map(Some)
                 .map_err(|_| TransportError::Pairing("invalid relay_url in QR payload".to_string())),
         }
@@ -1060,7 +1059,7 @@ async fn finish_client_handshake(
                 peer: PairedPeer {
                     endpoint_id: peer_key(host_id),
                     display_name: host_name.to_string(),
-                    permissions: PeerPermissions::ALL,
+                    permissions: PeerPermissions::DEFAULT_PAIRED,
                     paired_at_us: now_us,
                     last_seen_us: now_us,
                 },

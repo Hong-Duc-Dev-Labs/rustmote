@@ -6,7 +6,7 @@ pub mod datagram;
 
 pub use capabilities::HostCapabilities;
 pub use control::{
-    ControlMsg, EditorAction, ImeEvent, InputEvent, MAX_CLIPBOARD_BYTES, MAX_CONTROL_FRAME,
+    AudioChannel, ControlMsg, EditorAction, ImeEvent, InputEvent, MAX_CLIPBOARD_BYTES, MAX_CONTROL_FRAME,
     MAX_DIMENSION, MAX_IME_TEXT_BYTES, MAX_MONITORS, Modifiers, MonitorInfo, Orientation, OsKind,
     PROTO_VERSION, PointerButton, PositionHint, TouchPhase, decode_control, encode_control,
 };

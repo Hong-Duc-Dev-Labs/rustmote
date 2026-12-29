@@ -107,6 +107,23 @@ pub enum InputEvent {
     Ime(ImeEvent),
 }
 
+/// IDs also occupy the monitor byte of an audio datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum AudioChannel {
+    System = 0,
+    Mic = 1,
+}
+
+impl AudioChannel {
+    pub const fn channels(self) -> u8 {
+        match self {
+            Self::System => 2,
+            Self::Mic => 1,
+        }
+    }
+}
+
 /// Reliable control-plane message carried over a length-prefixed bidirectional QUIC stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMsg {
@@ -178,6 +195,14 @@ pub enum ControlMsg {
     InputMode {
         raw_scancode: bool,
     },
+    // Append only. Postcard encodes the ordinal on the v1 control stream.
+    AudioStart {
+        channel: AudioChannel,
+        sample_rate_hz: u32,
+        channels: u8,
+    },
+    AudioStop { channel: AudioChannel },
+    AudioState { channel: AudioChannel, active: bool },
 }
 
 fn check_len(name: &'static str, len: usize, max: usize) -> Result<(), ProtoError> {
@@ -380,7 +405,15 @@ impl ControlMsg {
                 }
                 Ok(())
             }
-            Self::PliRequest { .. }
+            Self::AudioStart { channel, sample_rate_hz, channels } => {
+                if *sample_rate_hz != 48_000 || *channels != channel.channels() {
+                    return Err(ProtoError::Malformed("unsupported audio format"));
+                }
+                Ok(())
+            }
+            Self::AudioStop { .. }
+            | Self::AudioState { .. }
+            | Self::PliRequest { .. }
             | Self::Heartbeat { .. }
             | Self::HeartbeatAck { .. }
             | Self::InputMode { .. }

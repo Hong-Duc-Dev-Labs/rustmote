@@ -768,7 +768,7 @@ mod win {
                 }
                 DatagramKind::CursorPos => self.cursor_pos_datagrams += 1,
                 DatagramKind::CursorShape => self.cursor_shape_datagrams += 1,
-                DatagramKind::AudioReserved => {}
+                DatagramKind::Audio => {}
             }
         }
 
