@@ -1,6 +1,6 @@
 {
   "tool": "rustmote-bench 0.1.0",
-  "generated_at_unix_s": 1798511628,
+  "generated_at_unix_s": 1798514166,
   "host": {
     "os": "windows x86_64",
     "gpu_adapters": [
@@ -30,95 +30,95 @@
     "height": 1080,
     "source_width": 1920,
     "source_height": 1080,
-    "frames_captured": 1315,
-    "frames_encoded": 1315,
+    "frames_captured": 1439,
+    "frames_encoded": 1439,
     "idr_frames": 9,
-    "p_frames": 1306,
-    "frames_skipped_static": 349,
-    "cursor_datagrams": 401,
+    "p_frames": 1430,
+    "frames_skipped_static": 379,
+    "cursor_datagrams": 438,
     "capture_ms": {
-      "samples": 1315,
-      "p50_ms": 0.4884999990463257,
-      "p95_ms": 0.9752999544143677,
-      "p99_ms": 1.2551000118255615
+      "samples": 1439,
+      "p50_ms": 0.573199987411499,
+      "p95_ms": 1.092400074005127,
+      "p99_ms": 1.3838999271392822
     },
     "encode_ms": {
-      "samples": 1315,
-      "p50_ms": 3.5841000080108643,
-      "p95_ms": 4.389400005340576,
-      "p99_ms": 4.9228997230529785
+      "samples": 1439,
+      "p50_ms": 3.680999994277954,
+      "p95_ms": 4.446499824523926,
+      "p99_ms": 5.130499839782715
     },
     "last_error": null
   },
   "window": {
-    "seconds": 10.0955456,
-    "frames_decoded": 1075,
-    "frames_rendered": 1075,
+    "seconds": 10.032068,
+    "frames_decoded": 1069,
+    "frames_rendered": 1069,
     "present_timeouts": 0,
     "decode_errors": 0,
     "submit_errors": 0,
     "empty_decode_calls": 0,
     "flushes": 0,
-    "video_datagrams": 7701,
-    "cursor_pos_datagrams": 331,
+    "video_datagrams": 6991,
+    "cursor_pos_datagrams": 330,
     "cursor_shape_datagrams": 0,
-    "fps": 106.48260555625642,
+    "fps": 106.5582888792221,
     "reassembly_ms": {
-      "samples": 1075,
-      "mean_ms": 0.007623255813953474,
-      "p50_ms": 0.0058000000000000005,
-      "p95_ms": 0.015400000000000002,
-      "p99_ms": 0.0312,
-      "max_ms": 0.10919999999999999
+      "samples": 1069,
+      "mean_ms": 0.008369036482694115,
+      "p50_ms": 0.0066,
+      "p95_ms": 0.018199999999999997,
+      "p99_ms": 0.0339,
+      "max_ms": 0.1326
     },
     "decode_ms": {
-      "samples": 1075,
-      "mean_ms": 3.348282976744189,
-      "p50_ms": 3.0619,
-      "p95_ms": 5.2674,
-      "p99_ms": 6.5451,
-      "max_ms": 21.038
+      "samples": 1069,
+      "mean_ms": 3.718583068288117,
+      "p50_ms": 3.3787000000000003,
+      "p95_ms": 6.2689,
+      "p99_ms": 7.1499,
+      "max_ms": 20.5776
     },
     "present_gpu_ms": {
-      "samples": 1075,
-      "mean_ms": 0.5565609302325581,
-      "p50_ms": 0.48,
-      "p95_ms": 0.996,
-      "p99_ms": 1.23,
-      "max_ms": 1.692
+      "samples": 1069,
+      "mean_ms": 0.5860991580916743,
+      "p50_ms": 0.515,
+      "p95_ms": 0.979,
+      "p99_ms": 1.277,
+      "max_ms": 1.833
     },
     "quic_one_way_ms": {
-      "samples": 8032,
-      "mean_ms": 0.4840872260956186,
-      "p50_ms": 0.3689,
-      "p95_ms": 1.0813000000000001,
-      "p99_ms": 1.8998000000000002,
-      "max_ms": 2.3456
+      "samples": 7321,
+      "mean_ms": 0.5544903155306653,
+      "p50_ms": 0.4235,
+      "p95_ms": 1.2927,
+      "p99_ms": 2.1355,
+      "max_ms": 2.8474
     },
     "quic_rtt_ms": {
-      "samples": 431,
-      "mean_ms": 0.3674937354988398,
-      "p50_ms": 0.3169,
-      "p95_ms": 0.733,
-      "p99_ms": 0.8984000000000001,
-      "max_ms": 1.1585
+      "samples": 429,
+      "mean_ms": 0.42806060606060603,
+      "p50_ms": 0.3792,
+      "p95_ms": 0.7918,
+      "p99_ms": 1.1138000000000001,
+      "max_ms": 1.325
     },
     "quic_half_rtt_ms": {
-      "samples": 431,
-      "mean_ms": 0.1837468677494199,
-      "p50_ms": 0.15845,
-      "p95_ms": 0.3665,
-      "p99_ms": 0.44920000000000004,
-      "max_ms": 0.57925
+      "samples": 429,
+      "mean_ms": 0.21403030303030302,
+      "p50_ms": 0.1896,
+      "p95_ms": 0.3959,
+      "p99_ms": 0.5569000000000001,
+      "max_ms": 0.6625
     }
   },
   "end_to_end": {
-    "internal_composite_p50_ms": 7.778750007057191,
-    "internal_composite_p95_ms": 12.009999959754944,
-    "modeled_wan_p95_ms": 32.00999995975494,
+    "internal_composite_p50_ms": 8.344099981689453,
+    "internal_composite_p95_ms": 13.200899898529052,
+    "modeled_wan_p95_ms": 33.20089989852905,
     "modeled_wan_note": "Local loopback composite p95 + configured 20.0 ms one-way WAN delay; not a live WAN measurement",
-    "forced_idr_ms": 21.881500000000003,
-    "lazy_teardown_ms": 35.124900000000004,
+    "forced_idr_ms": 36.8324,
+    "lazy_teardown_ms": 37.4634,
     "lan_target_p95_ms": 40.0,
     "wan_target_p95_ms": 100.0
   },
