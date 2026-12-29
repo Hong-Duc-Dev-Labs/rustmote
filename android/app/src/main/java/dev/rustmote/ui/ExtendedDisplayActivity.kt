@@ -352,11 +352,24 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         // follows the display-cutout insets instead.
         root.setOnApplyWindowInsetsListener { _, insets ->
             val cutout = displayCutoutInsets(insets)
+            val left = dp(10) + cutout[0]
+            val right = dp(10) + cutout[2]
+            val top = dp(10) + cutout[1]
             (topRow.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
-                params.topMargin = dp(10) + cutout[1]
-                params.marginStart = dp(10) + cutout[0]
-                params.marginEnd = dp(10) + cutout[2]
+                params.topMargin = top
+                // Raw left/right margins: cutout sides are physical, so RTL
+                // must not swap which edge clears the notch.
+                params.marginStart = 0
+                params.marginEnd = 0
+                params.leftMargin = left
+                params.rightMargin = right
                 topRow.layoutParams = params
+            }
+            (hudText.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
+                params.leftMargin = dp(12) + cutout[0]
+                params.rightMargin = dp(12) + cutout[2]
+                params.bottomMargin = dp(14) + cutout[3]
+                hudText.layoutParams = params
             }
             insets
         }
@@ -368,10 +381,12 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     }
 
     /** Widest the scrolling toolbar may get before it starts hiding the pill. */
-    private fun toolbarWidthCap(): Int = min(
-        dp(360),
-        (metricsWidth() - dp(200)).coerceAtLeast(dp(150)),
-    )
+    private fun toolbarWidthCap(): Int {
+        // Prefer the window's own width (split-screen/multi-window), falling
+        // back to the physical panel before the first layout pass.
+        val width = if (::root.isInitialized && root.width > 0) root.width else metricsWidth()
+        return min(dp(360), (width - dp(200)).coerceAtLeast(dp(150)))
+    }
 
     private fun updateToolbarCap() {
         if (!::toolbarScroll.isInitialized) return
@@ -476,6 +491,9 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     private fun toggleToolbar() {
         if (toolbar.visibility == View.VISIBLE) {
             toolbar.visibility = View.GONE
+            // Collapse the scroll container in the same frame; otherwise its
+            // reserved width keeps squeezing the status text until the timer.
+            applyToolbarVisibility(false)
             pillAutoHide.touch(SystemClock.uptimeMillis())
         } else {
             revealToolbar(showTools = true)

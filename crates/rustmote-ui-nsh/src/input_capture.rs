@@ -710,6 +710,38 @@ mod tests {
             normalize_viewport_point(1400.0, 800.0, 96.0, 800.0, 20.0, 1920, 1080, 0.0)
                 .is_none()
         );
+        // Header band: the spec puts it at 52pt, so a point 0.5pt above the
+        // bottom edge is still outside the video and below it is inside.
+        assert!(normalize_viewport_point(1400.0, 800.0, 96.0, 800.0, 20.0, 1920, 1080, 0.0).is_none());
+        assert!(
+            normalize_viewport_point(
+                1400.0,
+                800.0,
+                96.0,
+                800.0,
+                HEADER_LOGICAL_HEIGHT - 0.5,
+                1920,
+                1080,
+                0.0,
+            )
+            .is_none(),
+            "the header band must not receive remote pointer events"
+        );
+        assert!(
+            normalize_viewport_point(
+                1400.0,
+                800.0,
+                96.0,
+                800.0,
+                HEADER_LOGICAL_HEIGHT + 0.5,
+                1920,
+                1080,
+                0.0,
+            )
+            .is_some(),
+            "the first point below the header is inside the video"
+        );
+
         // Unknown video size or degenerate window.
         assert!(normalize_viewport_point(1400.0, 800.0, 96.0, 800.0, 400.0, 0, 0, 0.0).is_none());
         assert!(normalize_viewport_point(0.0, 0.0, 96.0, 0.0, 0.0, 1920, 1080, 0.0).is_none());
@@ -729,6 +761,20 @@ mod tests {
         )
         .expect("inside at 150%");
         assert!(u.abs() < 1e-4);
+        assert!(
+            normalize_viewport_point(
+                2000.0,
+                1300.0,
+                144.0,
+                800.0,
+                scaled_header - 0.5,
+                1920,
+                1080,
+                0.0,
+            )
+            .is_none(),
+            "the 150% DPI header band must stay outside the viewport"
+        );
     }
 
     #[test]

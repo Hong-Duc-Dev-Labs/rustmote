@@ -132,9 +132,16 @@ class ConnectionSettings(private val activity: Activity) {
             }
             val description = Studio.label(activity, grant.description, Studio.MUTE, 11.5f).apply {
                 setPadding(dp(36), 0, 0, dp(4))
+                // The checkbox already announces the merged title+description.
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
+            box.contentDescription = "${grant.title}. ${grant.description}"
             val row = LinearLayout(activity).apply {
                 orientation = LinearLayout.VERTICAL
+                // Tapping the description toggles the grant too: the row is one
+                // target, and the checkbox stays the single source of state.
+                isClickable = true
+                setOnClickListener { box.toggle() }
                 addView(box)
                 addView(description)
             }

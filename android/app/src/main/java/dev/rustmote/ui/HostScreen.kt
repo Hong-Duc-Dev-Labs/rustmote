@@ -45,6 +45,20 @@ class HostScreen(private val activity: MainActivity) {
 
     private var hosting = false
 
+    /** The manifest keeps the activity alive across rotation, so the QR side
+     *  is recomputed on configuration changes instead of freezing at open. */
+    fun updateQrSize() {
+        // Cap the QR on short screens: 42% of the panel height keeps the PIN
+        // and its instructions on-screen in landscape and on small phones.
+        val side = min(
+            Studio.dp(activity, 260),
+            (activity.resources.displayMetrics.heightPixels * 0.42f).toInt(),
+        ).coerceAtLeast(Studio.dp(activity, 120))
+        qrImage.layoutParams = LinearLayout.LayoutParams(side, side).apply {
+            topMargin = Studio.dp(activity, 6)
+        }
+    }
+
     init {
         val content = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
@@ -190,15 +204,7 @@ class HostScreen(private val activity: MainActivity) {
             },
         )
         qrImage.apply {
-            // Cap the QR on short screens: 42% of the panel height keeps the PIN
-            // and its instructions on-screen in landscape and on small phones.
-            val side = min(
-                Studio.dp(activity, 260),
-                (activity.resources.displayMetrics.heightPixels * 0.42f).toInt(),
-            ).coerceAtLeast(Studio.dp(activity, 120))
-            layoutParams = LinearLayout.LayoutParams(side, side).apply {
-                topMargin = Studio.dp(activity, 6)
-            }
+            updateQrSize()
             scaleType = ImageView.ScaleType.FIT_CENTER
             background = Studio.rounded(activity, Color.WHITE, 14f)
             setPadding(Studio.dp(activity, 12), Studio.dp(activity, 12), Studio.dp(activity, 12), Studio.dp(activity, 12))

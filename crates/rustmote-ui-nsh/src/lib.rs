@@ -334,7 +334,7 @@ pub fn App() -> impl IntoElement {
                                                 cancel.answer_revoke(&peer.endpoint_id, false);
                                             }
                                         }))
-                                        .child(ghost_button("Revoke", ui::BAD, ui::BAD_SOFT, move || {
+                                        .child(danger_button("Revoke", move || {
                                             if let Some(peer) = snapshot.get_untracked().revoke_prompt {
                                                 approve.answer_revoke(&peer.endpoint_id, true);
                                             }
@@ -616,7 +616,7 @@ fn cmd_button(
         .hover(move |s| s.bg(rgb(bg_hover)))
         // A press reads past hover: the same lift, dimmed a step.
         .active(move |s| s.bg(rgb(bg_hover)).opacity(0.9))
-        .focus_visible(|s| s.border_1().border_color(rgb(ui::FOCUS)))
+        .focus_visible(|s| s.outline(px(1.0)).outline_color(rgb(ui::FOCUS)))
         .on_press(move || on_press());
     if let Some(glyph) = glyph {
         button = button.child(glyph);
@@ -669,24 +669,7 @@ fn ghost_button_icon(
 
 #[cfg(windows)]
 fn ghost_button(label: impl Into<String>, fg: u32, hover_bg: u32, on_press: impl Fn() + 'static) -> View {
-    let label: String = label.into();
-    view()
-        .px_3()
-        .py_1()
-        .rounded(px(ui::R_CTL))
-        .bg(rgb(ui::CTL))
-        .cursor_pointer()
-        .hover(move |s| s.bg(rgb(hover_bg)))
-        // A press reads past hover: the same lift, dimmed a step.
-        .active(move |s| s.bg(rgb(hover_bg)).opacity(0.9))
-        .focus_visible(|s| s.border_1().border_color(rgb(ui::FOCUS)))
-        .on_press(move || on_press())
-        .child(
-            text(label)
-                .text_size(px(ui::T_BODY))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(fg)),
-        )
+    cmd_button(label, None, ui::CTL, hover_bg, fg, on_press)
 }
 
 /// The one destructive action style: a soft red tile that turns solid red on
@@ -705,7 +688,7 @@ fn danger_button(label: impl Into<String>, on_press: impl Fn() + 'static) -> Vie
         .cursor_pointer()
         .hover(|s| s.bg(rgb(ui::BAD)))
         .active(|s| s.bg(rgb(ui::BAD)))
-        .focus_visible(|s| s.border_1().border_color(rgb(ui::FOCUS)))
+        .focus_visible(|s| s.outline(px(1.0)).outline_color(rgb(ui::FOCUS)))
         .on_press(move || on_press())
         .child(
             text(label)
@@ -751,7 +734,6 @@ fn text_field(value: Signal<String>, placeholder: &'static str) -> View {
         .border_1()
         .border_color(rgba(ui::EDGE_HI_RGBA))
         .hover(|s| s.border_color(rgb(ui::FOCUS)))
-        .focus_visible(|s| s.border_1().border_color(rgb(ui::FOCUS)).bg(rgb(ui::CTL)))
         // The frame itself is not focusable: the ring follows the input in it.
         .focus_within(|s| s.border_color(rgb(ui::FOCUS)))
         .child(
@@ -766,6 +748,7 @@ fn text_field(value: Signal<String>, placeholder: &'static str) -> View {
 
 #[cfg(windows)]
 fn header(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
+    let copied = signal(false);
     let copy_controller = controller.clone();
     let hud_controller = controller.clone();
     let pointer_controller = controller.clone();
@@ -844,20 +827,26 @@ fn header(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> 
                 .flex_row()
                 .items_center()
                 .gap_2()
+                .min_w(px(0.0))
+                .overflow_hidden()
                 .child(
                     view()
                         .h(px(26.0))
+                        .min_w(px(0.0))
+                        .max_w(px(232.0))
                         .flex_row()
                         .items_center()
                         .gap_2()
                         .px(px(9.0))
                         .rounded(px(ui::R_TILE))
-                        .bg(rgb(ui::CTL))
+                        .bg(rgb(ui::TILE))
                         .border_1()
                         .border_color(rgba(ui::HEADER_RING_RGBA))
                         .child(chip_label("ID", ui::MUTE))
                         .child(
-                            view().overflow_hidden().child(
+                            // Only the endpoint truncates when the window narrows;
+                            // the copy button keeps its 20pt hit area.
+                            view().flex_1().min_w(px(0.0)).overflow_hidden().child(
                                 text(move || short_endpoint(&snapshot.get().endpoint_id))
                                     .truncate()
                                     .text_size(px(11.5))
@@ -876,11 +865,32 @@ fn header(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> 
                                 .h(px(20.0))
                                 .rounded(px(ui::R_KBD))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
-                                .on_press(move || {
-                                    let _ = set_clipboard_text(copy_controller.endpoint_id());
+                                .bg(move || {
+                                    if copied.get() {
+                                        rgb(ui::GOOD_SOFT)
+                                    } else {
+                                        rgba(0u32)
+                                    }
                                 })
-                                .child(crate::icons::copy(14.0, ui::MUTE)),
+                                .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
+                                .focus_visible(|s| s.outline(px(1.0)).outline_color(rgb(ui::FOCUS)))
+                                .on_press(move || {
+                                    drop(set_clipboard_text(copy_controller.endpoint_id()));
+                                    copied.set(true);
+                                    let copied = copied;
+                                    spawn(async move {
+                                        timer(std::time::Duration::from_millis(1200)).await;
+                                        copied.set(false);
+                                    });
+                                })
+                                .child(when(
+                                    move || copied.get(),
+                                    move || crate::icons::check(14.0, ui::GOOD),
+                                ))
+                                .child(when(
+                                    move || !copied.get(),
+                                    move || crate::icons::copy(14.0, ui::MUTE),
+                                )),
                         ),
                 )
                 .child(when(
@@ -893,10 +903,12 @@ fn header(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> 
                             .gap_1()
                             .child(
                                 text(move || {
-                                    format!(
-                                        "{} VIEWER",
-                                        snapshot.get().host_sessions
-                                    )
+                                    let count = snapshot.get().host_sessions;
+                                    if count == 1 {
+                                        "1 VIEWER".to_string()
+                                    } else {
+                                        format!("{count} VIEWERS")
+                                    }
                                 })
                                 .text_size(px(ui::T_MICRO))
                                 .font_weight(FontWeight::SEMIBOLD)
@@ -975,22 +987,30 @@ fn header(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> 
                         ),
                 )
                 .child(header_icon_button(
-                    crate::icons::hud(16.0, ui::INK),
+                    kubai_icons_nsh::line::layout_dashboard(),
+                    "Telemetry HUD",
                     move || snapshot.get().viewer.hud_visible,
                     move || hud_controller.toggle_hud(),
                 ))
                 .child(header_icon_button(
-                    crate::icons::pointer(16.0, ui::INK),
-                    move || snapshot.get().viewer.pointer_capture,
+                    kubai_icons_nsh::line::mouse_pointer_click(),
+                    "Mouse capture",
+                    move || {
+                        snapshot.get().viewer.connected
+                            && snapshot.get().viewer.pointer_capture
+                    },
                     move || pointer_controller.toggle_pointer_capture(),
                 )),
         )
 }
 
-/// A 30x30 square icon button: no label, so the icon colour carries the state.
+/// A 30x30 square icon button: the glyph tint (INK -> COMMIT) and the soft
+/// tile both follow the state, and the icon carries its label for screen
+/// readers.
 #[cfg(windows)]
 fn header_icon_button(
-    glyph: impl IntoElement + 'static,
+    glyph: impl Into<kubai_icons_nsh::LineSource> + 'static,
+    label: &'static str,
     active: impl Fn() -> bool + Copy + 'static,
     on_press: impl Fn() + 'static,
 ) -> View {
@@ -1012,9 +1032,16 @@ fn header_icon_button(
         })
         .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
         .active(|s| s.bg(rgb(ui::CTL_HOVER)).opacity(0.9))
-        .focus_visible(|s| s.border_1().border_color(rgb(ui::FOCUS)))
+        .focus_visible(|s| s.outline(px(1.0)).outline_color(rgb(ui::FOCUS)))
         .on_press(move || on_press())
-        .child(glyph)
+        .child(crate::icons::toggle(
+            glyph,
+            16.0,
+            label,
+            active,
+            ui::COMMIT,
+            ui::INK,
+        ))
 }
 
 #[cfg(windows)]
@@ -1535,15 +1562,10 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                                     PeerPermissions::DEFAULT_PAIRED.bits(),
                                 );
                             }))
-                            .child(ghost_button(
-                                "Reject",
-                                ui::BAD,
-                                ui::BAD_SOFT,
-                                move || {
-                                    reject_controller
-                                        .approve_pairing(pending.get_untracked().id, 0);
-                                },
-                            )),
+                            .child(danger_button("Reject", move || {
+                                reject_controller
+                                    .approve_pairing(pending.get_untracked().id, 0);
+                            })),
                     )
             },
         ))
@@ -2072,14 +2094,9 @@ fn viewer_section(
                                 connect_controller.record(format!("Connect failed: {err}"));
                             }
                         }))
-                        .child(ghost_button(
-                            "Disconnect",
-                            ui::BAD,
-                            ui::BAD_SOFT,
-                            move || {
-                                disconnect_controller.disconnect_viewer();
-                            },
-                        )),
+                        .child(danger_button("Disconnect", move || {
+                            disconnect_controller.disconnect_viewer();
+                        })),
                 ),
         )
         // Monitor switcher
@@ -2721,7 +2738,7 @@ fn stage_overlay(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                             ),
                         )
                         .child(ghost_button("Copy", ui::INK, ui::CTL_HOVER, move || {
-                            let _ = set_clipboard_text(copy_controller.endpoint_id());
+                            drop(set_clipboard_text(copy_controller.endpoint_id()));
                         })),
                 )
                 .child(

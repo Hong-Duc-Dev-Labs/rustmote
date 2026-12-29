@@ -109,3 +109,39 @@ pub fn check(size: f32, color: u32) -> impl IntoElement {
 pub fn add(size: f32, color: u32) -> impl IntoElement {
     icon(line::plus(), size, color)
 }
+
+/// A toggle glyph whose tint follows the active state (COMMIT when on, MUTE
+/// when off) instead of relying on the button background alone.
+pub fn toggle(
+    source: impl Into<LineSource> + 'static,
+    size: f32,
+    label: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_color: u32,
+    off_color: u32,
+) -> impl IntoElement {
+    line_icon()
+        .icon(source)
+        .size(size)
+        .stroke_width(stroke_for(size))
+        .label(move || Some(SharedString::from(format!(
+            "{label}, {}",
+            if active() { "on" } else { "off" }
+        ))))
+        .color(move || Some(Hsla::from(rgb(if active() { on_color } else { off_color }))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stroke_stays_optically_even_across_sizes() {
+        assert!((stroke_for(SMALL) - 2.2).abs() < 1e-6);
+        assert!((stroke_for(MEDIUM) - 1.95).abs() < 1e-6);
+        assert!((stroke_for(LARGE) - 1.6).abs() < 1e-6);
+        // Clamped outside the supported range instead of thinning out.
+        assert_eq!(stroke_for(40.0), 1.6);
+        assert_eq!(stroke_for(8.0), 2.2);
+    }
+}

@@ -40,6 +40,21 @@ class PeerAccessFormatTest {
         )
     }
 
+    @Test fun decodeRejectsMasksOutsideTheSevenKnownBits() {
+        val rows = PeerAccess.decode(
+            "a\t0\tZero\n" +
+                "b\t127\tFull\n" +
+                "c\t128\tTooHigh\n" +
+                "d\t-1\tNegative\n" +
+                "e\t\tEmpty\n" +
+                "f\t127\tWithTabs\tignored",
+        )
+        assertEquals(listOf("a", "b", "f"), rows.map { it.endpoint })
+        assertEquals(0, rows[0].bits)
+        assertEquals(127, rows[1].bits)
+        assertEquals("WithTabs\tignored", rows[2].name)
+    }
+
     @Test fun everyGrantedBitIsReversible() {
         val all = PeerAccess("ep", PeerAccess.ALL_PERMISSIONS_MASK, "peer")
         val cleared = listOf(

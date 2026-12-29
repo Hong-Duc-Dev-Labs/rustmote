@@ -158,7 +158,10 @@ object Studio {
         val baseTop = root.paddingTop
         val baseRight = root.paddingRight
         val baseBottom = root.paddingBottom
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        // API 35+ enforces edge-to-edge and ignores this flag; limiting the
+        // call to 30..34 avoids the deprecation path without changing 35+.
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.R..Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            @Suppress("DEPRECATION")
             hostingActivity(root.context)?.window?.setDecorFitsSystemWindows(false)
         }
         root.setOnApplyWindowInsetsListener { view, insets ->

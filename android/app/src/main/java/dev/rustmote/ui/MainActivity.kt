@@ -194,6 +194,11 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         if (!viewerShown && !hostShown) refreshHome()
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        hostScreen?.updateQrSize()
+    }
+
     override fun onPause() {
         viewerScreen?.audioControls?.pause()
         hostScreen?.transferPanel?.pause()
