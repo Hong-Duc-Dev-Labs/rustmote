@@ -204,7 +204,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     }
 
     private fun buildUi() {
-        Cyber.applyWindow(this)
+        Studio.applyWindow(this)
         viewport = RemoteViewportSurface(this).apply {
             onRequestKeyframe = {
                 val monitor = if (streamMonitorId != 0) streamMonitorId else machine.monitorId
@@ -217,17 +217,18 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             setOnTouchListener { _, event -> handleTouch(event) }
         }
         cursorOverlay = CursorOverlayView(this)
-        root = FrameLayout(this).apply { setBackgroundColor(Cyber.BG) }
+        root = FrameLayout(this).apply { setBackgroundColor(Studio.STAGE) }
         root.addView(viewport, FrameLayout.LayoutParams(MATCH, MATCH))
         root.addView(cursorOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
 
         statusText = TextView(this).apply {
-            setTextColor(Cyber.TEXT)
+            setTextColor(Studio.INK)
             textSize = 11f
-            typeface = Cyber.mono(this@ExtendedDisplayActivity, Cyber.WEIGHT_SEMIBOLD)
+            typeface = Studio.mono(this@ExtendedDisplayActivity, Studio.WEIGHT_SEMIBOLD)
+            fontFeatureSettings = "tnum"
             maxLines = 2
             setPadding(dp(14), dp(8), dp(14), dp(8))
-            background = Cyber.rounded(this@ExtendedDisplayActivity, 0xE60D111A.toInt(), 14f, Cyber.BORDER, 1f)
+            background = Studio.rounded(this@ExtendedDisplayActivity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
         }
         root.addView(
             statusText,
@@ -237,13 +238,14 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             },
         )
         hudText = TextView(this).apply {
-            setTextColor(Cyber.ACCENT)
+            setTextColor(Studio.INK)
             textSize = 11f
-            typeface = Cyber.mono(this@ExtendedDisplayActivity, Cyber.WEIGHT_SEMIBOLD)
-            letterSpacing = 0.04f
+            typeface = Studio.mono(this@ExtendedDisplayActivity, Studio.WEIGHT_SEMIBOLD)
+            fontFeatureSettings = "tnum"
+            letterSpacing = 0.02f
             text = "FPS — · DEC — ms · LINK"
             setPadding(dp(12), dp(6), dp(12), dp(6))
-            background = Cyber.rounded(this@ExtendedDisplayActivity, 0xCC0D111A.toInt(), 14f, Cyber.ACCENT_SOFT, 1f)
+            background = Studio.rounded(this@ExtendedDisplayActivity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
         }
         root.addView(
             hudText,
@@ -253,8 +255,8 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             },
         )
 
-        // Floating auto-hide pill toolbar: sleek obsidian glass with cyan accent.
-        val toolbarPanel = Cyber.rounded(this, 0xE60D111A.toInt(), 18f, Cyber.BORDER, 1f)
+        // Floating auto-hide pill toolbar: solid obsidian overlay with hairline.
+        val toolbarPanel = Studio.rounded(this, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
 
         inputModeButton = toolButton {
             machine.cycleInputMode()
@@ -293,9 +295,9 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             minimumHeight = dp(40)
             stateListAnimator = null
             setPadding(dp(14), dp(6), dp(14), dp(6))
-            setTextColor(Cyber.ACCENT)
-            typeface = Cyber.sans(this@ExtendedDisplayActivity, Cyber.WEIGHT_BOLD)
-            background = Cyber.rounded(this@ExtendedDisplayActivity, 0xE60D111A.toInt(), 20f, Cyber.ACCENT, 1f)
+            setTextColor(Studio.INK)
+            typeface = Studio.sans(this@ExtendedDisplayActivity, Studio.WEIGHT_SEMIBOLD)
+            background = Studio.rounded(this@ExtendedDisplayActivity, Studio.OVERLAY, 14f, Studio.EDGE_HI, 1f)
             setOnClickListener { toggleToolbar() }
         }
 
@@ -331,9 +333,10 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         minimumWidth = 0
         minimumHeight = dp(36)
         stateListAnimator = null
-        setTextColor(Cyber.TEXT)
-        typeface = Cyber.sans(this@ExtendedDisplayActivity, Cyber.WEIGHT_SEMIBOLD)
-        background = Cyber.rounded(this@ExtendedDisplayActivity, Cyber.CARD_HI, 10f, Cyber.BORDER, 1f)
+        setTextColor(Studio.INK)
+        typeface = Studio.sans(this@ExtendedDisplayActivity, Studio.WEIGHT_SEMIBOLD)
+        fontFeatureSettings = "tnum"
+        background = Studio.rippled(this@ExtendedDisplayActivity, Studio.CTL, 9f)
         setPadding(dp(12), dp(4), dp(12), dp(4))
         setOnClickListener { onClick() }
     }

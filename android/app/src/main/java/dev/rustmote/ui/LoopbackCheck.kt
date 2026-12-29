@@ -27,9 +27,9 @@ object LoopbackCheck {
 
     fun showAndRun(activity: MainActivity, container: LinearLayout) {
         val status = TextView(activity).apply {
-            setTextColor(Cyber.TEXT)
+            setTextColor(Studio.INK)
             textSize = 16f
-            typeface = Cyber.sans(activity)
+            typeface = Studio.sans(activity)
             text = "Running MediaCodec loopback check…"
         }
         container.addView(status)

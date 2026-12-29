@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="cyber_canvas">#090B10</color>
-    <color name="cyber_accent">#00E5FF</color>
-    <color name="cyber_text">#E6EDF7</color>
+    <color name="studio_frame">#0D0D0E</color>
+    <color name="studio_stage">#16171B</color>
+    <color name="studio_commit">#32C879</color>
+    <color name="studio_ink">#F5F5F6</color>
+    <color name="studio_mute">#9B9BA1</color>
 </resources>

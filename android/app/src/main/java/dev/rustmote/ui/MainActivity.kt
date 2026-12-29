@@ -45,7 +45,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Cyber.applyWindow(this)
+        Studio.applyWindow(this)
         // Diagnostic extras are debug-only; release builds never expose them.
         if (BuildConfig.DEBUG && intent?.getBooleanExtra("loopback", false) == true) {
             showLoopbackCheck()
@@ -66,14 +66,14 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(36, 96, 36, 36)
-            setBackgroundColor(Cyber.BG)
+            setBackgroundColor(Studio.STAGE)
         }
         content.addView(
             TextView(this).apply {
                 text = "Rustmote MediaCodec loopback check"
-                setTextColor(Cyber.ACCENT)
+                setTextColor(Studio.COMMIT)
                 textSize = 20f
-                typeface = Cyber.sans(this@MainActivity, Cyber.WEIGHT_BOLD)
+                typeface = Studio.sans(this@MainActivity, Studio.WEIGHT_BOLD)
                 setPadding(0, 0, 0, 24)
             },
         )
@@ -84,14 +84,14 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
     /** Non-blocking on-device JNI/host/pairing-window smoke check (`--ez selfcheck true`). */
     private fun showSelfCheck() {
         val status = TextView(this).apply {
-            setTextColor(Cyber.TEXT)
+            setTextColor(Studio.INK)
             textSize = 14f
-            typeface = Cyber.sans(this@MainActivity)
+            typeface = Studio.sans(this@MainActivity)
             setPadding(36, 96, 36, 36)
             text = "Rustmote self-check starting…"
         }
         setContentView(ScrollView(this).apply {
-            setBackgroundColor(Cyber.BG)
+            setBackgroundColor(Studio.STAGE)
             addView(status)
         })
         val lines = java.util.Collections.synchronizedList(ArrayList<String>())
@@ -163,21 +163,21 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 120, 40, 48)
-            setBackgroundColor(Cyber.BG)
+            setBackgroundColor(Studio.STAGE)
         }
         content.addView(
             TextView(this).apply {
                 text = "Rustmote native bridge failed to initialize:\n\n${RustmoteBridge.lastError}"
-                setTextColor(Cyber.CORAL)
+                setTextColor(Studio.BAD)
                 textSize = 15f
-                typeface = Cyber.mono(this@MainActivity)
+                typeface = Studio.mono(this@MainActivity)
             },
         )
         content.addView(
-            Cyber.primaryButton(this, "Retry") { recreate() },
+            Studio.primaryButton(this, "Retry") { recreate() },
         )
         setContentView(content)
-        Cyber.applySystemBarPadding(content)
+        Studio.applySystemBarPadding(content)
     }
 
     override fun onResume() {
@@ -250,11 +250,11 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
     // ------------------------------------------------------------------
 
     private fun buildHome(): ScrollView {
-        val pad = Cyber.dp(this, 20)
+        val pad = Studio.dp(this, 20)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, Cyber.dp(this@MainActivity, 18), pad, Cyber.dp(this@MainActivity, 32))
-            setBackgroundColor(Cyber.BG)
+            setPadding(pad, Studio.dp(this@MainActivity, 18), pad, Studio.dp(this@MainActivity, 32))
+            setBackgroundColor(Studio.STAGE)
         }
 
         // Brand header: glowing status dot + title + subtitle + mode badge.
@@ -262,131 +262,132 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = android.view.Gravity.CENTER_VERTICAL
-                addView(Cyber.statusDot(this@MainActivity, Cyber.ACCENT, 10))
                 addView(
-                    Cyber.title(this@MainActivity, "RUSTMOTE", 26f).apply {
-                        letterSpacing = 0.08f
-                        setPadding(Cyber.dp(this@MainActivity, 10), 0, 0, 0)
-                    },
+                    Studio.title(this@MainActivity, "Rustmote", 22f),
                     LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
                 )
-                addView(Cyber.pill(this@MainActivity, "PRO LINK", Cyber.ACCENT, Cyber.ACCENT_SOFT))
+                addView(Studio.pill(this@MainActivity, "Android", Studio.MUTE, Studio.TILE, Studio.EDGE_HI))
             },
-            Cyber.wideParams(this@MainActivity, 0, 0),
+            Studio.wideParams(this@MainActivity, 0, 0),
         )
         content.addView(
-            Cyber.monoLabel(
+            Studio.label(
                 this@MainActivity,
-                "CYBER REMOTE DESKTOP · ANDROID",
-                Cyber.MUTED,
-                11f,
+                "Remote desktop for Android · PC ↔ phone",
+                Studio.MUTE,
+                12f,
             ).apply {
-                letterSpacing = 0.12f
-                setPadding(0, Cyber.dp(this@MainActivity, 4), 0, Cyber.dp(this@MainActivity, 16))
+                setPadding(0, Studio.dp(this@MainActivity, 4), 0, Studio.dp(this@MainActivity, 16))
             },
         )
 
         // Hero status card.
-        val hero = Cyber.card(this@MainActivity).apply {
-            background = Cyber.rounded(this@MainActivity, Cyber.PANEL, 18f, Cyber.ACCENT_SOFT, 1f)
-        }
+        val hero = Studio.card(this@MainActivity)
         hero.addView(
             LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = android.view.Gravity.CENTER_VERTICAL
-                addView(Cyber.statusDot(this@MainActivity, Cyber.EMERALD, 8))
+                addView(Studio.statusDot(this@MainActivity, Studio.GOOD, 8))
                 homeStatus = TextView(this@MainActivity).apply {
-                    setTextColor(Cyber.TEXT)
+                    setTextColor(Studio.INK)
                     textSize = 13f
-                    typeface = Cyber.sans(this@MainActivity)
-                    setPadding(Cyber.dp(this@MainActivity, 8), 0, 0, 0)
+                    typeface = Studio.sans(this@MainActivity)
+                    setPadding(Studio.dp(this@MainActivity, 8), 0, 0, 0)
                     text = "Pair Android with your PC over LAN or relay (no ADB, no root)."
                 }
                 addView(homeStatus)
             },
         )
         hero.addView(
-            Cyber.monoLabel(
+            Studio.monoLabel(
                 this@MainActivity,
-                "THIS PHONE · ENDPOINT ID",
-                Cyber.MUTED,
+                "Device endpoint",
+                Studio.MUTE,
                 11f,
             ).apply {
-                setPadding(0, Cyber.dp(this@MainActivity, 14), 0, Cyber.dp(this@MainActivity, 4))
+                setPadding(0, Studio.dp(this@MainActivity, 14), 0, Studio.dp(this@MainActivity, 4))
             },
         )
         homeEndpoint = TextView(this@MainActivity).apply {
-            setTextColor(Cyber.ACCENT)
+            setTextColor(Studio.INK)
             textSize = 12f
-            typeface = Cyber.mono(this@MainActivity)
+            typeface = Studio.mono(this@MainActivity)
+            fontFeatureSettings = "tnum"
             setTextIsSelectable(true)
             setLineSpacing(2f, 1f)
         }
         hero.addView(homeEndpoint)
-        content.addView(hero, Cyber.wideParams(this@MainActivity, 0, 10))
+        content.addView(hero, Studio.wideParams(this@MainActivity, 0, 10))
 
-        // Hero mode switch: Host this phone / Connect to PC.
+        // Studio segmented control: Host this phone / Connect to PC.
         val switchRow = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
+            background = Studio.rounded(this@MainActivity, Studio.CTL, 999f)
+            setPadding(
+                Studio.dp(this@MainActivity, 4),
+                Studio.dp(this@MainActivity, 4),
+                Studio.dp(this@MainActivity, 4),
+                Studio.dp(this@MainActivity, 4),
+            )
         }
-        val hostModeButton = Cyber.compactButton(this@MainActivity, "HOST PHONE\nPC → Android", false) {}
-        val connectModeButton = Cyber.compactButton(this@MainActivity, "CONNECT PC\nAndroid → Windows", true) {}
+        val hostModeButton = Studio.compactButton(this@MainActivity, "Host phone\nPC → Android", false) {}
+        val connectModeButton = Studio.compactButton(this@MainActivity, "Connect PC\nAndroid → Windows", true) {}
         hostModeButton.textSize = 12f
         connectModeButton.textSize = 12f
-        hostModeButton.minimumHeight = Cyber.dp(this@MainActivity, 56)
-        connectModeButton.minimumHeight = Cyber.dp(this@MainActivity, 56)
+        hostModeButton.minimumHeight = Studio.dp(this@MainActivity, 52)
+        connectModeButton.minimumHeight = Studio.dp(this@MainActivity, 52)
         switchRow.addView(
             hostModeButton,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = Cyber.dp(this@MainActivity, 5)
+                marginEnd = Studio.dp(this@MainActivity, 2)
             },
         )
         switchRow.addView(
             connectModeButton,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginStart = Cyber.dp(this@MainActivity, 5)
+                marginStart = Studio.dp(this@MainActivity, 2)
             },
         )
-        content.addView(switchRow, Cyber.wideParams(this@MainActivity, 0, 10))
+        content.addView(switchRow, Studio.wideParams(this@MainActivity, 0, 10))
 
         // Host mode card.
-        val hostCard = Cyber.card(this@MainActivity).apply {
-            addView(Cyber.sectionHeader(this@MainActivity, "Host Mode · PC → Android"))
+        val hostCard = Studio.card(this@MainActivity).apply {
+            addView(Studio.sectionHeader(this@MainActivity, "Host mode · PC → Android"))
             addView(
-                Cyber.label(
+                Studio.label(
                     this@MainActivity,
                     "Share this phone screen with a paired PC viewer. Open the Host panel to start " +
                         "hosting, show the pairing QR + 6-digit PIN and enable the input services.",
-                    Cyber.TEXT_DIM,
+                    Studio.MUTE,
                     13f,
                 ),
             )
             addView(
-                Cyber.primaryButton(this@MainActivity, "Open Host Panel") { showHost() },
-                Cyber.wideParams(this@MainActivity, 10, 2),
+                Studio.primaryButton(this@MainActivity, "Open host panel") { showHost() },
+                Studio.wideParams(this@MainActivity, 10, 2),
             )
             visibility = View.GONE
         }
-        content.addView(hostCard, Cyber.wideParams(this@MainActivity, 0, 8))
+        content.addView(hostCard, Studio.wideParams(this@MainActivity, 0, 8))
 
         // Connect mode card.
-        val connectCard = Cyber.card(this@MainActivity).apply {
-            addView(Cyber.sectionHeader(this@MainActivity, "Connect To PC · Android → Windows"))
+        val connectCard = Studio.card(this@MainActivity).apply {
+            addView(Studio.sectionHeader(this@MainActivity, "Connect to PC · Android → Windows"))
             addView(
-                Cyber.label(
+                Studio.label(
                     this@MainActivity,
                     "On the PC host open the pairing window, then enter its Endpoint ID and " +
                         "6-digit PIN here, or scan its QR code. Verify the 4-digit SAS on both screens.",
-                    Cyber.TEXT_DIM,
+                    Studio.MUTE,
                     13f,
                 ),
             )
             addView(
-                Cyber.monoLabel(this@MainActivity, "HOST ENDPOINT ID", Cyber.MUTED, 11f).apply {
-                    setPadding(0, Cyber.dp(this@MainActivity, 14), 0, 0)
+                Studio.monoLabel(this@MainActivity, "Host endpoint ID", Studio.MUTE, 11f).apply {
+                    setPadding(0, Studio.dp(this@MainActivity, 14), 0, 0)
                 },
             )
-            homeHostId = Cyber.styledInput(
+            homeHostId = Studio.styledInput(
                 this@MainActivity,
                 "Host Endpoint ID",
                 InputType.TYPE_CLASS_TEXT,
@@ -395,28 +396,28 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
             )
             addView(homeHostId)
             addView(
-                Cyber.monoLabel(this@MainActivity, "PAIRING PIN", Cyber.MUTED, 11f).apply {
-                    setPadding(0, Cyber.dp(this@MainActivity, 8), 0, 0)
+                Studio.monoLabel(this@MainActivity, "Pairing PIN", Studio.MUTE, 11f).apply {
+                    setPadding(0, Studio.dp(this@MainActivity, 8), 0, 0)
                 },
             )
-            homePin = Cyber.styledInput(
+            homePin = Studio.styledInput(
                 this@MainActivity,
                 "6-digit PIN",
                 InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD,
                 "",
                 16f,
             ).apply {
-                typeface = Cyber.mono(this@MainActivity, Cyber.WEIGHT_SEMIBOLD)
+                typeface = Studio.mono(this@MainActivity, Studio.WEIGHT_SEMIBOLD)
                 letterSpacing = 0.18f
                 maxLines = 1
             }
             addView(homePin)
             addView(
-                Cyber.primaryButton(this@MainActivity, "Pair with PIN") { pairWithPin() },
-                Cyber.wideParams(this@MainActivity, 10, 3),
+                Studio.primaryButton(this@MainActivity, "Pair with PIN") { pairWithPin() },
+                Studio.wideParams(this@MainActivity, 10, 3),
             )
             addView(
-                Cyber.violetButton(this@MainActivity, "Scan QR code") {
+                Studio.secondaryButton(this@MainActivity, "Scan QR code") {
                     runCatching {
                         startActivityForResult(
                             Intent(this@MainActivity, QrScannerActivity::class.java),
@@ -424,10 +425,10 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                         )
                     }.onFailure { toast("Camera scanner unavailable: ${it.message}") }
                 },
-                Cyber.wideParams(this@MainActivity, 3, 3),
+                Studio.wideParams(this@MainActivity, 3, 3),
             )
             addView(
-                Cyber.primaryButton(this@MainActivity, "Connect to paired host") {
+                Studio.secondaryButton(this@MainActivity, "Connect to paired host") {
                     val id = homeHostId?.text?.toString()?.trim().orEmpty()
                     if (id.isEmpty()) {
                         toast("Enter or pair a host endpoint ID first")
@@ -435,14 +436,14 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                         showViewer(id)
                     }
                 },
-                Cyber.wideParams(this@MainActivity, 8, 3),
+                Studio.wideParams(this@MainActivity, 8, 3),
             )
             addView(
-                Cyber.monoLabel(this@MainActivity, "OR PASTE QR PAYLOAD", Cyber.MUTED, 11f).apply {
-                    setPadding(0, Cyber.dp(this@MainActivity, 14), 0, 0)
+                Studio.monoLabel(this@MainActivity, "Or paste QR payload", Studio.MUTE, 11f).apply {
+                    setPadding(0, Studio.dp(this@MainActivity, 14), 0, 0)
                 },
             )
-            homeQr = Cyber.styledInput(
+            homeQr = Studio.styledInput(
                 this@MainActivity,
                 "QR pairing JSON (paste from PC)",
                 InputType.TYPE_CLASS_TEXT,
@@ -452,28 +453,27 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
             )
             addView(homeQr)
             addView(
-                Cyber.secondaryButton(this@MainActivity, "Pair with pasted QR") {
+                Studio.secondaryButton(this@MainActivity, "Pair with pasted QR") {
                     pairWithQrText(homeQr?.text?.toString().orEmpty())
                 },
-                Cyber.wideParams(this@MainActivity, 3, 3),
+                Studio.wideParams(this@MainActivity, 3, 3),
             )
         }
-        content.addView(connectCard, Cyber.wideParams(this@MainActivity, 0, 10))
+        content.addView(connectCard, Studio.wideParams(this@MainActivity, 0, 10))
 
         // Quick Extended Display launch card.
-        val extendedCard = Cyber.card(this@MainActivity).apply {
-            background = Cyber.rounded(this@MainActivity, Cyber.PANEL, 16f, Cyber.VIOLET, 1f)
-            addView(Cyber.sectionHeader(this@MainActivity, "Extended Display · Second Screen", Cyber.VIOLET))
+        val extendedCard = Studio.card(this@MainActivity).apply {
+            addView(Studio.sectionHeader(this@MainActivity, "Extended display · Second screen"))
             addView(
-                Cyber.label(
+                Studio.label(
                     this@MainActivity,
                     "Turn this phone into a wireless extended monitor for your PC (SudoVDA virtual display).",
-                    Cyber.TEXT_DIM,
+                    Studio.MUTE,
                     13f,
                 ),
             )
             addView(
-                Cyber.violetButton(this@MainActivity, "Launch Extended Display") {
+                Studio.secondaryButton(this@MainActivity, "Launch Extended Display") {
                     val id = homeHostId?.text?.toString()?.trim().orEmpty()
                     if (id.isEmpty()) {
                         toast("Pair or enter the host Endpoint ID first")
@@ -483,13 +483,13 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                         startActivity(intent)
                     }
                 },
-                Cyber.wideParams(this@MainActivity, 10, 2),
+                Studio.wideParams(this@MainActivity, 10, 2),
             )
         }
-        content.addView(extendedCard, Cyber.wideParams(this@MainActivity, 0, 10))
+        content.addView(extendedCard, Studio.wideParams(this@MainActivity, 0, 10))
 
         content.addView(
-            Cyber.dangerButton(this@MainActivity, "Forget paired host on this phone") {
+            Studio.dangerButton(this@MainActivity, "Forget paired host on this phone") {
                 val id = homeHostId?.text?.toString()?.trim().orEmpty()
                 Thread({
                     val revoked = id.isEmpty() || RustmoteBridge.revokePeer(id)
@@ -504,7 +504,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                     }
                 }, "rustmote-forget").apply { isDaemon = true }.start()
             },
-            Cyber.wideParams(this@MainActivity, 12, 2),
+            Studio.wideParams(this@MainActivity, 12, 2),
         )
 
         hostModeButton.setOnClickListener { selectHomeMode(host = true) }
@@ -516,10 +516,10 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         selectHomeMode(host = false)
 
         return ScrollView(this).apply {
-            setBackgroundColor(Cyber.BG)
+            setBackgroundColor(Studio.STAGE)
             isFillViewport = true
             addView(content)
-            Cyber.applySystemBarPadding(this)
+            Studio.applySystemBarPadding(this)
         }
     }
 
@@ -532,13 +532,15 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
 
     private fun styleModeButton(button: Button?, active: Boolean) {
         button ?: return
-        button.setTextColor(if (active) Cyber.ACCENT else Cyber.TEXT_DIM)
-        button.background = Cyber.rounded(
+        button.setTextColor(if (active) Studio.ON_SEL else Studio.MUTE)
+        button.typeface = Studio.sans(
             this,
-            if (active) Cyber.ACCENT_SOFT else Cyber.CARD_HI,
-            12f,
-            if (active) Cyber.ACCENT else Cyber.BORDER,
-            1f,
+            if (active) Studio.WEIGHT_SEMIBOLD else Studio.WEIGHT_MEDIUM,
+        )
+        button.background = Studio.rippled(
+            this,
+            if (active) Studio.SEL else android.graphics.Color.TRANSPARENT,
+            999f,
         )
     }
 

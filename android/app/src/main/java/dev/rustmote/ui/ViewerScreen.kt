@@ -114,6 +114,7 @@ class ViewerScreen(
     private val viewport: ViewerViewportSurface
     private val cursorOverlay = CursorOverlayView(activity)
     private val statusText = TextView(activity)
+    private val statusDot = View(activity)
     private val monitorPill = Button(activity)
     private val modeButton = Button(activity)
     private val rawButton = Button(activity)
@@ -168,16 +169,17 @@ class ViewerScreen(
         }
         viewport.onImeDirty = { drainIme() }
 
-        Cyber.applyWindow(activity)
+        Studio.applyWindow(activity)
         root = FrameLayout(activity).apply { setBackgroundColor(Color.BLACK) }
         root.addView(viewport, FrameLayout.LayoutParams(MATCH, MATCH))
         root.addView(cursorOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
 
         // Floating HUD status pill.
         statusText.apply {
-            setTextColor(Cyber.TEXT)
+            setTextColor(Studio.INK)
             textSize = 11f
-            typeface = Cyber.mono(activity, Cyber.WEIGHT_SEMIBOLD)
+            typeface = Studio.mono(activity, Studio.WEIGHT_SEMIBOLD)
+            fontFeatureSettings = "tnum"
             maxLines = 2
             text = "Connecting to $hostEndpointId…"
         }
@@ -187,24 +189,25 @@ class ViewerScreen(
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            minimumHeight = Cyber.dp(activity, 36)
+            minimumHeight = Studio.dp(activity, 36)
             stateListAnimator = null
-            setPadding(Cyber.dp(activity, 12), Cyber.dp(activity, 4), Cyber.dp(activity, 12), Cyber.dp(activity, 4))
-            setTextColor(Cyber.ACCENT)
-            typeface = Cyber.mono(activity, Cyber.WEIGHT_SEMIBOLD)
-            background = Cyber.rounded(activity, Cyber.ACCENT_SOFT, 10f, Cyber.ACCENT, 1f)
+            setPadding(Studio.dp(activity, 12), Studio.dp(activity, 4), Studio.dp(activity, 12), Studio.dp(activity, 4))
+            setTextColor(Studio.INK)
+            typeface = Studio.mono(activity, Studio.WEIGHT_SEMIBOLD)
+            fontFeatureSettings = "tnum"
+            background = Studio.rounded(activity, Studio.CTL, 9f, Studio.EDGE, 1f)
             setOnClickListener { cycleMonitor() }
         }
         val homeButton = smallButton("Home") { activity.leaveViewer() }
         val topBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Cyber.rounded(activity, 0xE60D111A.toInt(), 16f, Cyber.BORDER, 1f)
-            setPadding(Cyber.dp(activity, 12), Cyber.dp(activity, 8), Cyber.dp(activity, 8), Cyber.dp(activity, 8))
+            background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
+            setPadding(Studio.dp(activity, 12), Studio.dp(activity, 8), Studio.dp(activity, 8), Studio.dp(activity, 8))
         }
-        val statusDot = Cyber.statusDot(activity, Cyber.ACCENT, 8)
-        statusDot.layoutParams = LinearLayout.LayoutParams(Cyber.dp(activity, 8), Cyber.dp(activity, 8)).apply {
-            marginEnd = Cyber.dp(activity, 8)
+        statusDot.background = Studio.rounded(activity, Studio.MUTE, 4f)
+        statusDot.layoutParams = LinearLayout.LayoutParams(Studio.dp(activity, 8), Studio.dp(activity, 8)).apply {
+            marginEnd = Studio.dp(activity, 8)
         }
         topBar.addView(statusDot)
         topBar.addView(statusText, LinearLayout.LayoutParams(0, WRAP, 1f))
@@ -213,9 +216,9 @@ class ViewerScreen(
         root.addView(
             topBar,
             FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP).apply {
-                marginStart = Cyber.dp(activity, 12)
-                marginEnd = Cyber.dp(activity, 12)
-                topMargin = Cyber.dp(activity, 10)
+                marginStart = Studio.dp(activity, 12)
+                marginEnd = Studio.dp(activity, 12)
+                topMargin = Studio.dp(activity, 10)
             },
         )
 
@@ -258,25 +261,25 @@ class ViewerScreen(
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(Cyber.dp(activity, 8), Cyber.dp(activity, 6), Cyber.dp(activity, 8), Cyber.dp(activity, 6))
+            setPadding(Studio.dp(activity, 8), Studio.dp(activity, 6), Studio.dp(activity, 8), Studio.dp(activity, 6))
         }
         listOf<View>(modeButton, ctrlButton, altButton, winButton, rawButton, escButton, tabButton, kbdButton)
             .forEach { row.addView(it) }
         val scroll = HorizontalScrollView(activity).apply {
-            background = Cyber.rounded(activity, 0xE60D111A.toInt(), 18f, Cyber.BORDER, 1f)
+            background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
             isHorizontalScrollBarEnabled = false
             addView(row)
         }
         root.addView(
             scroll,
             FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply {
-                marginStart = Cyber.dp(activity, 12)
-                marginEnd = Cyber.dp(activity, 12)
-                bottomMargin = Cyber.dp(activity, 14)
+                marginStart = Studio.dp(activity, 12)
+                marginEnd = Studio.dp(activity, 12)
+                bottomMargin = Studio.dp(activity, 14)
                 gravity = Gravity.BOTTOM
             },
         )
-        Cyber.applySystemBarPadding(root)
+        Studio.applySystemBarPadding(root)
         // Touch coordinates must be normalized against the padded viewport
         // itself; listening on `root` would include the status/nav/IME padding
         // and shift every Direct Touch click vertically.
@@ -288,12 +291,12 @@ class ViewerScreen(
         button.isAllCaps = false
         button.minWidth = 0
         button.minimumWidth = 0
-        button.minimumHeight = Cyber.dp(activity, 36)
+        button.minimumHeight = Studio.dp(activity, 36)
         button.stateListAnimator = null
-        button.setPadding(Cyber.dp(activity, 12), Cyber.dp(activity, 4), Cyber.dp(activity, 12), Cyber.dp(activity, 4))
-        button.setTextColor(Cyber.TEXT)
-        button.typeface = Cyber.sans(activity, Cyber.WEIGHT_SEMIBOLD)
-        button.background = Cyber.rounded(activity, Cyber.CARD_HI, 10f, Cyber.BORDER, 1f)
+        button.setPadding(Studio.dp(activity, 12), Studio.dp(activity, 4), Studio.dp(activity, 12), Studio.dp(activity, 4))
+        button.setTextColor(Studio.INK)
+        button.typeface = Studio.sans(activity, Studio.WEIGHT_SEMIBOLD)
+        button.background = Studio.rippled(activity, Studio.CTL, 9f)
     }
 
     private fun smallButton(label: String, onClick: () -> Unit): Button =
@@ -388,6 +391,11 @@ class ViewerScreen(
             is BridgeEvent.Error -> statusText.text = "Error: ${event.detail}"
             else -> Unit
         }
+        statusDot.background = Studio.rounded(
+            activity,
+            if (connected) Studio.GOOD else Studio.MUTE,
+            4f,
+        )
         maybeUpdateStats()
     }
 
@@ -471,10 +479,10 @@ class ViewerScreen(
     }
 
     private fun refreshModifierLabels() {
-        ctrlButton.text = if (imeBridge.ctrlSticky) "[Ctrl]" else "Ctrl"
-        altButton.text = if (imeBridge.altSticky) "[Alt]" else "Alt"
-        winButton.text = if (imeBridge.metaSticky) "[Win]" else "Win"
-        rawButton.text = if (rawScancode) "[Raw]" else "Raw"
+        ctrlButton.text = "Ctrl"
+        altButton.text = "Alt"
+        winButton.text = "Win"
+        rawButton.text = "Raw"
         styleActive(ctrlButton, imeBridge.ctrlSticky)
         styleActive(altButton, imeBridge.altSticky)
         styleActive(winButton, imeBridge.metaSticky)
@@ -482,13 +490,11 @@ class ViewerScreen(
     }
 
     private fun styleActive(button: Button, active: Boolean) {
-        button.setTextColor(if (active) Cyber.ACCENT else Cyber.TEXT)
-        button.background = Cyber.rounded(
+        button.setTextColor(if (active) Studio.ON_SEL else Studio.INK)
+        button.background = Studio.rippled(
             activity,
-            if (active) Cyber.ACCENT_SOFT else Cyber.CARD_HI,
-            10f,
-            if (active) Cyber.ACCENT else Cyber.BORDER,
-            1f,
+            if (active) Studio.SEL else Studio.CTL,
+            9f,
         )
     }
 

@@ -90,8 +90,8 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
         decoderThread = thread
         decoderHandler = Handler(thread.looper)
 
-        Cyber.applyWindow(this)
-        val root = FrameLayout(this).apply { setBackgroundColor(Cyber.BG) }
+        Studio.applyWindow(this)
+        val root = FrameLayout(this).apply { setBackgroundColor(Studio.FRAME) }
         textureView = TextureView(this).apply {
             surfaceTextureListener = this@QrScannerActivity
         }
@@ -114,29 +114,28 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(Cyber.dp(this@QrScannerActivity, 14), Cyber.dp(this@QrScannerActivity, 8), Cyber.dp(this@QrScannerActivity, 10), Cyber.dp(this@QrScannerActivity, 8))
-            background = Cyber.rounded(this@QrScannerActivity, 0xCC0D111A.toInt(), 16f, Cyber.BORDER, 1f)
+            setPadding(Studio.dp(this@QrScannerActivity, 14), Studio.dp(this@QrScannerActivity, 8), Studio.dp(this@QrScannerActivity, 10), Studio.dp(this@QrScannerActivity, 8))
+            background = Studio.rounded(this@QrScannerActivity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
         }
         topBar.addView(
             TextView(this).apply {
-                text = "SCAN PAIRING QR"
-                textSize = 12f
-                letterSpacing = 0.12f
-                setTextColor(Cyber.TEXT)
-                typeface = Cyber.sans(this@QrScannerActivity, Cyber.WEIGHT_SEMIBOLD)
+                text = "Scan pairing QR"
+                textSize = 13f
+                setTextColor(Studio.INK)
+                typeface = Studio.sans(this@QrScannerActivity, Studio.WEIGHT_SEMIBOLD)
             },
             LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
-        cameraBadge = Cyber.pill(this, "STARTING", Cyber.AMBER, Cyber.AMBER_SOFT)
+        cameraBadge = Studio.pill(this, "Starting", Studio.WARN, Studio.WARN_SOFT)
         topBar.addView(cameraBadge)
         topBar.addView(
             TextView(this).apply {
                 text = "✕"
                 textSize = 16f
                 gravity = Gravity.CENTER
-                setTextColor(Cyber.TEXT)
-                typeface = Cyber.sans(this@QrScannerActivity, Cyber.WEIGHT_MEDIUM)
-                setPadding(Cyber.dp(this@QrScannerActivity, 14), Cyber.dp(this@QrScannerActivity, 4), Cyber.dp(this@QrScannerActivity, 4), Cyber.dp(this@QrScannerActivity, 4))
+                setTextColor(Studio.INK)
+                typeface = Studio.sans(this@QrScannerActivity, Studio.WEIGHT_MEDIUM)
+                setPadding(Studio.dp(this@QrScannerActivity, 14), Studio.dp(this@QrScannerActivity, 4), Studio.dp(this@QrScannerActivity, 4), Studio.dp(this@QrScannerActivity, 4))
                 setOnClickListener { finish() }
             },
         )
@@ -147,19 +146,19 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP,
             ).apply {
-                marginStart = Cyber.dp(this@QrScannerActivity, 14)
-                marginEnd = Cyber.dp(this@QrScannerActivity, 14)
-                topMargin = Cyber.dp(this@QrScannerActivity, 14)
+                marginStart = Studio.dp(this@QrScannerActivity, 14)
+                marginEnd = Studio.dp(this@QrScannerActivity, 14)
+                topMargin = Studio.dp(this@QrScannerActivity, 14)
             },
         )
 
         statusView = TextView(this).apply {
-            setTextColor(Cyber.TEXT)
+            setTextColor(Studio.INK)
             textSize = 13f
             gravity = Gravity.CENTER
-            typeface = Cyber.sans(this@QrScannerActivity, Cyber.WEIGHT_MEDIUM)
-            background = Cyber.rounded(this@QrScannerActivity, 0xE60D111A.toInt(), 18f, Cyber.ACCENT_SOFT, 1f)
-            setPadding(Cyber.dp(this@QrScannerActivity, 18), Cyber.dp(this@QrScannerActivity, 10), Cyber.dp(this@QrScannerActivity, 18), Cyber.dp(this@QrScannerActivity, 10))
+            typeface = Studio.sans(this@QrScannerActivity, Studio.WEIGHT_MEDIUM)
+            background = Studio.rounded(this@QrScannerActivity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
+            setPadding(Studio.dp(this@QrScannerActivity, 18), Studio.dp(this@QrScannerActivity, 10), Studio.dp(this@QrScannerActivity, 18), Studio.dp(this@QrScannerActivity, 10))
             text = "Starting camera…"
         }
         root.addView(
@@ -169,11 +168,11 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
             ).apply {
-                bottomMargin = Cyber.dp(this@QrScannerActivity, 34)
+                bottomMargin = Studio.dp(this@QrScannerActivity, 34)
             },
         )
         setContentView(root)
-        Cyber.applySystemBarPadding(root)
+        Studio.applySystemBarPadding(root)
 
         if (!hasCameraPermission()) {
             statusView.text = "Camera permission is required to scan the QR code"
@@ -359,7 +358,7 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
                     }
                     session.setRepeatingRequest(request.build(), null, mainHandler)
                     hideStatus()
-                    setCameraBadge("LIVE", Cyber.EMERALD, Cyber.EMERALD_SOFT)
+                    setCameraBadge("Live", Studio.GOOD, Studio.GOOD_SOFT)
                     Log.d(TAG, "preview streaming ${previewSize.width}x${previewSize.height}")
                 } catch (t: Throwable) {
                     failCamera("Camera preview failed: ${t.message ?: t.javaClass.simpleName}")
@@ -511,39 +510,38 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
         if (isDestroyed) return
         cameraBadge.text = label
         cameraBadge.setTextColor(fg)
-        cameraBadge.background = Cyber.rounded(this, softBg, 999f, fg, 1f)
+        cameraBadge.background = Studio.rounded(this, softBg, 999f, Studio.EDGE_HI, 1f)
     }
 
     private fun failCamera(message: String) {
         closeCamera()
         if (finished || isFinishing || isDestroyed) return
         Log.w(TAG, message)
-        setCameraBadge("CAMERA ERROR", Cyber.CORAL, Cyber.CORAL_SOFT)
+        setCameraBadge("Camera error", Studio.BAD, Studio.BAD_SOFT)
         showStatus(message)
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 }
 
 /**
- * Neon-cyan QR viewfinder: dimmed scrim with a rounded cut-out, glowing corner
- * brackets and a sweeping scanline. Pure overlay — never touches Camera2.
+ * Studio QR viewfinder: neutral scrim with a rounded cut-out, commit-green
+ * corner brackets and a restrained sweeping scanline. Pure overlay — never
+ * touches Camera2.
  */
 private class QrViewfinderOverlay(context: android.content.Context) : View(context) {
     private val density = resources.displayMetrics.density
     private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = 0xB3060810.toInt()
+        color = 0x99000000.toInt()
         style = Paint.Style.FILL
     }
     private val bracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Cyber.ACCENT
+        color = Studio.COMMIT
         style = Paint.Style.STROKE
-        strokeWidth = 3.5f * density
+        strokeWidth = 3f * density
         strokeCap = Paint.Cap.ROUND
-        setShadowLayer(10f * density, 0f, 0f, Cyber.ACCENT)
     }
     private val scanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        setShadowLayer(12f * density, 0f, 0f, Cyber.ACCENT)
     }
     private val frameRect = RectF()
     private val holePath = Path()
@@ -566,7 +564,7 @@ private class QrViewfinderOverlay(context: android.content.Context) : View(conte
         holePath.addRoundRect(frameRect, radius, radius, Path.Direction.CCW)
         canvas.drawPath(holePath, scrimPaint)
 
-        // Neon cyan corner brackets.
+        // Commit-green corner brackets.
         val corner = 30f * density
         val l = frameRect.left
         val t = frameRect.top
@@ -587,9 +585,10 @@ private class QrViewfinderOverlay(context: android.content.Context) : View(conte
         val phase = ((SystemClock.uptimeMillis() % 2200L) / 2200f)
         val sweep = if (phase < 0.5f) phase * 2f else (1f - phase) * 2f
         val y = frameRect.top + 16f * density + span * sweep
-        scanPaint.color = 0xCC00E5FF.toInt()
+        val commitRgb = Studio.COMMIT and 0xFFFFFF
+        scanPaint.color = (0xCC shl 24) or commitRgb
         canvas.drawRect(frameRect.left + 14f * density, y - 1.5f * density, frameRect.right - 14f * density, y + 1.5f * density, scanPaint)
-        scanPaint.color = 0x3300E5FF
+        scanPaint.color = (0x33 shl 24) or commitRgb
         canvas.drawRect(frameRect.left + 14f * density, y - 12f * density, frameRect.right - 14f * density, y + 12f * density, scanPaint)
 
         if (isAttachedToWindow) postInvalidateOnAnimation()

@@ -2,9 +2,11 @@ package dev.rustmote.ui
 
 import android.app.Activity
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.os.Build
 import android.view.Gravity
 import android.view.View
@@ -19,30 +21,47 @@ import dev.rustmote.android.R
 import kotlin.math.roundToInt
 
 /**
- * Cyber / Pro Gaming design system shared by every Rustmote Android screen:
- * obsidian canvas, slate-carbon cards with neon-tinted hairlines, electric
- * cyan primary accent, cyber violet secondary and live emerald status.
+ * Mạc Họa Kỳ Studio neutral design system shared by every Rustmote Android
+ * screen: pure achromatic obsidian/graphite surface ladder, 1px translucent
+ * white hairlines, one restrained commit green for live/primary states and
+ * inverted warm-alabaster pills for active tabs and toggles.
  */
-object Cyber {
-    const val BG = 0xFF090B10.toInt()
-    const val PANEL = 0xFF0D111A.toInt()
-    const val CARD = 0xFF131926.toInt()
-    const val CARD_HI = 0xFF1A2233.toInt()
-    const val FIELD = 0xFF0B1019.toInt()
-    const val BORDER = 0xFF1F2A40.toInt()
-    const val ACCENT = 0xFF00E5FF.toInt()
-    const val ACCENT_SOFT = 0xFF0C2E38.toInt()
-    const val VIOLET = 0xFF8B5CF6.toInt()
-    const val VIOLET_SOFT = 0xFF241A3D.toInt()
-    const val EMERALD = 0xFF10B981.toInt()
-    const val EMERALD_SOFT = 0xFF0C2E27.toInt()
-    const val AMBER = 0xFFF59E0B.toInt()
-    const val AMBER_SOFT = 0xFF3A2A0C.toInt()
-    const val CORAL = 0xFFFB7185.toInt()
-    const val CORAL_SOFT = 0xFF3A1A22.toInt()
-    const val TEXT = 0xFFE6EDF7.toInt()
-    const val TEXT_DIM = 0xFF9FB0CC.toInt()
-    const val MUTED = 0xFF6B7C99.toInt()
+object Studio {
+    // Surface ladder
+    const val STAGE = 0xFF16171B.toInt()
+    const val FRAME = 0xFF0D0D0E.toInt()
+    const val TILE = 0xFF1C1C1E.toInt()
+    const val CTL = 0xFF2B2B2E.toInt()
+    const val CTL_HI = 0xFF38383C.toInt()
+    const val FILL = 0xFF4C4C51.toInt()
+
+    // Hairlines & neutral washes
+    const val EDGE = 0x14FFFFFF
+    const val EDGE_HI = 0x24FFFFFF
+    const val PICK_BG = 0x12FFFFFF
+    const val PICK_LINE = 0x2EFFFFFF
+    const val OVERLAY = 0xEB0D0D0E.toInt()
+
+    // Typography ink
+    const val INK = 0xFFF5F5F6.toInt()
+    const val MUTE = 0xFF9B9BA1.toInt()
+
+    // Accents
+    const val COMMIT = 0xFF32C879.toInt()
+    const val COMMIT_HI = 0xFF52DD93.toInt()
+    const val ON_COMMIT = 0xFF091A10.toInt()
+    const val SEL = 0xFFF3F3EE.toInt()
+    const val ON_SEL = 0xFF111111.toInt()
+    const val FOCUS = 0xFF378EF0.toInt()
+
+    // Semantic status
+    const val GOOD = 0xFF3FBF73.toInt()
+    const val GOOD_SOFT = 0xFF132A1E.toInt()
+    const val WARN = 0xFFF0A52E.toInt()
+    const val WARN_SOFT = 0xFF2E2412.toInt()
+    const val BAD = 0xFFFF7378.toInt()
+    const val BAD_SOFT = 0xFF32181B.toInt()
+    const val ON_BAD = 0xFF2A0506.toInt()
 
     const val WEIGHT_REGULAR = 400
     const val WEIGHT_MEDIUM = 500
@@ -86,12 +105,24 @@ object Cyber {
         }
     }
 
-    /** Edge-to-edge obsidian system bars matching the app canvas. */
+    /** Solid control with the MHK tactile ripple; no elevation or neon glow. */
+    fun rippled(
+        context: Context,
+        fill: Int,
+        radiusDp: Float,
+        strokeColor: Int = Color.TRANSPARENT,
+        strokeDp: Float = 0f,
+    ): RippleDrawable {
+        val base = rounded(context, fill, radiusDp, strokeColor, strokeDp)
+        return RippleDrawable(ColorStateList.valueOf(0x24FFFFFF), base, null)
+    }
+
+    /** Edge-to-edge obsidian system bars matching the studio frame. */
     fun applyWindow(activity: Activity) {
         val window = activity.window
         val decor = window.decorView
-        window.statusBarColor = BG
-        window.navigationBarColor = BG
+        window.statusBarColor = FRAME
+        window.navigationBarColor = FRAME
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             window.isStatusBarContrastEnforced = false
             window.isNavigationBarContrastEnforced = false
@@ -174,35 +205,26 @@ object Cyber {
 
     fun card(context: Context): LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(dp(context, 16), dp(context, 16), dp(context, 16), dp(context, 16))
-        background = rounded(context, CARD, 16f, BORDER, 1f)
+        setPadding(dp(context, 14), dp(context, 14), dp(context, 14), dp(context, 14))
+        background = rounded(context, TILE, 18f, EDGE, 1f)
     }
 
-    fun sectionHeader(context: Context, label: String, accent: Int = ACCENT): LinearLayout =
+    fun sectionHeader(context: Context, label: String): LinearLayout =
         LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(context, 6), 0, dp(context, 8))
             addView(
-                View(context).apply {
-                    layoutParams = LinearLayout.LayoutParams(dp(context, 3), dp(context, 14)).apply {
-                        marginEnd = dp(context, 8)
-                    }
-                    background = rounded(context, accent, 2f)
-                },
-            )
-            addView(
                 TextView(context).apply {
-                    text = label.uppercase()
-                    textSize = 12f
-                    letterSpacing = 0.08f
-                    setTextColor(TEXT)
+                    text = label
+                    textSize = 13f
+                    setTextColor(INK)
                     typeface = sans(context, WEIGHT_SEMIBOLD)
                 },
             )
         }
 
-    fun label(context: Context, text: String, color: Int = TEXT_DIM, size: Float = 12f): TextView =
+    fun label(context: Context, text: String, color: Int = MUTE, size: Float = 12f): TextView =
         TextView(context).apply {
             this.text = text
             textSize = size
@@ -213,7 +235,7 @@ object Cyber {
     fun monoLabel(
         context: Context,
         text: CharSequence,
-        color: Int = TEXT,
+        color: Int = INK,
         size: Float = 12f,
         bold: Boolean = false,
     ): TextView = TextView(context).apply {
@@ -221,28 +243,35 @@ object Cyber {
         textSize = size
         setTextColor(color)
         typeface = mono(context, if (bold) WEIGHT_SEMIBOLD else WEIGHT_REGULAR)
+        fontFeatureSettings = "tnum"
     }
 
-    fun title(context: Context, text: String, size: Float = 24f): TextView =
+    fun title(context: Context, text: String, size: Float = 22f): TextView =
         TextView(context).apply {
             this.text = text
             textSize = size
-            setTextColor(TEXT)
+            setTextColor(INK)
             typeface = sans(context, WEIGHT_SEMIBOLD)
-            letterSpacing = 0.02f
+            letterSpacing = -0.02f
         }
 
-    fun pill(context: Context, text: CharSequence, fg: Int, softBg: Int, border: Int = fg): TextView =
-        TextView(context).apply {
-            this.text = text
-            textSize = 11f
-            setTextColor(fg)
-            typeface = mono(context, WEIGHT_SEMIBOLD)
-            letterSpacing = 0.04f
-            gravity = Gravity.CENTER
-            setPadding(dp(context, 10), dp(context, 4), dp(context, 10), dp(context, 4))
-            background = rounded(context, softBg, 999f, border, 1f)
-        }
+    fun pill(
+        context: Context,
+        text: CharSequence,
+        fg: Int,
+        softBg: Int,
+        border: Int = EDGE_HI,
+    ): TextView = TextView(context).apply {
+        this.text = text
+        textSize = 11f
+        setTextColor(fg)
+        typeface = mono(context, WEIGHT_SEMIBOLD)
+        letterSpacing = 0.04f
+        fontFeatureSettings = "tnum"
+        gravity = Gravity.CENTER
+        setPadding(dp(context, 10), dp(context, 4), dp(context, 10), dp(context, 4))
+        background = rounded(context, softBg, 999f, border, 1f)
+    }
 
     fun statusDot(context: Context, color: Int, sizeDp: Int = 8): View =
         View(context).apply {
@@ -251,16 +280,13 @@ object Cyber {
         }
 
     fun primaryButton(context: Context, label: String, onClick: () -> Unit): Button =
-        button(context, label, ACCENT, BG, ACCENT, onClick)
+        button(context, label, COMMIT, ON_COMMIT, 999f, onClick)
 
     fun secondaryButton(context: Context, label: String, onClick: () -> Unit): Button =
-        button(context, label, CARD_HI, TEXT, BORDER, onClick)
-
-    fun violetButton(context: Context, label: String, onClick: () -> Unit): Button =
-        button(context, label, VIOLET_SOFT, VIOLET, VIOLET, onClick)
+        button(context, label, CTL, INK, 999f, onClick)
 
     fun dangerButton(context: Context, label: String, onClick: () -> Unit): Button =
-        button(context, label, FIELD, CORAL, BORDER, onClick)
+        button(context, label, CTL, BAD, 999f, onClick)
 
     fun compactButton(context: Context, label: CharSequence, active: Boolean = false, onClick: () -> Unit): Button =
         Button(context).apply {
@@ -272,14 +298,12 @@ object Cyber {
             minimumHeight = dp(context, 36)
             stateListAnimator = null
             setPadding(dp(context, 12), dp(context, 4), dp(context, 12), dp(context, 4))
-            setTextColor(if (active) ACCENT else TEXT)
+            setTextColor(if (active) ON_SEL else INK)
             typeface = sans(context, WEIGHT_SEMIBOLD)
-            background = rounded(
+            background = rippled(
                 context,
-                if (active) ACCENT_SOFT else CARD_HI,
-                10f,
-                if (active) ACCENT else BORDER,
-                1f,
+                if (active) SEL else CTL,
+                999f,
             )
             setOnClickListener { onClick() }
         }
@@ -289,7 +313,7 @@ object Cyber {
         label: String,
         fill: Int,
         fg: Int,
-        stroke: Int,
+        radiusDp: Float,
         onClick: () -> Unit,
     ): Button = Button(context).apply {
         text = label
@@ -298,10 +322,10 @@ object Cyber {
         stateListAnimator = null
         gravity = Gravity.CENTER
         minimumHeight = dp(context, 46)
-        setPadding(dp(context, 16), dp(context, 10), dp(context, 16), dp(context, 10))
+        setPadding(dp(context, 18), dp(context, 10), dp(context, 18), dp(context, 10))
         setTextColor(fg)
         typeface = sans(context, WEIGHT_SEMIBOLD)
-        background = rounded(context, fill, 12f, stroke, 1f)
+        background = rippled(context, fill, radiusDp)
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -326,14 +350,15 @@ object Cyber {
         } else {
             inputType
         }
-        setTextColor(TEXT)
-        setHintTextColor(MUTED)
+        setTextColor(INK)
+        setHintTextColor(MUTE)
         this.textSize = textSize
         typeface = sans(context)
+        fontFeatureSettings = "tnum"
         setText(text)
         if (multiLine) minLines = 2
         setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12))
-        background = rounded(context, FIELD, 12f, BORDER, 1f)
+        background = rounded(context, CTL, 10f, EDGE, 1f)
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT,
