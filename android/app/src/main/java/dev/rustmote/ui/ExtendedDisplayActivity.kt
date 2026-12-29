@@ -134,6 +134,9 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         machine.beginConnect()
         root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             layoutViewportAspect()
+            // After a rotation the old width is still cached during
+            // onConfigurationChanged; this runs with the measured bounds.
+            updateToolbarCap()
         }
         RustmoteBridge.addListener(this)
         RustmoteBridge.videoConfigConsumer = { config ->
@@ -256,7 +259,9 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             hudText,
             FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.START).apply {
                 bottomMargin = dp(14)
-                marginStart = dp(12)
+                // Physical left margin: a relative marginStart would make
+                // resolveLayoutDirection() overwrite the cutout insets later.
+                leftMargin = dp(12)
             },
         )
 
@@ -344,8 +349,8 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             topRow,
             FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP or Gravity.START).apply {
                 topMargin = dp(10)
-                marginStart = dp(10)
-                marginEnd = dp(10)
+                leftMargin = dp(10)
+                rightMargin = dp(10)
             },
         )
         // Hard margins cannot clear a notch when the panel rotates, so the row
@@ -356,19 +361,20 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             val right = dp(10) + cutout[2]
             val top = dp(10) + cutout[1]
             (topRow.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
-                params.topMargin = top
                 // Raw left/right margins: cutout sides are physical, so RTL
-                // must not swap which edge clears the notch.
-                params.marginStart = 0
-                params.marginEnd = 0
-                params.leftMargin = left
-                params.rightMargin = right
+                // must not swap which edge clears the notch. No marginStart or
+                // marginEnd may be set anywhere, or resolveLayoutDirection()
+                // would overwrite these values back to the relative ones.
+                params.setMargins(left, top, right, params.bottomMargin)
                 topRow.layoutParams = params
             }
             (hudText.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
-                params.leftMargin = dp(12) + cutout[0]
-                params.rightMargin = dp(12) + cutout[2]
-                params.bottomMargin = dp(14) + cutout[3]
+                params.setMargins(
+                    dp(12) + cutout[0],
+                    params.topMargin,
+                    dp(12) + cutout[2],
+                    dp(14) + cutout[3],
+                )
                 hudText.layoutParams = params
             }
             insets
@@ -493,7 +499,8 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             toolbar.visibility = View.GONE
             // Collapse the scroll container in the same frame; otherwise its
             // reserved width keeps squeezing the status text until the timer.
-            applyToolbarVisibility(false)
+            // `true` keeps the pill's alpha steady (the toolbar itself is GONE).
+            applyToolbarVisibility(true)
             pillAutoHide.touch(SystemClock.uptimeMillis())
         } else {
             revealToolbar(showTools = true)

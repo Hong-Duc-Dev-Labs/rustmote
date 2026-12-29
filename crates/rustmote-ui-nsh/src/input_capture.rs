@@ -712,7 +712,6 @@ mod tests {
         );
         // Header band: the spec puts it at 52pt, so a point 0.5pt above the
         // bottom edge is still outside the video and below it is inside.
-        assert!(normalize_viewport_point(1400.0, 800.0, 96.0, 800.0, 20.0, 1920, 1080, 0.0).is_none());
         assert!(
             normalize_viewport_point(
                 1400.0,

@@ -262,3 +262,24 @@ Quy tắc: icon **đứng một mình** (nút icon) phải size 18 + `label(...)
 - Sheen: cần viền **chỉ trên** ⇒ hoặc `inset_ring` 1pt toàn bộ với alpha rất thấp (0x0A, không thấy ở 3 mép kia), hoặc một `view` 1pt `w_full` đặt trên cùng.
 - `HEADER_LOGICAL_HEIGHT` là hằng dùng chung cho layout **và** `viewport_rect()` (map con trỏ) — đổi 44→52 là một dòng và tự nhất quán; nhớ chạy lại `docs/manual-qa-checklist.md` mục con trỏ/HUD.
 - Kiểm ở 4 mức DPI (100/125/150/200%) và ở cửa sổ hẹp nhất: wordmark và chip `REMOTE DESKTOP` không được cắt; thứ tự mất chỗ khi hẹp: chip phụ `MON`/`LAN` → bộ đếm `VIEWERS` → nút icon thứ 2 → chip `REMOTE DESKTOP` (giữ ID + pill Host + wordmark tới cùng).
+
+---
+
+## 11. Sai lệch đã chốt ở bản cài đặt (commit `0acff65`, `95c7bfe`)
+
+Các điểm dưới đây là quyết định **có chủ đích** khi implement — spec phía trên giữ
+nguyên làm lịch sử thiết kế; khi đọc để sửa code, lấy bảng này làm chuẩn:
+
+| Hạng mục | Spec phía trên | Bản cài đặt | Lý do |
+|---|---|---|---|
+| Chiều cao header | 52pt | **52pt** (đã đổi `HEADER_LOGICAL_HEIGHT`) | khớp spec |
+| Nền header chính | `HEADER_BG` | có, nhưng `MonitorWindowRoot` vẫn `FRAME` | màn phụ chỉ stream, không cần phân cấp header |
+| Sheen trên | `HEADER_SHEEN_RGBA` | **bỏ** | nsh 0.11 chưa có inset-ring trên mọi nền; hairline đáy đủ phân tách |
+| Nút bên phải | Settings + HUD | **HUD (`layout_dashboard`) + Mouse capture (`mouse_pointer_click`)** | app chưa có màn Settings; hai nút này là toggle thật, có label on/off qua `icons::toggle` |
+| Chip ID | `min 208 / max 232`, nền `TILE` | `max_w 232`, nền `TILE`, endpoint truncate trước nút copy | co giãn theo cửa sổ, cùng kết quả |
+| Nút copy | icon `copy` → `check` 1.2 s | có, thêm token đếm lần bấm để bấm lại không bị timer cũ tắt sớm | tránh race |
+| Host offline | chấm đặc 7XT + `circle_dot` | chấm đặc 7pt cho cả hai trạng thái (đổi màu + nền pill) | đủ phân biệt, đỡ thêm icon |
+| `CTL_HOVER` | 0x38383C | **0x32323A** | MUTE trên nền hover đạt 4.6:1 (AA) thay vì 4.22:1 |
+| `T_MICRO` | cấm < 10.5pt | **10.0** | chip `REMOTE DESKTOP`/`ID`/`VIEWER` là caption mono in hoa, đạt tương phản, giữ đồng nhất token 10/11/12/13 |
+| Icon Connect / Send file | `plug` / `send` | `link` / `upload` | có sẵn trong `kubai-icons 0.38`, nét khớp bộ còn lại |
+| Focus ring | `inset_ring` | `outline(px(1.0))` | outline không chiếm layout nên không nhảy 2px khi Tab |

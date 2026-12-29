@@ -749,6 +749,7 @@ fn text_field(value: Signal<String>, placeholder: &'static str) -> View {
 #[cfg(windows)]
 fn header(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
     let copied = signal(false);
+    let copied_token = signal(0u64);
     let copy_controller = controller.clone();
     let hud_controller = controller.clone();
     let pointer_controller = controller.clone();
@@ -823,7 +824,6 @@ fn header(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> 
         .child(
             view()
                 .flex_1()
-                .overflow_hidden()
                 .flex_row()
                 .items_center()
                 .gap_2()
@@ -865,6 +865,13 @@ fn header(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> 
                                 .h(px(20.0))
                                 .rounded(px(ui::R_KBD))
                                 .cursor_pointer()
+                                .label(move || {
+                                    SharedString::from(if copied.get() {
+                                        "Device ID copied"
+                                    } else {
+                                        "Copy device ID"
+                                    })
+                                })
                                 .bg(move || {
                                     if copied.get() {
                                         rgb(ui::GOOD_SOFT)
@@ -876,11 +883,15 @@ fn header(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> 
                                 .focus_visible(|s| s.outline(px(1.0)).outline_color(rgb(ui::FOCUS)))
                                 .on_press(move || {
                                     drop(set_clipboard_text(copy_controller.endpoint_id()));
+                                    let token = copied_token.get_untracked().wrapping_add(1);
+                                    copied_token.set(token);
                                     copied.set(true);
-                                    let copied = copied;
                                     spawn(async move {
                                         timer(std::time::Duration::from_millis(1200)).await;
-                                        copied.set(false);
+                                        // A newer press owns the state now.
+                                        if copied_token.get_untracked() == token {
+                                            copied.set(false);
+                                        }
                                     });
                                 })
                                 .child(when(
