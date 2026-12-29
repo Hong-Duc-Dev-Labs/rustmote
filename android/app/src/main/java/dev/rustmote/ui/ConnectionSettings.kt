@@ -42,7 +42,11 @@ class ConnectionSettings(private val activity: Activity) {
     private val sessionGrants = listOf(
         Grant("Audio", "Hear sound and use the microphone", PeerAccess.AUDIO),
         Grant("Files", "Send files, receive with approval", PeerAccess.FILE_TRANSFER),
-        Grant("Unattended", "Accept files without a prompt", PeerAccess.UNATTENDED),
+        Grant(
+            "Auto-approve",
+            "Skip the approval prompt on future connections; files arrive without asking",
+            PeerAccess.UNATTENDED,
+        ),
     )
 
     fun show() {

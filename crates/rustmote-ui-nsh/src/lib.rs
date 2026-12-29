@@ -349,11 +349,12 @@ pub fn App() -> impl IntoElement {
             |request| request.id,
             move |request, _| {
                 let approve = controller.clone();
+                let always = controller.clone();
                 let deny = controller.clone();
                 view().absolute().left(px(0.)).top(px(0.)).size_full().z_index(50)
                     .items_center().justify_center().bg(rgba(0x00000099))
                     .on_press(|| {})
-                    .child(section_card().w(px(390.))
+                    .child(section_card().w(px(420.))
                         .child(section_title("Allow a remote session?"))
                         .child(text(move || request.get().device_name.clone())
                             .text_color(rgb(ui::INK)).font_weight(FontWeight::SEMIBOLD))
@@ -361,9 +362,21 @@ pub fn App() -> impl IntoElement {
                             .text_color(rgb(ui::MUTE)).font_family(ui::MONO).text_xs())
                         .child(text(move || format!("Uses current permissions · declines in {}s", request.get().seconds_left))
                             .text_color(rgb(ui::MUTE)).text_sm())
-                        .child(view().flex_row().gap_2()
-                            .child(action_button("Decline", false, move || deny.answer_session(request.get_untracked().id, false)))
-                            .child(action_button("Allow once", true, move || approve.answer_session(request.get_untracked().id, true)))))
+                        .child(
+                            text("Always allow skips this prompt next time for this device; turn it off under Paired devices → Auto-approve.")
+                                .text_color(rgb(ui::MUTE))
+                                .text_xs(),
+                        )
+                        .child(view().flex_row().flex_wrap().gap_2()
+                            .child(ghost_button("Decline", ui::INK, ui::CTL_HOVER, move || {
+                                deny.answer_session(request.get_untracked().id, false)
+                            }))
+                            .child(action_button("Allow once", false, move || {
+                                approve.answer_session(request.get_untracked().id, true)
+                            }))
+                            .child(action_button("Always allow", true, move || {
+                                always.answer_session_always(request.get_untracked().id)
+                            }))))
             },
         ))
 }
@@ -1501,6 +1514,7 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
             |pending| pending.id,
             move |pending, _index| {
                 let approve_controller = seed_controller.clone();
+                let auto_approve_controller = seed_controller.clone();
                 let reject_controller = seed_controller.clone();
                 view()
                     .flex_col()
@@ -1571,6 +1585,12 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                                 approve_controller.approve_pairing(
                                     pending.get_untracked().id,
                                     PeerPermissions::DEFAULT_PAIRED.bits(),
+                                );
+                            }))
+                            .child(action_button("Approve & auto-approve", false, move || {
+                                auto_approve_controller.approve_pairing(
+                                    pending.get_untracked().id,
+                                    app::always_allow_permissions(PeerPermissions::DEFAULT_PAIRED),
                                 );
                             }))
                             .child(danger_button("Reject", move || {
@@ -1743,7 +1763,7 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                         &[
                             (PeerPermissions::AUDIO.bits(), "Audio"),
                             (PeerPermissions::FILE_TRANSFER.bits(), "Files"),
-                            (PeerPermissions::UNATTENDED.bits(), "Unattended"),
+                            (PeerPermissions::UNATTENDED.bits(), "Auto-approve"),
                         ],
                         peer,
                         perm_controller.clone(),
@@ -3203,6 +3223,20 @@ mod tests {
                 .shared_nt_handle
                 .load(std::sync::atomic::Ordering::Acquire),
             0x1234
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn always_allow_keeps_existing_bits_and_adds_unattended() {
+        let base = PeerPermissions::DEFAULT_PAIRED;
+        let all = app::always_allow_permissions(base);
+        assert_eq!(all, base.bits() | PeerPermissions::UNATTENDED.bits());
+        assert_ne!(all & PeerPermissions::UNATTENDED.bits(), 0);
+        // Idempotent: granting again does not widen beyond the known mask.
+        assert_eq!(
+            app::always_allow_permissions(PeerPermissions::from_bits(all)),
+            all
         );
     }
 

@@ -1027,6 +1027,40 @@ impl DesktopController {
         }
     }
 
+    /// "Always allow": admit this session and grant the peer `PERM_UNATTENDED`,
+    /// so its future connections skip the 30 s consent prompt until the
+    /// permission is turned off again in Paired devices.
+    pub fn answer_session_always(&self, id: u64) {
+        let pending = self.session_requests.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        let Some(request) = pending else {
+            return;
+        };
+        let allowed = Instant::now() < request.expires_at;
+        let _ = request.respond.send(allowed);
+        if !allowed {
+            return;
+        }
+        let Some(peer_id) = request.peer.peer_id() else {
+            return;
+        };
+        let current = {
+            let acl = self.acl.read().unwrap_or_else(|p| p.into_inner());
+            acl.get(&peer_id)
+                .map_or(PeerPermissions::NONE, |peer| peer.permissions)
+        };
+        let next = always_allow_permissions(current);
+        match self.set_peer_permissions(&peer_id.to_string(), next) {
+            Ok(()) => self.log(format!(
+                "Always allowing {} — future connections skip the approval prompt",
+                request.peer.display_name
+            )),
+            Err(err) => self.log(format!(
+                "Could not save auto-approve for {}: {err}",
+                request.peer.display_name
+            )),
+        }
+    }
+
     // -- Host mode ---------------------------------------------------------
 
     pub fn start_host(self: &Arc<Self>) -> Result<(), String> {
@@ -3715,6 +3749,13 @@ fn download_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
         .join("Downloads")
         .join("Rustmote")
+}
+
+/// Permissions granted when the user picks "Always allow" in the consent
+/// prompt: everything the peer already has, plus unattended connects.
+#[must_use]
+pub fn always_allow_permissions(current: PeerPermissions) -> u8 {
+    (current | PeerPermissions::UNATTENDED).bits()
 }
 
 fn short_id(id: &str) -> String {
