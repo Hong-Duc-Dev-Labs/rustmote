@@ -472,14 +472,16 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
             matrix.postScale(scale, scale, centerX, centerY)
             matrix.postRotate(90f * (rotation - 2), centerX, centerY)
         } else {
-            // Portrait (ROTATION_0/180): center-crop the rotated camera buffer
-            // uniformly so the 16:9 preview fills the tall view without
-            // vertical stretching.
+            // Portrait (ROTATION_0/180): undo TextureView's implicit stretch
+            // of the portrait camera buffer before uniformly center-cropping
+            // it to fill the tall view without distortion or over-zoom.
+            bufferRect.offset(centerX - bufferRect.centerX(), centerY - bufferRect.centerY())
             val scale = maxOf(
                 viewWidth.toFloat() / previewSize.height,
                 viewHeight.toFloat() / previewSize.width,
             )
-            matrix.setScale(scale, scale, centerX, centerY)
+            matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+            matrix.postScale(scale, scale, centerX, centerY)
             if (rotation == Surface.ROTATION_180) {
                 matrix.postRotate(180f, centerX, centerY)
             }

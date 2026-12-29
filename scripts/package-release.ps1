@@ -189,6 +189,11 @@ if (-not $SkipWindows) {
     New-Item -ItemType Directory -Path $stage | Out-Null
     Copy-Item -Path $exe -Destination (Join-Path $stage 'rustmote.exe')
     Copy-Item -Path (Join-Path $repo 'README.md') -Destination $stage
+    $ofl = Join-Path $repo 'crates\rustmote-ui-nsh\assets\fonts\OFL.txt'
+    if (-not (Test-Path $ofl)) {
+        throw "Geist OFL license not found at $ofl"
+    }
+    Copy-Item -Path $ofl -Destination (Join-Path $stage 'OFL-Geist.txt')
     $zip = Join-Path $outPath "rustmote-windows-x64-v$version.zip"
     if (Test-Path $zip) {
         Remove-Item -Path $zip -Force

@@ -1693,7 +1693,8 @@ impl DesktopController {
                     }
                 };
                 view.load(nsh_platform_windows::App::Rust(
-                    nsh_platform_windows::Root::of::<crate::MonitorWindowRoot>(),
+                    nsh_platform_windows::Root::of::<crate::MonitorWindowRoot>()
+                        .tokens(crate::fonts::tokens()),
                 ));
                 // Wait (bounded) for the opener to publish `monitor_windows`;
                 // an aborted/armed window exits before ever showing.
