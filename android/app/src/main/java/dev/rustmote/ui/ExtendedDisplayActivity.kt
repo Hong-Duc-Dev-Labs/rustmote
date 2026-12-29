@@ -2,8 +2,6 @@ package dev.rustmote.ui
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.graphics.Color
-import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -125,7 +123,6 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         }
         hideSystemBars()
         buildUi()
-        handler.postDelayed(statsTicker, 1000L)
         val width = metricsWidth()
         val height = metricsHeight()
         machine.onMetrics(width, height, metricsRefreshMhz(), metricsDensityDpi())
@@ -161,13 +158,38 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         if (hasFocus) hideSystemBars()
     }
 
+    override fun onResume() {
+        super.onResume()
+        handler.removeCallbacks(statsTicker)
+        windowStartNs = System.nanoTime()
+        framesInWindow.set(0)
+        handler.postDelayed(statsTicker, 1000L)
+    }
+
+    override fun onPause() {
+        handler.removeCallbacks(statsTicker)
+        super.onPause()
+    }
+
     private fun hideSystemBars() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.setDecorFitsSystemWindows(false)
-            val controller = window.insetsController ?: return
-            controller.hide(WindowInsets.Type.systemBars())
-            controller.systemBarsBehavior =
-                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            // `PhoneWindow.getInsetsController()` dereferences the decor view;
+            // install it first, otherwise the first call in `onCreate` throws.
+            val decor = window.decorView
+            val apply: () -> Unit = {
+                window.insetsController?.let { controller ->
+                    controller.hide(WindowInsets.Type.systemBars())
+                    controller.systemBarsBehavior =
+                        WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                }
+                Unit
+            }
+            if (window.insetsController != null) {
+                apply()
+            } else {
+                decor.post { apply() }
+            }
         } else {
             @Suppress("DEPRECATION")
             window.decorView.systemUiVisibility = (
@@ -202,7 +224,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         statusText = TextView(this).apply {
             setTextColor(Cyber.TEXT)
             textSize = 11f
-            typeface = Cyber.mono(Typeface.BOLD)
+            typeface = Cyber.mono(this@ExtendedDisplayActivity, Cyber.WEIGHT_SEMIBOLD)
             maxLines = 2
             setPadding(dp(14), dp(8), dp(14), dp(8))
             background = Cyber.rounded(this@ExtendedDisplayActivity, 0xE60D111A.toInt(), 14f, Cyber.BORDER, 1f)
@@ -217,8 +239,9 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         hudText = TextView(this).apply {
             setTextColor(Cyber.ACCENT)
             textSize = 11f
-            typeface = Cyber.mono(Typeface.BOLD)
+            typeface = Cyber.mono(this@ExtendedDisplayActivity, Cyber.WEIGHT_SEMIBOLD)
             letterSpacing = 0.04f
+            text = "FPS — · DEC — ms · LINK"
             setPadding(dp(12), dp(6), dp(12), dp(6))
             background = Cyber.rounded(this@ExtendedDisplayActivity, 0xCC0D111A.toInt(), 14f, Cyber.ACCENT_SOFT, 1f)
         }
@@ -260,13 +283,6 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             addView(rotateButton)
             addView(disconnectButton)
         }
-        root.addView(
-            toolbar,
-            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END).apply {
-                topMargin = dp(10)
-                marginEnd = dp(10)
-            },
-        )
 
         pillButton = Button(this).apply {
             text = "☰"
@@ -278,11 +294,25 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             stateListAnimator = null
             setPadding(dp(14), dp(6), dp(14), dp(6))
             setTextColor(Cyber.ACCENT)
+            typeface = Cyber.sans(this@ExtendedDisplayActivity, Cyber.WEIGHT_BOLD)
             background = Cyber.rounded(this@ExtendedDisplayActivity, 0xE60D111A.toInt(), 20f, Cyber.ACCENT, 1f)
             setOnClickListener { toggleToolbar() }
         }
+
+        // Lay the expandable toolbar out beside the always-visible corner pill
+        // in one row: Z-order overlap is impossible, so Disconnect stays fully
+        // visible and clickable whenever the toolbar is open.
+        val topControls = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(toolbar)
+            addView(
+                pillButton,
+                LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(8) },
+            )
+        }
         root.addView(
-            pillButton,
+            topControls,
             FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END).apply {
                 topMargin = dp(10)
                 marginEnd = dp(10)
@@ -302,7 +332,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         minimumHeight = dp(36)
         stateListAnimator = null
         setTextColor(Cyber.TEXT)
-        typeface = Cyber.mono(Typeface.BOLD)
+        typeface = Cyber.sans(this@ExtendedDisplayActivity, Cyber.WEIGHT_SEMIBOLD)
         background = Cyber.rounded(this@ExtendedDisplayActivity, Cyber.CARD_HI, 10f, Cyber.BORDER, 1f)
         setPadding(dp(12), dp(4), dp(12), dp(4))
         setOnClickListener { onClick() }

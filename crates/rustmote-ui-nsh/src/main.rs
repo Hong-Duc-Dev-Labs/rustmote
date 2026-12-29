@@ -167,9 +167,14 @@ fn run_gui() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
-    view.load(nsh_platform_windows::App::Rust(
-        nsh_platform_windows::Root::of::<rustmote_ui_nsh::App>(),
-    ));
+    // Embed and register Vercel Geist (Sans for UI text, Mono for telemetry)
+    // and point the nsh font tokens at them before the first render.
+    let mut root = nsh_platform_windows::Root::of::<rustmote_ui_nsh::App>()
+        .tokens(rustmote_ui_nsh::fonts::tokens());
+    for font in rustmote_ui_nsh::fonts::FONT_FILES {
+        root = root.font(font);
+    }
+    view.load(nsh_platform_windows::App::Rust(root));
     rustmote_ui_nsh::set_main_hwnd(view.hwnd().0 as isize);
     let input_bridge = match RemoteInputBridge::attach(view.hwnd(), bridge.clone()) {
         Ok(bridge) => bridge,

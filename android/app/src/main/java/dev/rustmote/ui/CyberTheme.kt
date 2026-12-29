@@ -15,6 +15,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import dev.rustmote.android.R
 import kotlin.math.roundToInt
 
 /**
@@ -43,12 +44,32 @@ object Cyber {
     const val TEXT_DIM = 0xFF9FB0CC.toInt()
     const val MUTED = 0xFF6B7C99.toInt()
 
+    const val WEIGHT_REGULAR = 400
+    const val WEIGHT_MEDIUM = 500
+    const val WEIGHT_SEMIBOLD = 600
+    const val WEIGHT_BOLD = 700
+
+    private val typefaces = HashMap<Int, Typeface>()
+
     fun dp(context: Context, value: Int): Int =
         (value * context.resources.displayMetrics.density).roundToInt()
 
-    fun mono(style: Int = Typeface.NORMAL): Typeface = Typeface.create(Typeface.MONOSPACE, style)
+    private fun typeface(context: Context, resId: Int): Typeface =
+        typefaces[resId] ?: context.resources.getFont(resId).also { typefaces[resId] = it }
 
-    fun sansMedium(): Typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    /** Vercel Geist Sans (OFL 1.1) in the nearest bundled weight. */
+    fun sans(context: Context, weight: Int = WEIGHT_REGULAR): Typeface = when {
+        weight >= WEIGHT_BOLD -> typeface(context, R.font.geist_sans_bold)
+        weight >= WEIGHT_SEMIBOLD -> typeface(context, R.font.geist_sans_semibold)
+        weight >= WEIGHT_MEDIUM -> typeface(context, R.font.geist_sans_medium)
+        else -> typeface(context, R.font.geist_sans_regular)
+    }
+
+    /** Vercel Geist Mono (OFL 1.1) for telemetry, PIN, SAS, FPS, RTT and IDs. */
+    fun mono(context: Context, weight: Int = WEIGHT_REGULAR): Typeface = when {
+        weight >= WEIGHT_SEMIBOLD -> typeface(context, R.font.geist_mono_semibold)
+        else -> typeface(context, R.font.geist_mono_regular)
+    }
 
     fun rounded(
         context: Context,
@@ -68,8 +89,6 @@ object Cyber {
     /** Edge-to-edge obsidian system bars matching the app canvas. */
     fun applyWindow(activity: Activity) {
         val window = activity.window
-        // Touching decorView installs it; insetsController is null before that
-        // and would throw when called early in Activity.onCreate.
         val decor = window.decorView
         window.statusBarColor = BG
         window.navigationBarColor = BG
@@ -78,11 +97,16 @@ object Cyber {
             window.isNavigationBarContrastEnforced = false
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            decor.windowInsetsController?.setSystemBarsAppearance(
-                0,
-                WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
-                    WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS,
-            )
+            val flags = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+            val controller = window.insetsController
+            if (controller != null) {
+                controller.setSystemBarsAppearance(0, flags)
+            } else {
+                // In onCreate the decor is not attached yet, so the window
+                // controller may not exist until the first traversal.
+                decor.post { window.insetsController?.setSystemBarsAppearance(0, flags) }
+            }
         } else {
             @Suppress("DEPRECATION")
             decor.systemUiVisibility = decor.systemUiVisibility and
@@ -95,24 +119,54 @@ object Cyber {
         }
     }
 
-    /** Pad a root view so content clears the status/navigation bars and IME. */
+    /**
+     * Pad a root view on top of its initial padding so content clears the
+     * status/navigation bars, display cutout and IME on all four edges.
+     */
     fun applySystemBarPadding(root: View) {
+        val baseLeft = root.paddingLeft
+        val baseTop = root.paddingTop
+        val baseRight = root.paddingRight
+        val baseBottom = root.paddingBottom
         root.setOnApplyWindowInsetsListener { view, insets ->
-            val top: Int
-            val bottom: Int
+            var left: Int
+            var top: Int
+            var right: Int
+            var bottom: Int
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 val bars = insets.getInsets(
-                    WindowInsets.Type.systemBars() or WindowInsets.Type.ime(),
+                    WindowInsets.Type.systemBars() or
+                        WindowInsets.Type.displayCutout() or
+                        WindowInsets.Type.ime(),
                 )
+                left = bars.left
                 top = bars.top
+                right = bars.right
                 bottom = bars.bottom
             } else {
                 @Suppress("DEPRECATION")
+                left = insets.systemWindowInsetLeft
+                @Suppress("DEPRECATION")
                 top = insets.systemWindowInsetTop
                 @Suppress("DEPRECATION")
+                right = insets.systemWindowInsetRight
+                @Suppress("DEPRECATION")
                 bottom = insets.systemWindowInsetBottom
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    insets.displayCutout?.let { cutout ->
+                        left = maxOf(left, cutout.safeInsetLeft)
+                        top = maxOf(top, cutout.safeInsetTop)
+                        right = maxOf(right, cutout.safeInsetRight)
+                        bottom = maxOf(bottom, cutout.safeInsetBottom)
+                    }
+                }
             }
-            view.setPadding(0, top, 0, bottom)
+            view.setPadding(
+                baseLeft + left,
+                baseTop + top,
+                baseRight + right,
+                baseBottom + bottom,
+            )
             insets
         }
         root.requestApplyInsets()
@@ -122,12 +176,6 @@ object Cyber {
         orientation = LinearLayout.VERTICAL
         setPadding(dp(context, 16), dp(context, 16), dp(context, 16), dp(context, 16))
         background = rounded(context, CARD, 16f, BORDER, 1f)
-    }
-
-    fun panel(context: Context): LinearLayout = LinearLayout(context).apply {
-        orientation = LinearLayout.VERTICAL
-        setPadding(dp(context, 12), dp(context, 12), dp(context, 12), dp(context, 12))
-        background = rounded(context, FIELD, 12f, BORDER, 1f)
     }
 
     fun sectionHeader(context: Context, label: String, accent: Int = ACCENT): LinearLayout =
@@ -149,7 +197,7 @@ object Cyber {
                     textSize = 12f
                     letterSpacing = 0.08f
                     setTextColor(TEXT)
-                    typeface = mono(Typeface.BOLD)
+                    typeface = sans(context, WEIGHT_SEMIBOLD)
                 },
             )
         }
@@ -159,6 +207,7 @@ object Cyber {
             this.text = text
             textSize = size
             setTextColor(color)
+            typeface = sans(context)
         }
 
     fun monoLabel(
@@ -171,7 +220,7 @@ object Cyber {
         this.text = text
         textSize = size
         setTextColor(color)
-        typeface = mono(if (bold) Typeface.BOLD else Typeface.NORMAL)
+        typeface = mono(context, if (bold) WEIGHT_SEMIBOLD else WEIGHT_REGULAR)
     }
 
     fun title(context: Context, text: String, size: Float = 24f): TextView =
@@ -179,7 +228,7 @@ object Cyber {
             this.text = text
             textSize = size
             setTextColor(TEXT)
-            typeface = sansMedium()
+            typeface = sans(context, WEIGHT_SEMIBOLD)
             letterSpacing = 0.02f
         }
 
@@ -188,7 +237,7 @@ object Cyber {
             this.text = text
             textSize = 11f
             setTextColor(fg)
-            typeface = mono(Typeface.BOLD)
+            typeface = mono(context, WEIGHT_SEMIBOLD)
             letterSpacing = 0.04f
             gravity = Gravity.CENTER
             setPadding(dp(context, 10), dp(context, 4), dp(context, 10), dp(context, 4))
@@ -224,6 +273,7 @@ object Cyber {
             stateListAnimator = null
             setPadding(dp(context, 12), dp(context, 4), dp(context, 12), dp(context, 4))
             setTextColor(if (active) ACCENT else TEXT)
+            typeface = sans(context, WEIGHT_SEMIBOLD)
             background = rounded(
                 context,
                 if (active) ACCENT_SOFT else CARD_HI,
@@ -250,7 +300,7 @@ object Cyber {
         minimumHeight = dp(context, 46)
         setPadding(dp(context, 16), dp(context, 10), dp(context, 16), dp(context, 10))
         setTextColor(fg)
-        typeface = sansMedium()
+        typeface = sans(context, WEIGHT_SEMIBOLD)
         background = rounded(context, fill, 12f, stroke, 1f)
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -279,6 +329,7 @@ object Cyber {
         setTextColor(TEXT)
         setHintTextColor(MUTED)
         this.textSize = textSize
+        typeface = sans(context)
         setText(text)
         if (multiLine) minLines = 2
         setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12))

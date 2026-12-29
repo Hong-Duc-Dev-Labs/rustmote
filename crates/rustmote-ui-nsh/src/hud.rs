@@ -1,5 +1,5 @@
 //! Live telemetry HUD model: connection path, RTT, stage latencies, FPS,
-//! bitrate, packet loss, active codec/encoder, cursor mode and input mode.
+//! bitrate, packet loss, active codec/encoder and input mode.
 //!
 //! Pure and clock-injected so formatting and rate calculations are testable
 //! without a live session. The overlay is toggled with `Ctrl+Alt+Shift+D`.
@@ -102,24 +102,6 @@ impl InputModeLabel {
     }
 }
 
-/// Cursor presentation mode (always a decoupled GPU overlay in Phase 6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CursorMode {
-    #[default]
-    Overlay,
-    Hidden,
-}
-
-impl CursorMode {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Overlay => "Overlay",
-            Self::Hidden => "Hidden",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct RateSample {
     at: Instant,
@@ -139,7 +121,6 @@ pub struct Telemetry {
     pub bitrate_mbps: f32,
     pub packet_loss_pct: f32,
     pub codec: String,
-    pub cursor_mode: CursorMode,
     pub input_mode: InputModeLabel,
     pub resolution: (u32, u32),
     pub frames_decoded: u64,
@@ -169,7 +150,6 @@ impl Telemetry {
             bitrate_mbps: 0.0,
             packet_loss_pct: 0.0,
             codec: "unknown".to_string(),
-            cursor_mode: CursorMode::Overlay,
             input_mode: InputModeLabel::UnicodeIme,
             resolution: (0, 0),
             frames_decoded: 0,
@@ -290,56 +270,6 @@ impl Telemetry {
             .unwrap_or(RATE_WINDOW.as_secs_f32());
         self.fps = frame_count / span;
     }
-
-    /// Always-visible compact status line (also shown when the HUD is hidden).
-    #[must_use]
-    pub fn status_line(&self) -> String {
-        format!(
-            "{} | {}x{} | {:.1} fps",
-            self.path.as_str(),
-            self.resolution.0,
-            self.resolution.1,
-            self.fps
-        )
-    }
-
-    /// Full telemetry HUD lines (toggle with `Ctrl+Alt+Shift+D`).
-    #[must_use]
-    pub fn hud_lines(&self) -> Vec<String> {
-        let fmt_ms = |value: Option<f32>| {
-            value.map_or_else(|| "n/a".to_string(), |ms| format!("{ms:.1} ms"))
-        };
-        vec![
-            format!("Path: {}", self.path.as_str()),
-            format!(
-                "RTT: {}",
-                self.rtt_ms
-                    .map_or_else(|| "n/a".to_string(), |ms| format!("{ms:.1} ms"))
-            ),
-            format!(
-                "Latency: capture {} | encode {} | decode {} | render {}",
-                fmt_ms(self.capture_ms),
-                fmt_ms(self.encode_ms),
-                fmt_ms(self.decode_ms),
-                fmt_ms(self.render_ms)
-            ),
-            format!(
-                "Performance: FPS {:.1} | Bitrate {:.2} Mbps",
-                self.fps, self.bitrate_mbps
-            ),
-            format!("Packet loss: {:.2}%", self.packet_loss_pct),
-            format!("Codec: {}", self.codec),
-            format!(
-                "Cursor: {} | Input: {}",
-                self.cursor_mode.as_str(),
-                self.input_mode.as_str()
-            ),
-            format!(
-                "Resolution: {}x{} | Frames: {} decoded / {} lost",
-                self.resolution.0, self.resolution.1, self.frames_decoded, self.frames_lost
-            ),
-        ]
-    }
 }
 
 #[cfg(test)]
@@ -391,40 +321,6 @@ mod tests {
         telemetry.refresh_rates(start + Duration::from_secs(4));
         assert_eq!(telemetry.fps, 0.0);
         assert_eq!(telemetry.bitrate_mbps, 0.0);
-    }
-
-    #[test]
-    fn hud_lines_cover_every_required_telemetry_field() {
-        let mut telemetry = Telemetry::new();
-        telemetry.set_path(ConnectionPath::UsbRndis);
-        telemetry.set_codec("MF DXVA HW");
-        telemetry.set_input_mode(InputModeLabel::RawScancode);
-        telemetry.on_rtt(7.5);
-        telemetry.on_frame_decoded(Some(3.2), (1080, 2400));
-        telemetry.on_frame_rendered(Some(0.4));
-        telemetry.on_frames_lost(1);
-        telemetry.capture_ms = Some(2.0);
-        telemetry.encode_ms = Some(4.0);
-        telemetry.refresh_rates(Instant::now());
-        let text = telemetry.hud_lines().join("\n");
-        for needle in [
-            "Path: USB RNDIS",
-            "RTT: 7.5 ms",
-            "capture 2.0 ms",
-            "encode 4.0 ms",
-            "decode 3.2 ms",
-            "render 0.4 ms",
-            "FPS",
-            "Mbps",
-            "Packet loss:",
-            "Codec: MF DXVA HW",
-            "Cursor: Overlay",
-            "Input: Raw Scancode",
-            "Resolution: 1080x2400",
-        ] {
-            assert!(text.contains(needle), "HUD missing {needle:?} in:\n{text}");
-        }
-        assert!(telemetry.status_line().contains("USB RNDIS"));
     }
 
     #[test]

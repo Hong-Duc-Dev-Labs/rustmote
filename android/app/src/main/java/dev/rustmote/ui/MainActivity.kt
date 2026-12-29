@@ -3,8 +3,6 @@ package dev.rustmote.ui
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
-import android.graphics.Color
-import android.graphics.Typeface
 import android.os.Bundle
 import android.text.InputType
 import android.view.View
@@ -75,7 +73,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 text = "Rustmote MediaCodec loopback check"
                 setTextColor(Cyber.ACCENT)
                 textSize = 20f
-                setTypeface(typeface, Typeface.BOLD)
+                typeface = Cyber.sans(this@MainActivity, Cyber.WEIGHT_BOLD)
                 setPadding(0, 0, 0, 24)
             },
         )
@@ -86,8 +84,9 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
     /** Non-blocking on-device JNI/host/pairing-window smoke check (`--ez selfcheck true`). */
     private fun showSelfCheck() {
         val status = TextView(this).apply {
-            setTextColor(Color.WHITE)
+            setTextColor(Cyber.TEXT)
             textSize = 14f
+            typeface = Cyber.sans(this@MainActivity)
             setPadding(36, 96, 36, 36)
             text = "Rustmote self-check starting…"
         }
@@ -171,7 +170,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 text = "Rustmote native bridge failed to initialize:\n\n${RustmoteBridge.lastError}"
                 setTextColor(Cyber.CORAL)
                 textSize = 15f
-                typeface = Cyber.mono()
+                typeface = Cyber.mono(this@MainActivity)
             },
         )
         content.addView(
@@ -299,6 +298,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 homeStatus = TextView(this@MainActivity).apply {
                     setTextColor(Cyber.TEXT)
                     textSize = 13f
+                    typeface = Cyber.sans(this@MainActivity)
                     setPadding(Cyber.dp(this@MainActivity, 8), 0, 0, 0)
                     text = "Pair Android with your PC over LAN or relay (no ADB, no root)."
                 }
@@ -318,7 +318,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         homeEndpoint = TextView(this@MainActivity).apply {
             setTextColor(Cyber.ACCENT)
             textSize = 12f
-            typeface = Cyber.mono()
+            typeface = Cyber.mono(this@MainActivity)
             setTextIsSelectable(true)
             setLineSpacing(2f, 1f)
         }
@@ -406,7 +406,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 "",
                 16f,
             ).apply {
-                typeface = Cyber.mono(Typeface.BOLD)
+                typeface = Cyber.mono(this@MainActivity, Cyber.WEIGHT_SEMIBOLD)
                 letterSpacing = 0.18f
                 maxLines = 1
             }

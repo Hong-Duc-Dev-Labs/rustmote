@@ -9,6 +9,7 @@
 
 #[cfg(windows)]
 pub mod app;
+pub mod fonts;
 pub mod gpu_spike;
 pub mod hud;
 #[cfg(windows)]
@@ -396,7 +397,7 @@ mod ui {
     pub const TEXT: u32 = 0xE6EDF7;
     pub const TEXT_DIM: u32 = 0x9FB0CC;
     pub const MUTED: u32 = 0x6B7C99;
-    pub const MONO: &str = "Cascadia Mono";
+    pub const MONO: &str = crate::fonts::MONO;
 }
 
 #[cfg(windows)]
@@ -1924,10 +1925,18 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     .child(
                                         text(move || {
                                             let viewer = &snapshot.get().viewer;
+                                            // `cycle_monitor` moves `selected_monitor`; `active_monitor`
+                                            // only follows host Topology updates, so the badge must read
+                                            // the selection (falling back to the active monitor).
+                                            let current = if viewer.selected_monitor != 0 {
+                                                viewer.selected_monitor
+                                            } else {
+                                                viewer.active_monitor
+                                            };
                                             let index = viewer
                                                 .monitors
                                                 .iter()
-                                                .position(|m| m.id == viewer.active_monitor)
+                                                .position(|m| m.id == current)
                                                 .map(|i| i + 1)
                                                 .unwrap_or(0);
                                             format!("MON {}/{}", index, viewer.monitors.len())

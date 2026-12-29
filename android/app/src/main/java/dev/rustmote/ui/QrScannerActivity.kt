@@ -5,14 +5,12 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
-import android.graphics.Typeface
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -63,6 +61,8 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
     private lateinit var cameraBadge: TextView
     private lateinit var viewfinderOverlay: QrViewfinderOverlay
     private val lastAttemptAt = AtomicLong(0L)
+    /** Serializes Image acquisition/decoding with closing the ImageReader. */
+    private val imageLock = Any()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var decoderThread: HandlerThread? = null
     private var decoderHandler: Handler? = null
@@ -123,7 +123,7 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
                 textSize = 12f
                 letterSpacing = 0.12f
                 setTextColor(Cyber.TEXT)
-                typeface = Cyber.mono(Typeface.BOLD)
+                typeface = Cyber.sans(this@QrScannerActivity, Cyber.WEIGHT_SEMIBOLD)
             },
             LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
@@ -135,6 +135,7 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
                 textSize = 16f
                 gravity = Gravity.CENTER
                 setTextColor(Cyber.TEXT)
+                typeface = Cyber.sans(this@QrScannerActivity, Cyber.WEIGHT_MEDIUM)
                 setPadding(Cyber.dp(this@QrScannerActivity, 14), Cyber.dp(this@QrScannerActivity, 4), Cyber.dp(this@QrScannerActivity, 4), Cyber.dp(this@QrScannerActivity, 4))
                 setOnClickListener { finish() }
             },
@@ -156,7 +157,7 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
             setTextColor(Cyber.TEXT)
             textSize = 13f
             gravity = Gravity.CENTER
-            typeface = Cyber.mono(Typeface.BOLD)
+            typeface = Cyber.sans(this@QrScannerActivity, Cyber.WEIGHT_MEDIUM)
             background = Cyber.rounded(this@QrScannerActivity, 0xE60D111A.toInt(), 18f, Cyber.ACCENT_SOFT, 1f)
             setPadding(Cyber.dp(this@QrScannerActivity, 18), Cyber.dp(this@QrScannerActivity, 10), Cyber.dp(this@QrScannerActivity, 18), Cyber.dp(this@QrScannerActivity, 10))
             text = "Starting camera…"
@@ -390,38 +391,44 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private fun imageListener(generation: Int, reader: ImageReader): ImageReader.OnImageAvailableListener {
         return ImageReader.OnImageAvailableListener {
-            if (finished || generation != cameraGeneration) {
-                runCatching { reader.acquireLatestImage()?.close() }
-                return@OnImageAvailableListener
-            }
-            val image = runCatching { reader.acquireLatestImage() }.getOrNull() ?: return@OnImageAvailableListener
-            try {
-                if (finished || generation != cameraGeneration) return@OnImageAvailableListener
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastAttemptAt.get() < DECODE_INTERVAL_MS) return@OnImageAvailableListener
-                lastAttemptAt.set(now)
-                val plane = image.planes.firstOrNull() ?: return@OnImageAvailableListener
-                val luminance = YuvLuminance.copyYPlane(
-                    plane.buffer,
-                    image.width,
-                    image.height,
-                    plane.rowStride,
-                    plane.pixelStride,
-                ) ?: return@OnImageAvailableListener
-                val text = QrUtil.decodeLuminance(luminance, image.width, image.height)
-                if (text != null && !finished) {
-                    finished = true
-                    mainHandler.post {
-                        if (!isFinishing && !isDestroyed) {
-                            setResult(RESULT_OK, Intent().putExtra(EXTRA_QR_RESULT, text))
-                            finish()
+            // Hold `imageLock` for the whole acquire/read/close cycle so
+            // `closeCamera` on the main thread cannot free the direct
+            // ByteBuffer backing an Image while the decoder thread reads it.
+            synchronized(imageLock) {
+                if (finished || generation != cameraGeneration) {
+                    runCatching { reader.acquireLatestImage()?.close() }
+                    return@OnImageAvailableListener
+                }
+                val image = runCatching { reader.acquireLatestImage() }.getOrNull()
+                    ?: return@OnImageAvailableListener
+                try {
+                    if (finished || generation != cameraGeneration) return@OnImageAvailableListener
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastAttemptAt.get() < DECODE_INTERVAL_MS) return@OnImageAvailableListener
+                    lastAttemptAt.set(now)
+                    val plane = image.planes.firstOrNull() ?: return@OnImageAvailableListener
+                    val luminance = YuvLuminance.copyYPlane(
+                        plane.buffer,
+                        image.width,
+                        image.height,
+                        plane.rowStride,
+                        plane.pixelStride,
+                    ) ?: return@OnImageAvailableListener
+                    val text = QrUtil.decodeLuminance(luminance, image.width, image.height)
+                    if (text != null && !finished) {
+                        finished = true
+                        mainHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                setResult(RESULT_OK, Intent().putExtra(EXTRA_QR_RESULT, text))
+                                finish()
+                            }
                         }
                     }
+                } catch (_: Throwable) {
+                    // A corrupt frame must never crash the scanner.
+                } finally {
+                    image.close()
                 }
-            } catch (_: Throwable) {
-                // A corrupt frame must never crash the scanner.
-            } finally {
-                image.close()
             }
         }
     }
@@ -433,8 +440,16 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
         captureSession = null
         runCatching { cameraDevice?.close() }
         cameraDevice = null
-        runCatching { imageReader?.close() }
-        imageReader = null
+        // Shared lock with the decoder listener: no Image is live when the
+        // reader is closed, and the listener is detached first.
+        synchronized(imageLock) {
+            val current = imageReader
+            imageReader = null
+            current?.let {
+                runCatching { it.setOnImageAvailableListener(null, null) }
+                runCatching { it.close() }
+            }
+        }
         runCatching { previewSurface?.release() }
         previewSurface = null
     }
@@ -456,8 +471,18 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
             matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
             matrix.postScale(scale, scale, centerX, centerY)
             matrix.postRotate(90f * (rotation - 2), centerX, centerY)
-        } else if (rotation == Surface.ROTATION_180) {
-            matrix.postRotate(180f, centerX, centerY)
+        } else {
+            // Portrait (ROTATION_0/180): center-crop the rotated camera buffer
+            // uniformly so the 16:9 preview fills the tall view without
+            // vertical stretching.
+            val scale = maxOf(
+                viewWidth.toFloat() / previewSize.height,
+                viewHeight.toFloat() / previewSize.width,
+            )
+            matrix.setScale(scale, scale, centerX, centerY)
+            if (rotation == Surface.ROTATION_180) {
+                matrix.postRotate(180f, centerX, centerY)
+            }
         }
         textureView.setTransform(matrix)
     }

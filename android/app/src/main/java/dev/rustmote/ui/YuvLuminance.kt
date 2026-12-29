@@ -12,17 +12,24 @@ object YuvLuminance {
         pixelStride: Int,
     ): ByteArray? {
         if (width <= 0 || height <= 0 || rowStride < width || pixelStride <= 0) return null
+        // Check strides and overflow in 64-bit before allocating the output.
+        val neededInRow = if (pixelStride == 1) {
+            width.toLong()
+        } else {
+            (width - 1).toLong() * pixelStride + 1L
+        }
+        if (neededInRow > rowStride.toLong()) return null
+        val total = width.toLong() * height.toLong()
+        if (total > Int.MAX_VALUE) return null
         val src = buffer.duplicate()
         src.rewind()
         if (src.limit() <= 0) return null
-        val out = ByteArray(width * height)
-        val neededInRow = if (pixelStride == 1) width else (width - 1) * pixelStride + 1
-        if (neededInRow > rowStride) return null
+        val out = ByteArray(total.toInt())
         for (y in 0 until height) {
             val rowStart = y.toLong() * rowStride
             if (rowStart >= src.limit()) return null
             val rowOffset = rowStart.toInt()
-            val rowAvailable = minOf(rowStride, src.limit() - rowOffset)
+            val rowAvailable = minOf(rowStride.toLong(), src.limit().toLong() - rowOffset)
             if (rowAvailable < neededInRow) return null
             var dst = y * width
             if (pixelStride == 1) {

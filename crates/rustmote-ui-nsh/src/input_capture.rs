@@ -25,12 +25,13 @@ use rustmote_proto::{
 pub const SIDEBAR_LOGICAL_WIDTH: f32 = 360.0;
 /// Logical height of the header strip (points at 96 DPI).
 pub const HEADER_LOGICAL_HEIGHT: f32 = 44.0;
-/// Footer height with the HUD hidden: 8pt padding top/bottom + status line
-/// (16pt) + hint line (16pt) + 4pt gap.
-pub const FOOTER_BASE_LOGICAL_HEIGHT: f32 = 52.0;
-/// Extra footer height when the 8-line telemetry HUD is visible: 8 * 16pt
-/// lines + one 4pt gap.
-pub const FOOTER_HUD_EXTRA_LOGICAL_HEIGHT: f32 = 132.0;
+/// Footer height with the HUD hidden: 8pt padding top/bottom, the compact
+/// status pill strip (~24pt), a 4pt gap, the hint line (16pt) and the 1pt
+/// top border, with a few points of headroom.
+pub const FOOTER_BASE_LOGICAL_HEIGHT: f32 = 64.0;
+/// Extra footer height when the telemetry HUD is visible: two rows of chip
+/// stats (~26pt each), 4pt gaps between them and the surrounding rows.
+pub const FOOTER_HUD_EXTRA_LOGICAL_HEIGHT: f32 = 68.0;
 
 /// Exact footer height (logical points) for the current HUD visibility,
 /// shared by the layout and pointer normalization.
@@ -719,8 +720,9 @@ mod tests {
 
     #[test]
     fn pointer_normalization_subtracts_hud_aware_footer() {
-        // HUD hidden footer = 52 logical points. The footer strip itself is
-        // outside the viewport; the image area ends above it.
+        // HUD hidden footer = FOOTER_BASE_LOGICAL_HEIGHT (64 logical points).
+        // The footer strip itself is outside the viewport; the image area ends
+        // above it.
         let footer = viewport_footer_height(false);
         assert!(footer > 0.0);
         let inside_image = 44.0 + (800.0 - 44.0 - footer);

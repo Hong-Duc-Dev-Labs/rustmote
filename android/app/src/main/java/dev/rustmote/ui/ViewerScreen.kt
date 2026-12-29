@@ -4,7 +4,6 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
-import android.graphics.Typeface
 import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
@@ -178,7 +177,7 @@ class ViewerScreen(
         statusText.apply {
             setTextColor(Cyber.TEXT)
             textSize = 11f
-            typeface = Cyber.mono(Typeface.BOLD)
+            typeface = Cyber.mono(activity, Cyber.WEIGHT_SEMIBOLD)
             maxLines = 2
             text = "Connecting to $hostEndpointId…"
         }
@@ -192,7 +191,7 @@ class ViewerScreen(
             stateListAnimator = null
             setPadding(Cyber.dp(activity, 12), Cyber.dp(activity, 4), Cyber.dp(activity, 12), Cyber.dp(activity, 4))
             setTextColor(Cyber.ACCENT)
-            typeface = Cyber.mono(Typeface.BOLD)
+            typeface = Cyber.mono(activity, Cyber.WEIGHT_SEMIBOLD)
             background = Cyber.rounded(activity, Cyber.ACCENT_SOFT, 10f, Cyber.ACCENT, 1f)
             setOnClickListener { cycleMonitor() }
         }
@@ -278,7 +277,10 @@ class ViewerScreen(
             },
         )
         Cyber.applySystemBarPadding(root)
-        root.setOnTouchListener(::onTouch)
+        // Touch coordinates must be normalized against the padded viewport
+        // itself; listening on `root` would include the status/nav/IME padding
+        // and shift every Direct Touch click vertically.
+        viewport.setOnTouchListener(::onTouch)
     }
 
     private fun styleToolButton(button: Button) {
@@ -290,7 +292,7 @@ class ViewerScreen(
         button.stateListAnimator = null
         button.setPadding(Cyber.dp(activity, 12), Cyber.dp(activity, 4), Cyber.dp(activity, 12), Cyber.dp(activity, 4))
         button.setTextColor(Cyber.TEXT)
-        button.typeface = Cyber.mono(Typeface.BOLD)
+        button.typeface = Cyber.sans(activity, Cyber.WEIGHT_SEMIBOLD)
         button.background = Cyber.rounded(activity, Cyber.CARD_HI, 10f, Cyber.BORDER, 1f)
     }
 

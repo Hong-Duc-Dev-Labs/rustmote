@@ -4,7 +4,6 @@ import android.Manifest
 import android.app.NotificationManager
 import android.content.pm.PackageManager
 import android.graphics.Color
-import android.graphics.Typeface
 import android.os.Build
 import android.view.Gravity
 import android.view.View
@@ -88,6 +87,7 @@ class HostScreen(private val activity: MainActivity) {
                     statusText.apply {
                         setTextColor(Cyber.TEXT)
                         textSize = 13f
+                        typeface = Cyber.sans(activity)
                         setPadding(Cyber.dp(activity, 8), 0, 0, 0)
                         text = "No paired PC connected."
                     }
@@ -102,7 +102,7 @@ class HostScreen(private val activity: MainActivity) {
             endpointText.apply {
                 setTextColor(Cyber.ACCENT)
                 textSize = 12f
-                typeface = Cyber.mono()
+                typeface = Cyber.mono(activity)
                 setTextIsSelectable(true)
                 setLineSpacing(2f, 1f)
             }
@@ -120,7 +120,7 @@ class HostScreen(private val activity: MainActivity) {
                 stateListAnimator = null
                 minimumHeight = Cyber.dp(activity, 48)
                 setTextColor(Cyber.BG)
-                typeface = Cyber.sansMedium()
+                typeface = Cyber.sans(activity, Cyber.WEIGHT_MEDIUM)
                 background = Cyber.rounded(activity, Cyber.ACCENT, 12f, Cyber.ACCENT, 1f)
                 setOnClickListener {
                     if (hosting) {
@@ -181,7 +181,7 @@ class HostScreen(private val activity: MainActivity) {
         pinText.apply {
             setTextColor(Cyber.ACCENT)
             textSize = 34f
-            typeface = Cyber.mono(Typeface.BOLD)
+            typeface = Cyber.mono(activity, Cyber.WEIGHT_BOLD)
             letterSpacing = 0.14f
             setPadding(0, Cyber.dp(activity, 14), 0, Cyber.dp(activity, 2))
         }
@@ -221,7 +221,7 @@ class HostScreen(private val activity: MainActivity) {
             TextView(activity).apply {
                 setTextColor(Cyber.AMBER)
                 textSize = 14f
-                typeface = Cyber.mono(Typeface.BOLD)
+                typeface = Cyber.sans(activity, Cyber.WEIGHT_SEMIBOLD)
                 text = "A paired PC wants to view/control this phone."
             },
         )
@@ -240,7 +240,7 @@ class HostScreen(private val activity: MainActivity) {
             permsText.apply {
                 setTextColor(Cyber.TEXT)
                 textSize = 12f
-                typeface = Cyber.mono()
+                typeface = Cyber.mono(activity)
                 setPadding(0, Cyber.dp(activity, 2), 0, Cyber.dp(activity, 8))
                 setLineSpacing(3f, 1f)
             }
