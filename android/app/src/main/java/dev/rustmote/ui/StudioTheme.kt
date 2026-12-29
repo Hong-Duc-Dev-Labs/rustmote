@@ -286,11 +286,13 @@ object Studio {
             text = label
             textSize = 12f
             isAllCaps = false
-            minWidth = 0
-            minimumWidth = 0
-            minimumHeight = dp(context, 36)
+            minWidth = dp(context, 48)
+            minimumWidth = dp(context, 48)
+            // 48dp: the accessibility minimum for a one-handed tap while driving
+            // a remote desktop; the visual pill still hugs its label.
+            minimumHeight = dp(context, 48)
             stateListAnimator = null
-            setPadding(dp(context, 12), dp(context, 4), dp(context, 12), dp(context, 4))
+            setPadding(dp(context, 14), dp(context, 8), dp(context, 14), dp(context, 8))
             setTextColor(if (active) ON_SEL else INK)
             typeface = sans(context, WEIGHT_SEMIBOLD)
             background = rippled(

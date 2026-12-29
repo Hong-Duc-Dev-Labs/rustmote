@@ -41,6 +41,9 @@ class TransfersPanel(private val activity: MainActivity) : LinearLayout(activity
             Studio.dp(activity, 10), Studio.dp(activity, 6),
             Studio.dp(activity, 10), Studio.dp(activity, 6),
         )
+        // The panel floats over the remote viewport: consume taps so touching
+        // its labels/padding can never become a remote mouse click.
+        isClickable = true
         val header = LinearLayout(activity).apply {
             orientation = HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -70,13 +73,15 @@ class TransfersPanel(private val activity: MainActivity) : LinearLayout(activity
     fun pause() = removeCallbacks(refresh)
 
     private fun refresh() {
-        val current = RustmoteBridge.transfers().filter { !it.finished || it.state == TransferRow.FAILED }
+        // Failed transfers stay visible: they are the only trace that a file did
+        // not arrive, and the summary must count what the list actually shows.
+        val visible = RustmoteBridge.transfers().filter { !it.finished || it.state == TransferRow.FAILED }
         summary.text = when {
-            current.isEmpty() -> "Files · Downloads/Rustmote"
-            else -> "Files · ${current.size} transfer(s)"
+            visible.isEmpty() -> "Files · saved to app storage"
+            else -> "Files · ${visible.size} transfer(s)"
         }
-        val active = current.filter { !it.finished }
-        if (active.isEmpty()) {
+        summary.contentDescription = summary.text
+        if (visible.isEmpty()) {
             rows.visibility = View.GONE
             if (rows.childCount > 0) {
                 rows.removeAllViews()
@@ -84,18 +89,18 @@ class TransfersPanel(private val activity: MainActivity) : LinearLayout(activity
             }
             return
         }
-        val signature = active.map { it.id to it.state }
-        if (signature == shown.map { it.id to it.state } && rows.childCount == active.size) {
-            active.forEachIndexed { index, transfer ->
+        val signature = visible.map { it.id to it.state }
+        if (signature == shown.map { it.id to it.state } && rows.childCount == visible.size) {
+            visible.forEachIndexed { index, transfer ->
                 (rows.getChildAt(index) as? TransferRowView)?.bind(transfer)
             }
             return
         }
         rows.removeAllViews()
-        active.forEach { transfer ->
+        visible.forEach { transfer ->
             rows.addView(TransferRowView(activity, transfer))
         }
-        shown = active
+        shown = visible
         rows.visibility = View.VISIBLE
     }
 
@@ -116,6 +121,13 @@ class TransfersPanel(private val activity: MainActivity) : LinearLayout(activity
         private val accept = Studio.compactButton(activity, "Accept") { decide(true) }
         private val decline = Studio.compactButton(activity, "Decline") { decide(false) }
         private val cancel = Studio.compactButton(activity, "Cancel") { cancel() }
+        private val badge = TextView(activity).apply {
+            textSize = 10.5f
+            typeface = Studio.mono(activity, Studio.WEIGHT_SEMIBOLD)
+            fontFeatureSettings = "tnum"
+            setTextColor(Studio.MUTE)
+            setPadding(Studio.dp(activity, 8), 0, 0, 0)
+        }
 
         init {
             orientation = HORIZONTAL
@@ -127,6 +139,7 @@ class TransfersPanel(private val activity: MainActivity) : LinearLayout(activity
                 addView(detail)
             }
             addView(text, LayoutParams(0, WRAP, 1f))
+            addView(badge)
             addView(accept)
             addView(decline)
             addView(cancel)
@@ -135,13 +148,26 @@ class TransfersPanel(private val activity: MainActivity) : LinearLayout(activity
 
         fun bind(next: TransferRow) {
             transfer = next
-            val arrow = if (next.incoming) "↓" else "↑"
-            label.text = "$arrow ${next.name}"
+            val direction = if (next.incoming) "Incoming" else "Outgoing"
+            label.text = "$direction · ${next.name}"
+            label.contentDescription = "$direction file ${next.name}"
             detail.text = "${next.statusLabel()} · ${next.sizeLabel()}"
+            // A decision pending shows only Accept/Decline; Cancel belongs to a
+            // running transfer, so the two actions are never confused.
             val confirming = next.needsDecision
+            accept.text = if (confirming) "Accept" else ""
+            accept.contentDescription = "Accept file ${next.name}"
+            decline.contentDescription = "Decline file ${next.name}"
+            cancel.contentDescription = "Cancel transfer of ${next.name}"
             accept.visibility = if (confirming) VISIBLE else GONE
             decline.visibility = if (confirming) VISIBLE else GONE
             cancel.visibility = if (confirming || next.finished) GONE else VISIBLE
+            badge.text = when (next.state) {
+                TransferRow.FAILED -> "failed"
+                TransferRow.COMPLETE -> "saved"
+                else -> ""
+            }
+            badge.setTextColor(if (next.state == TransferRow.FAILED) Studio.BAD else Studio.MUTE)
         }
 
         private fun decide(grant: Boolean) {

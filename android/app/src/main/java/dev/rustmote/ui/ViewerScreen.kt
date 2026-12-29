@@ -206,6 +206,9 @@ class ViewerScreen(
             gravity = Gravity.CENTER_VERTICAL
             background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
             setPadding(Studio.dp(activity, 12), Studio.dp(activity, 8), Studio.dp(activity, 8), Studio.dp(activity, 8))
+            // Consume touches so a tap on the bar never reaches the viewport
+            // below and remote-clicks the PC.
+            isClickable = true
         }
         statusDot.background = Studio.rounded(activity, Studio.MUTE, 4f)
         statusDot.layoutParams = LinearLayout.LayoutParams(Studio.dp(activity, 8), Studio.dp(activity, 8)).apply {
@@ -216,20 +219,24 @@ class ViewerScreen(
         topBar.addView(audioControls)
         topBar.addView(monitorPill)
         topBar.addView(homeButton)
+        // A real vertical stack: the bar and the transfer panel size
+        // themselves, so no hardcoded offset can overlap them at any font scale.
+        val topDock = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        topDock.addView(topBar)
+        topDock.addView(
+            transferPanel,
+            LinearLayout.LayoutParams(MATCH, WRAP).apply {
+                topMargin = Studio.dp(activity, 8)
+            },
+        )
         root.addView(
-            topBar,
+            topDock,
             FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP).apply {
                 marginStart = Studio.dp(activity, 12)
                 marginEnd = Studio.dp(activity, 12)
                 topMargin = Studio.dp(activity, 10)
-            },
-        )
-        root.addView(
-            transferPanel,
-            FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP).apply {
-                marginStart = Studio.dp(activity, 12)
-                marginEnd = Studio.dp(activity, 12)
-                topMargin = Studio.dp(activity, 62)
             },
         )
 
@@ -492,17 +499,22 @@ class ViewerScreen(
     }
 
     private fun refreshModifierLabels() {
-        ctrlButton.text = "Ctrl"
-        altButton.text = "Alt"
-        winButton.text = "Win"
-        rawButton.text = "Raw"
-        styleActive(ctrlButton, imeBridge.ctrlSticky)
-        styleActive(altButton, imeBridge.altSticky)
-        styleActive(winButton, imeBridge.metaSticky)
-        styleActive(rawButton, rawScancode)
+        styleActive(ctrlButton, "Ctrl", imeBridge.ctrlSticky)
+        styleActive(altButton, "Alt", imeBridge.altSticky)
+        styleActive(winButton, "Win", imeBridge.metaSticky)
+        styleActive(rawButton, "Raw", rawScancode)
     }
 
-    private fun styleActive(button: Button, active: Boolean) {
+    /**
+     * A sticky modifier is a latched state: the label carries a dot, `isSelected`
+     * and `stateDescription` expose it to TalkBack/Switch Access instead of
+     * relying on background colour alone.
+     */
+    private fun styleActive(button: Button, label: String, active: Boolean) {
+        button.text = if (active) "$label ·" else label
+        button.isSelected = active
+        button.stateDescription = if (active) "on" else "off"
+        button.contentDescription = "$label modifier, ${if (active) "on" else "off"}"
         button.setTextColor(if (active) Studio.ON_SEL else Studio.INK)
         button.background = Studio.rippled(
             activity,
