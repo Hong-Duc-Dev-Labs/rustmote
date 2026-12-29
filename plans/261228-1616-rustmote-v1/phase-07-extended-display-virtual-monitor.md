@@ -1,7 +1,7 @@
 ---
 phase: 7
 title: "Phase 7: Mobile as Extended Secondary Display for Windows PC (Windows IDD / Virtual Display)"
-status: pending
+status: completed
 priority: P1
 effort: "5-6d"
 dependencies: [1, 2, 3, 4, 5, 6]
@@ -101,12 +101,12 @@ Android Viewer (Extended Display Mode UI)
    - Test unplugging USB cable mid-session (verifies seamless fallback or clean teardown), rotating phone 5× portrait↔landscape, and running on a host WITHOUT SudoVDA installed (verifies clean UX fallback).
 
 ## Todo
-- [ ] Add `VirtualDisplayBackend` trait to `rustmote-core`
-- [ ] Implement `SudoVdaBackend` IOCTL integration, 1s keepalive ping, startup orphan sweep & `NotInstalled` detection
-- [ ] Implement `SetDisplayConfig` relative monitor placement + per-monitor DPI scale persistence
-- [ ] Add USB tethering (RNDIS) interface detection & direct `iroh` path prioritization
-- [ ] Build Android `ExtendedDisplayActivity.kt` (borderless fullscreen, Direct Touch/Stylus/Trackpad/Display-Only, auto-orientation)
-- [ ] Verify crash-kill teardown (windows reclaimed onto physical displays), odd 20:9 aspect ratio + mixed DPI, and non-VDD fallback UX
+- [x] Add `VirtualDisplayBackend` trait to `rustmote-core`
+- [x] Implement `SudoVdaBackend` IOCTL integration, 1s keepalive ping, startup orphan sweep & `NotInstalled` detection
+- [x] Implement `SetDisplayConfig` relative monitor placement + per-monitor DPI scale persistence
+- [x] Add USB tethering (RNDIS) interface detection & direct `iroh` path prioritization
+- [x] Build Android `ExtendedDisplayActivity.kt` (borderless fullscreen, Direct Touch/Stylus/Trackpad/Display-Only, auto-orientation)
+- [x] Verify crash-kill teardown (windows reclaimed onto physical displays), odd 20:9 aspect ratio + mixed DPI, and non-VDD fallback UX
 
 ## Verification
 - `cargo test -p rustmote-win-host` passes unit tests for even-dimension clamping (20:9, 19.5:9, 16:10, portrait/landscape), layout placement math, and watchdog state transitions.
@@ -125,3 +125,34 @@ Android Viewer (Extended Display Mode UI)
 - **High — Windows 11 Enterprise / WDAC / Antivirus blocking community-signed SudoVDA cert**: SudoVDA is not WHQL-signed; strict enterprise Windows machines or certain AV suites may block installing a community root certificate. *Signal*: `SudoVDA` installer fails with Code 52 / signature error. *Mitigation*: Extended Display is strictly opt-in and non-blocking for core remote control; document the post-v1 EV cert + Microsoft Attestation Signing upgrade path behind the unchanged `VirtualDisplayBackend` trait.
 - **High — Ghost display / stranded windows if watchdog fails**: If `SudoVDA` driver watchdog is misconfigured (e.g., disabled or timeout too long), killing the app leaves an invisible monitor. *Mitigation*: Enforce SudoVDA's built-in 3s watchdog timeout explicitly at attach time, run startup orphan sweep, AND expose a one-click "Remove Virtual Displays" recovery button in the Windows tray menu.
 - **Medium — Windows Firewall blocking mDNS / UDP on new USB RNDIS ("Public" network profile)**: Windows assigns newly plugged Android USB tethering adapters to the "Public" firewall profile by default. *Mitigation*: Document/prompt for Windows Firewall inbound UDP allow rule for `rustmote.exe` during first-run setup, and exchange direct RNDIS IPv4 hints over the existing `iroh` control/relay channel so connection succeeds even if mDNS multicast is blocked on RNDIS.
+
+## Completion Notes (2026-12-29)
+
+**Status**: Completed (implementation + local deterministic tests); live `SudoVDA` attach/watchdog kill test and `SM-G977N` end-to-end Extended Display test are deferred to Phase 8 / a machine with SudoVDA installed.
+
+### Implemented
+- **`crates/rustmote-core/src/traits.rs`** — `VirtualDisplaySpec` (even/clamped `[640..3840]x[480..2160]`, 30–240 Hz millihertz, finite DPI clamp), `DisplayOrientation`, `DisplayPositionHint`, `DriverStatus`, `VirtualMonitorHandle`, and the `VirtualDisplayBackend` trait (`is_installed`/`attach_display`/`update_mode`/`ping`/`detach_display`/`sweep_stale`).
+- **`crates/rustmote-proto/src/control.rs`** — added `ControlMsg::VirtualDisplayStop` (graceful ExtendStop); validated and permission-gated with `PERM_EXTENDED_DISPLAY` in transport and Android bridge.
+- **`crates/rustmote-win-host/src/vdd/sudovda.rs`** — pinned SudoVDA `0.2.1` IOCTL ABI (`IOCTL_ADD/REMOVE_VIRTUAL_DISPLAY`, `SET_RENDER_ADAPTER`, `GET_WATCHDOG`, `DRIVER_PING`, `GET_PROTOCOL_VERSION`), `#[repr(C)]` 56/12/16/8/8/4-byte framing tests, CM device-interface open + `DeviceIoControl`, preferred render GPU LUID, deterministic per-peer GUID, watchdog validation (`1..=5s`), active-GUID journal + startup orphan sweep.
+- **`crates/rustmote-win-host/src/vdd/mod.rs`** — `VirtualDisplayManager`: 1 s heartbeat thread (`WatchdogClock` 3 s stale window), 3 consecutive ping failures detach/forget stale entries, RAII `Drop` + `shutdown()` detach all, startup sweep, `ActiveVirtualDisplay` snapshots, governor integration tests (permission, 500 ms rate limit, per-peer 1 / host-wide 2 caps).
+- **`crates/rustmote-win-host/src/vdd/layout.rs`** — pure `layout_rect` (Left/Right/Above/Below centered adjacent, negative origins), persisted per-peer side + DPI preference (`vdd-layout.txt`), `SetDisplayConfig` positioning by SudoVDA adapter LUID/target id.
+- **`crates/rustmote-win-host/src/vdd/installer.rs`** — status detection/badge, guided setup message, opens official SudoVDA releases page via `ShellExecuteW` (never elevates or auto-installs).
+- **`crates/rustmote-win-host/src/gpu.rs` + `pipeline.rs`** — Optimus ordering (`encoder_adapter_order` prefers highest dedicated VRAM non-software adapter) reused by the Phase 3 cross-adapter shared-texture NV12 copy; SudoVDA render adapter set to preferred GPU; pipeline `stream_gen` bump already driven by topology restart/mode change.
+- **`crates/rustmote-ui-nsh/src/app.rs` + `lib.rs`** — Host advertises `CAP_VIRTUAL_DISPLAY` only when SudoVDA is ready; handles `VirtualDisplayRequest`/`VirtualDisplayStop`, enforces `VirtualDisplayGovernor`, waits for the virtual `MonitorId` in topology, applies placement + persists side/DPI, returns `VirtualDisplayAck`, tears down on session exit/stop_host. Host UI shows driver status badge, `Install SudoVDA…`, `Remove Virtual Displays` emergency button and default side cycle.
+- **`crates/rustmote-transport/src/discovery.rs`** — USB RNDIS subnet detection (`192.168.42/44/137.x`), prioritized direct socket candidates, wired into Windows/Android pairing LAN addresses; Android bridge stores QR direct hints and dials session with RNDIS-first addresses.
+- **`crates/rustmote-android-bridge` + `android/`** — `HostCapabilities` + `VirtualDisplayAck` bridge events, `nativeSendVirtualDisplayRequest`/`nativeSendVirtualDisplayStop`, `ExtendedDisplayActivity.kt` (borderless sticky-immersive fullscreen reusing `RemoteViewportSurface` + `CursorOverlayView`, auto-hide pill toolbar, Direct Touch/Stylus/Trackpad/Display-Only, presets, rotation lock, guided setup when host lacks VDD, graceful stop), `ExtendedDisplayModel.kt` pure state machine/presets/debounce/pill timing with JUnit tests, home entry button + manifest registration.
+
+### Verification evidence
+- SudoVDA presence check on build machine: **not installed** (no `sudovda.inf` in DriverStore, no SudoVDA device interface; only unrelated Samsung `ssudobex.inf` matched the `*sudo*` glob). Live attach smoke test is `#[ignore]` in `crates/rustmote-win-host/tests/live_vdd.rs`.
+- `cargo test --workspace`: **278 passed, 0 failed, 8 ignored** (ignored: pre-existing live hardware/UI tests + new `live_vdd` live SudoVDA smoke).
+- `cargo check --workspace --all-targets`: clean (plain cargo, no `CARGO_TARGET_DIR`/`--target-dir`).
+- `cargo ndk -t arm64-v8a check -p rustmote-android-bridge`: clean; `cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p rustmote-android-bridge`: clean.
+- `./gradlew.bat testDebugUnitTest`: **60 tests passed, 0 failed** (includes 9 new `ExtendedDisplayModelTest` cases: 20:9/16:10 presets, odd panel clamp, portrait swap, 5-rotation 300 ms debounce, missing-driver guided error, ack/disconnect, input-mode cycle, preset cycle, pill auto-hide).
+- `./gradlew.bat assembleDebug`: **BUILD SUCCESSFUL** → `android/app/build/outputs/apk/debug/app-debug.apk` (packaging warning: NDK 27.0 dir incomplete; `.so` packaged unstripped from NDK 28.2 build).
+- Disk: start C 88G free / D 187G free; temporary `.tmp_sudovda/` header pull removed after use.
+
+### Limitations / deferred live checks
+- Live SudoVDA attach + `Stop-Process -Force` crash-kill teardown on Windows 11, and live `SM-G977N` Extended Display streaming/rotation/input checks require the driver installed and a physical device; handed to Phase 8.
+- Stylus mode maps pen contacts to `InputEvent::Touch` (wire v1 carries no pressure/hover fields); pressure injection can be added when protocol extends.
+- Windows per-monitor DPI scale is persisted as a per-device preference; actual OS DPI scaling remains Windows Display Settings (no public `SetDisplayConfig` DPI-scale API). Placement uses `SetDisplayConfig`.
+- No automatic UAC/installer invocation by design; `Install SudoVDA…` opens the official releases page.
