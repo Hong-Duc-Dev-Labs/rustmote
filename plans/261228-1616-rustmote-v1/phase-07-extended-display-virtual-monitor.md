@@ -147,7 +147,7 @@ Android Viewer (Extended Display Mode UI)
 - `cargo test --workspace`: **292 passed, 0 failed, 8 ignored** (ignored: pre-existing live hardware/UI tests + new `live_vdd` live SudoVDA smoke).
 - `cargo check --workspace --all-targets`: clean (plain cargo, no `CARGO_TARGET_DIR`/`--target-dir`).
 - `cargo ndk -t arm64-v8a check -p rustmote-android-bridge`: clean; `cargo ndk -t arm64-v8a -o android/app/src/main/jniLibs build -p rustmote-android-bridge`: clean.
-- `./gradlew.bat testDebugUnitTest`: **62 tests passed, 0 failed** (includes 11 `ExtendedDisplayModelTest` cases: 20:9/16:10 presets, odd panel clamp, portrait swap/initial portrait 1080×2400, aspect-fit letterboxing, 5-rotation 300 ms debounce, missing-driver guided error, ack/disconnect, input-mode cycle, preset cycle, pill auto-hide).
+- `./gradlew.bat testDebugUnitTest`: **63 tests passed, 0 failed** (includes 12 `ExtendedDisplayModelTest` cases: 20:9/16:10 presets, odd panel clamp, portrait swap/initial portrait 1080×2400, aspect-fit letterboxing, layout-params loop guard, 5-rotation 300 ms debounce, missing-driver guided error, ack/disconnect, input-mode cycle, preset cycle, pill auto-hide).
 - `./gradlew.bat assembleDebug`: **BUILD SUCCESSFUL** → `android/app/build/outputs/apk/debug/app-debug.apk` (packaging warning: NDK 27.0 dir incomplete; `.so` packaged unstripped from NDK 28.2 build).
 - Disk: C 88G free / D 188G free after cleanup; temporary header/test artifacts removed.
 
@@ -161,6 +161,7 @@ Android Viewer (Extended Display Mode UI)
 - **M6**: host refreshes `HostTopologyMirror` + `InputController` from fresh topology before ack/topology/stop; immediate `SelectMonitor` resolves the virtual id.
 - **M7/M8/M9**: Android `disconnectGracefully` flushes `VirtualDisplayStop` ≤200 ms on the QUIC stream before aborting; initial portrait orientation requested; only the acknowledged virtual monitor is subscribed; host/Android preserve 1080×2400 portrait 20:9 with aspect-fitted SurfaceView.
 - **Minors**: NUL-checked device path; denied-request `VirtualDisplayAck` error + live revocation teardown/`VirtualDisplayStop` pass; persisted/merged RNDIS hints with PIN-observed paths and connect-time refresh; virtual adapters excluded from GPU candidates; atomic locked layout store; single global ping; startup orphan sweep at app launch; cutout-aware immersive UI, edge tap interception removed, single guarded disconnect; dead code removed and misleading test renamed.
+- **Re-review R1/R2**: the floating corner pill stays visible (dimmed when the toolbar auto-hides) so controls remain reachable in every input mode including Display-Only; `layoutViewportAspect()` updates child LayoutParams only when fitted width/height/gravity actually change, preventing `OnLayoutChangeListener` requestLayout loops.
 
 ### Limitations / deferred live checks
 - Live SudoVDA attach + `Stop-Process -Force` crash-kill teardown on Windows 11, and live `SM-G977N` Extended Display streaming/rotation/input checks require the driver installed and a physical device; handed to Phase 8.
