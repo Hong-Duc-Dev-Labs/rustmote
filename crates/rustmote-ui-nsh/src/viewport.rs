@@ -1408,10 +1408,11 @@ impl GpuRenderer for ViewportRenderer {
                         resolve_target: None,
                         depth_slice: None,
                         ops: wgpu::Operations {
+                            // MHK Studio stage (#16171B): neutral letterbox canvas.
                             load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.03,
-                                g: 0.05,
-                                b: 0.09,
+                                r: 0.086_274_51,
+                                g: 0.090_196_08,
+                                b: 0.105_882_35,
                                 a: 1.0,
                             }),
                             store: wgpu::StoreOp::Store,

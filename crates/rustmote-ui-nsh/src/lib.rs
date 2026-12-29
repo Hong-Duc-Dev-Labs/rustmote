@@ -214,7 +214,7 @@ pub fn App() -> impl IntoElement {
     view()
         .flex_col()
         .size_full()
-        .bg(rgb(ui::BG))
+        .bg(rgb(ui::STAGE))
         .child(header(snapshot))
         .child(
             view()
@@ -226,14 +226,14 @@ pub fn App() -> impl IntoElement {
                     scroll()
                         .w(px(SIDEBAR_LOGICAL_WIDTH))
                         .h_full()
-                        .bg(rgb(ui::PANEL))
+                        .bg(rgb(ui::FRAME))
                         .border_r_1()
-                        .border_r_color(rgb(ui::BORDER))
+                        .border_r_color(rgba(ui::EDGE_RGBA))
                         .child(
                             view()
                                 .flex_col()
-                                .gap_3()
-                                .p_3()
+                                .gap_2()
+                                .p_2()
                                 .child(host_section(controller.clone(), snapshot))
                                 .child(pairing_section(controller.clone(), snapshot, qr_input))
                                 .child(approvals_section(controller.clone(), snapshot))
@@ -253,7 +253,7 @@ pub fn App() -> impl IntoElement {
                         .flex_col()
                         .flex_1()
                         .h_full()
-                        .bg(rgb(ui::BG))
+                        .bg(rgb(ui::STAGE))
                         .child(gpu_view().flex_1().focusable(true).renderer(move || {
                             ViewportRenderer::new(viewport_controller.main_viewport())
                         }))
@@ -269,9 +269,9 @@ pub fn MonitorWindowRoot() -> impl IntoElement {
         return view()
             .flex_col()
             .size_full()
-            .bg(rgb(ui::BG))
+            .bg(rgb(ui::STAGE))
             .p_4()
-            .child(text("Rustmote monitor window context missing").text_color(rgb(ui::TEXT)))
+            .child(text("Rustmote monitor window context missing").text_color(rgb(ui::INK)))
             .into_element();
     };
     let monitor_id = ctx.monitor_id;
@@ -292,7 +292,7 @@ pub fn MonitorWindowRoot() -> impl IntoElement {
     view()
         .flex_col()
         .size_full()
-        .bg(rgb(ui::BG))
+        .bg(rgb(ui::STAGE))
         .child(
             view()
                 .flex_row()
@@ -300,9 +300,9 @@ pub fn MonitorWindowRoot() -> impl IntoElement {
                 .justify_between()
                 .h(px(HEADER_LOGICAL_HEIGHT))
                 .px_3()
-                .bg(rgb(ui::PANEL))
+                .bg(rgb(ui::FRAME))
                 .border_b_1()
-                .border_b_color(rgb(ui::BORDER))
+                .border_b_color(rgba(ui::EDGE_RGBA))
                 .child(
                     text(move || {
                         let state = snapshot.get();
@@ -315,7 +315,7 @@ pub fn MonitorWindowRoot() -> impl IntoElement {
                             .unwrap_or_else(|| format!("Monitor {monitor_id}"));
                         format!("Rustmote — Monitor {monitor_id}: {name}")
                     })
-                    .text_color(rgb(ui::TEXT))
+                    .text_color(rgb(ui::INK))
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD),
                 )
@@ -325,9 +325,10 @@ pub fn MonitorWindowRoot() -> impl IntoElement {
                         let metrics = shared.metrics();
                         format!("{} FRAMES", metrics.frames_rendered)
                     })
-                    .text_color(rgb(ui::ACCENT))
-                    .text_xs()
-                    .font_family(ui::MONO),
+                    .text_color(rgb(ui::MUTE))
+                    .text_size(px(11.0))
+                    .font_family(ui::MONO)
+                    .tabular_nums(),
                 ),
         )
         .child(
@@ -362,7 +363,7 @@ pub fn SmokeViewportRoot() -> impl IntoElement {
         .unwrap_or_else(|p| p.into_inner())
         .clone()
         .unwrap_or_else(|| Arc::new(viewport::ViewportShared::new()));
-    view().size_full().bg(rgb(0x0b1220)).child(
+    view().size_full().bg(rgb(ui::STAGE)).child(
         gpu_view()
             .flex_1()
             .focusable(true)
@@ -374,29 +375,54 @@ pub fn SmokeViewportRoot() -> impl IntoElement {
 // UI helpers
 // ---------------------------------------------------------------------------
 
-/// Cyber / Pro Gaming design tokens (Parsec / Moonlight inspired).
+/// Mạc Họa Kỳ Studio neutral design tokens: pure achromatic obsidian/graphite
+/// surface ladder, 1px translucent white hairlines, one restrained commit
+/// green and inverted warm-alabaster active pills.
 #[cfg(windows)]
+#[allow(dead_code)] // Complete Studio token palette; some tokens are reserved for future surfaces.
 mod ui {
-    pub const BG: u32 = 0x090B10;
-    pub const PANEL: u32 = 0x0D111A;
-    pub const CARD: u32 = 0x131926;
-    pub const CARD_HI: u32 = 0x1A2233;
-    pub const FIELD: u32 = 0x0B1019;
-    pub const BORDER: u32 = 0x1F2A40;
-    pub const ACCENT: u32 = 0x00E5FF;
-    pub const ACCENT_HI: u32 = 0x5CF2FF;
-    pub const ACCENT_SOFT: u32 = 0x0C2E38;
-    pub const VIOLET: u32 = 0x8B5CF6;
-    pub const VIOLET_SOFT: u32 = 0x241A3D;
-    pub const EMERALD: u32 = 0x10B981;
-    pub const EMERALD_SOFT: u32 = 0x0C2E27;
-    pub const AMBER: u32 = 0xF59E0B;
-    pub const AMBER_SOFT: u32 = 0x3A2A0C;
-    pub const CORAL: u32 = 0xFB7185;
-    pub const CORAL_SOFT: u32 = 0x3A1A22;
-    pub const TEXT: u32 = 0xE6EDF7;
-    pub const TEXT_DIM: u32 = 0x9FB0CC;
-    pub const MUTED: u32 = 0x6B7C99;
+    // Surface ladder
+    pub const STAGE: u32 = 0x16171B;
+    pub const FRAME: u32 = 0x0D0D0E;
+    pub const TILE: u32 = 0x1C1C1E;
+    pub const CTL: u32 = 0x2B2B2E;
+    pub const CTL_HOVER: u32 = 0x38383C;
+    pub const FILL: u32 = 0x4C4C51;
+
+    // Hairlines & neutral overlays (RGBA: 0xRRGGBBAA)
+    pub const EDGE_RGBA: u32 = 0xFFFFFF14;
+    pub const EDGE_HI_RGBA: u32 = 0xFFFFFF24;
+    pub const PICK_BG_RGBA: u32 = 0xFFFFFF12;
+    pub const PICK_LINE_RGBA: u32 = 0xFFFFFF2E;
+
+    // Typography ink
+    pub const INK: u32 = 0xF5F5F6;
+    pub const MUTE: u32 = 0x9B9BA1;
+
+    // Accents
+    pub const COMMIT: u32 = 0x32C879;
+    pub const COMMIT_HI: u32 = 0x52DD93;
+    pub const ON_COMMIT: u32 = 0x091A10;
+    pub const SEL: u32 = 0xF3F3EE;
+    pub const ON_SEL: u32 = 0x111111;
+    pub const FOCUS: u32 = 0x378EF0;
+
+    // Semantic status
+    pub const GOOD: u32 = 0x3FBF73;
+    pub const GOOD_SOFT: u32 = 0x132A1E;
+    pub const WARN: u32 = 0xF0A52E;
+    pub const WARN_SOFT: u32 = 0x2E2412;
+    pub const BAD: u32 = 0xFF7378;
+    pub const BAD_SOFT: u32 = 0x32181B;
+    pub const ON_BAD: u32 = 0x2A0506;
+
+    // Windows 11 studio concentric radii
+    pub const R_FRAME: f32 = 14.0;
+    pub const R_TILE: f32 = 8.0;
+    pub const R_CTL: f32 = 6.0;
+    pub const R_BAR_CTL: f32 = 9.0;
+
+    pub const SANS: &str = crate::fonts::SANS;
     pub const MONO: &str = crate::fonts::MONO;
 }
 
@@ -412,9 +438,28 @@ fn status_dot(color: u32) -> View {
 #[cfg(windows)]
 fn chip_label(label: impl Into<String>, color: u32) -> Text {
     text(label.into())
-        .text_xs()
+        .text_size(px(10.0))
         .font_family(ui::MONO)
+        .letter_spacing(px(0.5))
         .text_color(rgb(color))
+}
+
+#[cfg(windows)]
+fn kbd(label: &'static str) -> View {
+    view()
+        .px(px(5.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .bg(rgb(ui::CTL))
+        .border_1()
+        .border_color(rgba(ui::EDGE_HI_RGBA))
+        .child(
+            text(label)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::MEDIUM)
+                .font_family(ui::MONO)
+                .text_color(rgb(ui::INK)),
+        )
 }
 
 #[cfg(windows)]
@@ -429,24 +474,22 @@ fn short_endpoint(id: &str) -> String {
 #[cfg(windows)]
 fn action_button(label: impl Into<String>, primary: bool, on_press: impl Fn() + 'static) -> View {
     let label: String = label.into();
-    let (bg, bg_hover, border, fg) = if primary {
-        (ui::ACCENT, ui::ACCENT_HI, ui::ACCENT, ui::BG)
+    let (bg, bg_hover, fg) = if primary {
+        (ui::COMMIT, ui::COMMIT_HI, ui::ON_COMMIT)
     } else {
-        (ui::CARD_HI, 0x22304A, ui::BORDER, ui::TEXT)
+        (ui::CTL, ui::CTL_HOVER, ui::INK)
     };
     view()
         .px_3()
         .py_1()
-        .rounded_lg()
+        .rounded(px(ui::R_CTL))
         .bg(rgb(bg))
-        .border_1()
-        .border_color(rgb(border))
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(bg_hover)))
         .on_press(move || on_press())
         .child(
             text(label)
-                .text_xs()
+                .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(fg)),
         )
@@ -458,16 +501,14 @@ fn ghost_button(label: impl Into<String>, fg: u32, hover_bg: u32, on_press: impl
     view()
         .px_3()
         .py_1()
-        .rounded_lg()
-        .bg(rgb(ui::FIELD))
-        .border_1()
-        .border_color(rgb(ui::BORDER))
+        .rounded(px(ui::R_CTL))
+        .bg(rgb(ui::CTL))
         .cursor_pointer()
-        .hover(move |s| s.bg(rgb(hover_bg)).border_color(rgb(fg)))
+        .hover(move |s| s.bg(rgb(hover_bg)))
         .on_press(move || on_press())
         .child(
             text(label)
-                .text_xs()
+                .text_size(px(12.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(fg)),
         )
@@ -479,31 +520,21 @@ fn section_card() -> View {
         .flex_col()
         .gap_2()
         .p_3()
-        .rounded_xl()
-        .bg(rgb(ui::CARD))
+        .rounded(px(ui::R_TILE))
+        .bg(rgb(ui::TILE))
         .border_1()
-        .border_color(rgb(ui::BORDER))
+        .border_color(rgba(ui::EDGE_RGBA))
 }
 
 #[cfg(windows)]
 fn section_title(title: &'static str) -> View {
-    view()
-        .flex_row()
-        .items_center()
-        .gap_2()
-        .child(
-            view()
-                .w(px(3.0))
-                .h(px(12.0))
-                .rounded_full()
-                .bg(rgb(ui::ACCENT)),
-        )
-        .child(
-            text(title.to_uppercase())
-                .text_xs()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(ui::TEXT)),
-        )
+    view().flex_row().items_center().child(
+        text(title)
+            .text_size(px(13.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .letter_spacing(px(-0.1))
+            .text_color(rgb(ui::INK)),
+    )
 }
 
 #[cfg(windows)]
@@ -511,17 +542,17 @@ fn text_field(value: Signal<String>, placeholder: &'static str) -> View {
     view()
         .px_3()
         .py_2()
-        .rounded_lg()
-        .bg(rgb(ui::FIELD))
+        .rounded(px(ui::R_CTL))
+        .bg(rgb(ui::CTL))
         .border_1()
-        .border_color(rgb(ui::BORDER))
-        .hover(|s| s.border_color(rgb(ui::ACCENT)))
+        .border_color(rgba(ui::EDGE_RGBA))
+        .hover(|s| s.border_color(rgb(ui::FOCUS)))
         .child(
             input()
                 .value(value)
                 .placeholder(placeholder)
-                .text_color(rgb(ui::TEXT))
-                .placeholder_color(rgb(ui::MUTED))
+                .text_color(rgb(ui::INK))
+                .placeholder_color(rgb(ui::MUTE))
                 .on_change(move |v: &str| value.set(v.to_string())),
         )
 }
@@ -535,9 +566,9 @@ fn header(snapshot: Signal<AppSnapshot>) -> View {
         .h(px(HEADER_LOGICAL_HEIGHT))
         .w_full()
         .px_4()
-        .bg(rgb(ui::PANEL))
+        .bg(rgb(ui::FRAME))
         .border_b_1()
-        .border_b_color(rgb(ui::BORDER))
+        .border_b_color(rgba(ui::EDGE_RGBA))
         .child(
             view()
                 .flex_row()
@@ -545,22 +576,40 @@ fn header(snapshot: Signal<AppSnapshot>) -> View {
                 .gap_2()
                 .child(
                     view()
-                        .w(px(14.0))
-                        .h(px(14.0))
-                        .rounded_md()
-                        .bg(rgb(ui::ACCENT)),
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .w(px(16.0))
+                        .h(px(16.0))
+                        .rounded(px(4.0))
+                        .bg(rgb(ui::TILE))
+                        .border_1()
+                        .border_color(rgba(ui::EDGE_HI_RGBA))
+                        .child(
+                            view()
+                                .w(px(6.0))
+                                .h(px(6.0))
+                                .rounded_full()
+                                .bg(rgb(ui::COMMIT)),
+                        ),
                 )
                 .child(
                     text(APP_TITLE)
-                        .text_lg()
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(ui::TEXT)),
+                        .text_size(px(15.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .letter_spacing(px(-0.15))
+                        .text_color(rgb(ui::INK)),
                 )
                 .child(
-                    text("REMOTE DESKTOP")
-                        .text_xs()
-                        .font_family(ui::MONO)
-                        .text_color(rgb(ui::MUTED)),
+                    view()
+                        .h(px(22.0))
+                        .px(px(10.0))
+                        .flex()
+                        .items_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgba(ui::EDGE_HI_RGBA))
+                        .child(chip_label("REMOTE DESKTOP", ui::MUTE)),
                 ),
         )
         .child(
@@ -578,17 +627,17 @@ fn header(snapshot: Signal<AppSnapshot>) -> View {
                         .rounded_full()
                         .bg(move || {
                             if snapshot.get().hosting {
-                                rgb(ui::EMERALD_SOFT)
+                                rgb(ui::GOOD_SOFT)
                             } else {
-                                rgb(ui::CARD_HI)
+                                rgb(ui::CTL)
                             }
                         })
                         .border_1()
                         .border_color(move || {
                             if snapshot.get().hosting {
-                                rgb(ui::EMERALD)
+                                rgba(0x3FBF7355)
                             } else {
-                                rgb(ui::BORDER)
+                                rgba(ui::EDGE_RGBA)
                             }
                         })
                         .child(
@@ -598,27 +647,27 @@ fn header(snapshot: Signal<AppSnapshot>) -> View {
                                 .rounded_full()
                                 .bg(move || {
                                     if snapshot.get().hosting {
-                                        rgb(ui::EMERALD)
+                                        rgb(ui::GOOD)
                                     } else {
-                                        rgb(ui::MUTED)
+                                        rgb(ui::MUTE)
                                     }
                                 }),
                         )
                         .child(
                             text(move || {
                                 if snapshot.get().hosting {
-                                    "HOST ONLINE".to_string()
+                                    "Host online".to_string()
                                 } else {
-                                    "HOST OFFLINE".to_string()
+                                    "Host offline".to_string()
                                 }
                             })
-                            .text_xs()
+                            .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || {
                                 if snapshot.get().hosting {
-                                    rgb(ui::EMERALD)
+                                    rgb(ui::GOOD)
                                 } else {
-                                    rgb(ui::TEXT_DIM)
+                                    rgb(ui::MUTE)
                                 }
                             }),
                         ),
@@ -631,15 +680,16 @@ fn header(snapshot: Signal<AppSnapshot>) -> View {
                         .px_3()
                         .py_1()
                         .rounded_full()
-                        .bg(rgb(ui::FIELD))
+                        .bg(rgb(ui::TILE))
                         .border_1()
-                        .border_color(rgb(ui::BORDER))
-                        .child(chip_label("ENDPOINT", ui::MUTED))
+                        .border_color(rgba(ui::EDGE_RGBA))
+                        .child(chip_label("ID", ui::MUTE))
                         .child(
                             text(move || short_endpoint(&snapshot.get().endpoint_id))
-                                .text_xs()
+                                .text_size(px(11.5))
                                 .font_family(ui::MONO)
-                                .text_color(rgb(ui::TEXT)),
+                                .tabular_nums()
+                                .text_color(rgb(ui::INK)),
                         ),
                 ),
         )
@@ -656,7 +706,7 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
     let vdd_remove_controller = controller.clone();
     let vdd_side_controller = controller.clone();
     section_card()
-        .child(section_title("Host Mode"))
+        .child(section_title("Host"))
         .child(
             view()
                 .flex_row()
@@ -669,16 +719,16 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                         .rounded_full()
                         .bg(move || {
                             if snapshot.get().hosting {
-                                rgb(ui::EMERALD)
+                                rgb(ui::GOOD)
                             } else {
-                                rgb(ui::MUTED)
+                                rgb(ui::MUTE)
                             }
                         }),
                 )
                 .child(
                     text(move || snapshot.get().host_status)
-                        .text_xs()
-                        .text_color(rgb(ui::TEXT_DIM)),
+                        .text_size(px(12.0))
+                        .text_color(rgb(ui::MUTE)),
                 ),
         )
         .child(
@@ -700,24 +750,19 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                     move || snapshot.get().hosting,
                     move || {
                         let controller = tray_controller_off.clone();
-                        ghost_button("Stop Host", ui::CORAL, ui::CORAL_SOFT, move || {
+                        ghost_button("Stop Host", ui::BAD, ui::BAD_SOFT, move || {
                             controller.toggle_host();
                         })
                     },
                 ))
-                .child(action_button("Open Pairing", true, move || {
+                .child(action_button("Open Pairing", false, move || {
                     if let Err(err) = open_controller.open_pairing_window() {
                         log::warn!("open pairing: {err}");
                     }
                 }))
-                .child(ghost_button(
-                    "Close Pairing",
-                    ui::TEXT_DIM,
-                    ui::CARD_HI,
-                    move || {
-                        close_controller.close_pairing_window();
-                    },
-                )),
+                .child(action_button("Close Pairing", false, move || {
+                    close_controller.close_pairing_window();
+                })),
         )
         .child(
             view()
@@ -728,19 +773,20 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(status_dot(ui::ACCENT))
+                        .child(status_dot(ui::MUTE))
                         .child(
                             text(move || {
                                 let state = snapshot.get();
                                 format!(
-                                    "VIEWERS {}  ·  {}",
+                                    "Viewers {} · {}",
                                     state.host_sessions,
                                     short_endpoint(&state.endpoint_id)
                                 )
                             })
-                            .text_xs()
+                            .text_size(px(11.0))
                             .font_family(ui::MONO)
-                            .text_color(rgb(ui::TEXT_DIM)),
+                            .tabular_nums()
+                            .text_color(rgb(ui::MUTE)),
                         ),
                 )
                 .child(
@@ -750,20 +796,13 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                         .rounded_full()
                         .bg(move || {
                             if snapshot.get().minimize_to_tray {
-                                rgb(ui::VIOLET_SOFT)
+                                rgb(ui::SEL)
                             } else {
-                                rgb(ui::FIELD)
-                            }
-                        })
-                        .border_1()
-                        .border_color(move || {
-                            if snapshot.get().minimize_to_tray {
-                                rgb(ui::VIOLET)
-                            } else {
-                                rgb(ui::BORDER)
+                                rgb(ui::CTL)
                             }
                         })
                         .cursor_pointer()
+                        .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
                         .on_press(move || {
                             let now = snapshot.get_untracked().minimize_to_tray;
                             tray_controller_toggle.set_minimize_to_tray(!now);
@@ -771,18 +810,19 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                         .child(
                             text(move || {
                                 if snapshot.get().minimize_to_tray {
-                                    "CLOSE TO TRAY  ON"
+                                    "Close to tray · On".to_string()
                                 } else {
-                                    "CLOSE TO TRAY  OFF"
+                                    "Close to tray · Off".to_string()
                                 }
                             })
-                            .text_xs()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .font_family(ui::MONO)
                             .text_color(move || {
                                 if snapshot.get().minimize_to_tray {
-                                    rgb(ui::VIOLET)
+                                    rgb(ui::ON_SEL)
                                 } else {
-                                    rgb(ui::MUTED)
+                                    rgb(ui::MUTE)
                                 }
                             }),
                         ),
@@ -794,10 +834,8 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                 .flex_col()
                 .gap_2()
                 .p_3()
-                .rounded_lg()
-                .bg(rgb(ui::FIELD))
-                .border_1()
-                .border_color(rgb(ui::BORDER))
+                .rounded(px(ui::R_CTL))
+                .bg(rgb(ui::CTL))
                 .child(
                     view()
                         .flex_row()
@@ -808,31 +846,32 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                                 .flex_row()
                                 .items_center()
                                 .gap_2()
-                                .child(status_dot(ui::VIOLET))
+                                .child(status_dot(ui::MUTE))
                                 .child(
-                                    text("EXTENDED DISPLAY · SudoVDA")
-                                        .text_xs()
+                                    text("Extended display · SudoVDA")
+                                        .text_size(px(11.0))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .font_family(ui::MONO)
-                                        .text_color(rgb(ui::TEXT)),
+                                        .text_color(rgb(ui::INK)),
                                 ),
                         )
                         .child(
                             text(move || {
                                 let active = snapshot.get().vdd_active;
                                 if active > 0 {
-                                    format!("{active} ACTIVE")
+                                    format!("{active} active")
                                 } else {
-                                    "IDLE".to_string()
+                                    "Idle".to_string()
                                 }
                             })
-                            .text_xs()
+                            .text_size(px(10.5))
                             .font_family(ui::MONO)
+                            .tabular_nums()
                             .text_color(move || {
                                 if snapshot.get().vdd_active > 0 {
-                                    rgb(ui::EMERALD)
+                                    rgb(ui::GOOD)
                                 } else {
-                                    rgb(ui::MUTED)
+                                    rgb(ui::MUTE)
                                 }
                             }),
                         ),
@@ -840,7 +879,7 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                 .child(
                     text(move || snapshot.get().vdd_status)
                         .text_xs()
-                        .text_color(rgb(ui::TEXT_DIM)),
+                        .text_color(rgb(ui::MUTE)),
                 )
                 .child(
                     view()
@@ -853,8 +892,8 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                         }))
                         .child(ghost_button(
                             "Remove Virtual Displays",
-                            ui::CORAL,
-                            ui::CORAL_SOFT,
+                            ui::BAD,
+                            ui::BAD_SOFT,
                             move || {
                                 vdd_remove_controller.remove_virtual_displays();
                             },
@@ -863,21 +902,20 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                             view()
                                 .px_3()
                                 .py_1()
-                                .rounded_lg()
-                                .bg(rgb(ui::CARD_HI))
-                                .border_1()
-                                .border_color(rgb(ui::BORDER))
+                                .rounded(px(ui::R_CTL))
+                                .bg(rgb(ui::CTL))
                                 .cursor_pointer()
+                                .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
                                 .on_press(move || {
                                     vdd_side_controller.cycle_vdd_default_side();
                                 })
                                 .child(
                                     text(move || {
-                                        format!("SIDE  {}", snapshot.get().vdd_side)
+                                        format!("Side  {}", snapshot.get().vdd_side)
                                     })
-                                    .text_xs()
+                                    .text_size(px(12.0))
                                     .font_family(ui::MONO)
-                                    .text_color(rgb(ui::TEXT)),
+                                    .text_color(rgb(ui::INK)),
                                 ),
                         ),
                 ),
@@ -892,7 +930,7 @@ fn pairing_section(
 ) -> impl IntoElement {
     let open_controller = controller.clone();
     section_card()
-        .child(section_title("Host Pairing · QR + PIN + SAS"))
+        .child(section_title("Pairing"))
         .child(when(
             move || snapshot.get().pairing.is_some(),
             move || {
@@ -907,11 +945,9 @@ fn pairing_section(
                             .items_center()
                             .child(
                                 view()
-                                    .p_2()
-                                    .rounded_lg()
+                                    .p(px(10.0))
+                                    .rounded(px(ui::R_TILE))
                                     .bg(rgb(0xFFFFFF))
-                                    .border_1()
-                                    .border_color(rgb(ui::ACCENT))
                                     .child(dynamic(move || {
                                         let state = snapshot.get();
                                         let Some(pairing) = state.pairing.as_ref() else {
@@ -923,7 +959,7 @@ fn pairing_section(
                                                 .clone()
                                                 .unwrap_or_else(|| "QR unavailable".to_string());
                                             return text(reason)
-                                                .text_color(rgb(ui::CORAL))
+                                                .text_color(rgb(ui::BAD))
                                                 .into_element();
                                         }
                                         svg(ImageSrc::svg_markup(&pairing.qr_svg))
@@ -938,10 +974,11 @@ fn pairing_section(
                                     .gap_2()
                                     .flex_1()
                                     .child(
-                                        text("PAIRING PIN")
-                                            .text_xs()
+                                        text("Pairing PIN")
+                                            .text_size(px(10.5))
                                             .font_family(ui::MONO)
-                                            .text_color(rgb(ui::MUTED)),
+                                            .letter_spacing(px(0.5))
+                                            .text_color(rgb(ui::MUTE)),
                                     )
                                     .child(
                                         text(move || {
@@ -964,7 +1001,8 @@ fn pairing_section(
                                         .text_2xl()
                                         .font_weight(FontWeight::BOLD)
                                         .font_family(ui::MONO)
-                                        .text_color(rgb(ui::ACCENT)),
+                                        .tabular_nums()
+                                        .text_color(rgb(ui::INK)),
                                     )
                                     .child(
                                         text(move || {
@@ -975,9 +1013,10 @@ fn pairing_section(
                                                 .map(pairing_countdown_line)
                                                 .unwrap_or_default()
                                         })
-                                        .text_xs()
+                                        .text_size(px(11.0))
                                         .font_family(ui::MONO)
-                                        .text_color(rgb(ui::AMBER)),
+                                        .tabular_nums()
+                                        .text_color(rgb(ui::WARN)),
                                     ),
                             ),
                     )
@@ -996,7 +1035,7 @@ fn pairing_section(
                                 })
                                 .unwrap_or_default()
                         })
-                        .text_color(rgb(ui::TEXT_DIM))
+                        .text_color(rgb(ui::MUTE))
                         .text_xs(),
                     )
                     .child(
@@ -1024,20 +1063,21 @@ fn pairing_section(
                             .px_3()
                             .py_1()
                             .rounded_full()
-                            .bg(rgb(ui::AMBER_SOFT))
+                            .bg(rgb(ui::WARN_SOFT))
                             .border_1()
-                            .border_color(rgb(ui::AMBER))
-                            .child(status_dot(ui::AMBER))
+                            .border_color(rgb(ui::WARN))
+                            .child(status_dot(ui::WARN))
                             .child(
-                                text("NO ACTIVE PAIRING WINDOW")
-                                    .text_xs()
+                                text("No active pairing window")
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .font_family(ui::MONO)
-                                    .text_color(rgb(ui::AMBER)),
+                                    .text_color(rgb(ui::WARN)),
                             ),
                     )
                     .child(
                         text("Start Host, then Open Pairing to show a QR + 6-digit PIN.")
-                            .text_color(rgb(ui::TEXT_DIM))
+                            .text_color(rgb(ui::MUTE))
                             .text_xs(),
                     )
                     .child({
@@ -1051,10 +1091,11 @@ fn pairing_section(
             },
         ))
         .child(
-            text("VIEWER QR PAYLOAD")
-                .text_xs()
+            text("Viewer QR payload")
+                .text_size(px(10.5))
                 .font_family(ui::MONO)
-                .text_color(rgb(ui::MUTED)),
+                .letter_spacing(px(0.5))
+                .text_color(rgb(ui::MUTE)),
         )
         .child(text_field(qr_input, "Paste QR pairing JSON"))
 }
@@ -1081,13 +1122,13 @@ fn pairing_countdown_line(pairing: &PairingUi) -> String {
 fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
     let seed_controller = controller.clone();
     section_card()
-        .child(section_title("Incoming Peer Approval · SAS"))
+        .child(section_title("Incoming peer approval · SAS"))
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(status_dot(ui::VIOLET))
+                .child(status_dot(ui::WARN))
                 .child(
                     text(move || {
                         let pending = snapshot.get().pending_approvals.len();
@@ -1097,7 +1138,7 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                             format!("{pending} pending — compare the 4-digit SAS with the other device")
                         }
                     })
-                    .text_color(rgb(ui::TEXT_DIM))
+                    .text_color(rgb(ui::MUTE))
                     .text_xs(),
                 ),
         )
@@ -1111,10 +1152,8 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                     .flex_col()
                     .gap_2()
                     .p_3()
-                    .rounded_lg()
-                    .bg(rgb(ui::FIELD))
-                    .border_1()
-                    .border_color(rgb(ui::VIOLET))
+                    .rounded(px(ui::R_CTL))
+                    .bg(rgb(ui::CTL))
                     .child(
                         view()
                             .flex_row()
@@ -1124,15 +1163,15 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                                 text(move || pending.get().device_name.clone())
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ui::TEXT)),
+                                    .text_color(rgb(ui::INK)),
                             )
                             .child(
                                 text(move || {
                                     pairing_view::pair_mode_label(pending.get().mode).to_string()
                                 })
-                                .text_xs()
+                                .text_size(px(10.5))
                                 .font_family(ui::MONO)
-                                .text_color(rgb(ui::VIOLET)),
+                                .text_color(rgb(ui::MUTE)),
                             ),
                     )
                     .child(
@@ -1144,18 +1183,14 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                                 view()
                                     .flex_col()
                                     .gap_1()
-                                    .child(
-                                        text("SAS CODE")
-                                            .text_xs()
-                                            .font_family(ui::MONO)
-                                            .text_color(rgb(ui::MUTED)),
-                                    )
+                                    .child(chip_label("SAS", ui::MUTE))
                                     .child(
                                         text(move || format!("{:04}", pending.get().sas))
                                             .text_2xl()
                                             .font_weight(FontWeight::BOLD)
                                             .font_family(ui::MONO)
-                                            .text_color(rgb(ui::VIOLET)),
+                                            .tabular_nums()
+                                            .text_color(rgb(ui::INK)),
                                     ),
                             )
                             .child(
@@ -1163,17 +1198,12 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                                     .flex_col()
                                     .gap_1()
                                     .flex_1()
-                                    .child(
-                                        text("ENDPOINT")
-                                            .text_xs()
-                                            .font_family(ui::MONO)
-                                            .text_color(rgb(ui::MUTED)),
-                                    )
+                                    .child(chip_label("ENDPOINT", ui::MUTE))
                                     .child(
                                         text(move || short_endpoint(&pending.get().endpoint_id))
-                                            .text_xs()
+                                            .text_size(px(11.0))
                                             .font_family(ui::MONO)
-                                            .text_color(rgb(ui::TEXT_DIM)),
+                                            .text_color(rgb(ui::MUTE)),
                                     ),
                             ),
                     )
@@ -1190,8 +1220,8 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                             }))
                             .child(ghost_button(
                                 "Reject",
-                                ui::CORAL,
-                                ui::CORAL_SOFT,
+                                ui::BAD,
+                                ui::BAD_SOFT,
                                 move || {
                                     reject_controller
                                         .approve_pairing(pending.get_untracked().id, 0);
@@ -1206,13 +1236,13 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
 fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
     let row_controller = controller.clone();
     section_card()
-        .child(section_title("Paired Devices · ACL"))
+        .child(section_title("Paired devices"))
         .child(
             view()
                 .flex_row()
                 .items_center()
                 .gap_2()
-                .child(status_dot(ui::ACCENT))
+                .child(status_dot(ui::MUTE))
                 .child(
                     text(move || {
                         let peers = &snapshot.get().peers;
@@ -1222,7 +1252,7 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                             format!("{} paired device(s)", peers.len())
                         }
                     })
-                    .text_color(rgb(ui::TEXT_DIM))
+                    .text_color(rgb(ui::MUTE))
                     .text_xs(),
                 ),
         )
@@ -1237,11 +1267,9 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                     .flex_col()
                     .gap_2()
                     .p_3()
-                    .rounded_lg()
-                    .bg(rgb(ui::FIELD))
-                    .border_1()
-                    .border_color(rgb(ui::BORDER))
-                    .hover(|s| s.border_color(rgb(ui::ACCENT)))
+                    .rounded(px(ui::R_CTL))
+                    .bg(rgb(ui::CTL))
+                    .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
                     .child(
                         view()
                             .flex_row()
@@ -1251,7 +1279,7 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                                 text(move || peer.get().display_name.clone())
                                     .text_sm()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(ui::TEXT)),
+                                    .text_color(rgb(ui::INK)),
                             )
                             .child(
                                 view()
@@ -1263,9 +1291,9 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                                     .rounded_full()
                                     .bg(move || {
                                         if peer.get().online {
-                                            rgb(ui::EMERALD_SOFT)
+                                            rgb(ui::GOOD_SOFT)
                                         } else {
-                                            rgb(ui::CARD_HI)
+                                            rgb(ui::CTL)
                                         }
                                     })
                                     .child(
@@ -1275,9 +1303,9 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                                             .rounded_full()
                                             .bg(move || {
                                                 if peer.get().online {
-                                                    rgb(ui::EMERALD)
+                                                    rgb(ui::GOOD)
                                                 } else {
-                                                    rgb(ui::MUTED)
+                                                    rgb(ui::MUTE)
                                                 }
                                             }),
                                     )
@@ -1293,9 +1321,9 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                                         .font_family(ui::MONO)
                                         .text_color(move || {
                                             if peer.get().online {
-                                                rgb(ui::EMERALD)
+                                                rgb(ui::GOOD)
                                             } else {
-                                                rgb(ui::MUTED)
+                                                rgb(ui::MUTE)
                                             }
                                         }),
                                     ),
@@ -1308,15 +1336,16 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                             .justify_between()
                             .child(
                                 text(move || short_endpoint(&peer.get().endpoint_id))
-                                    .text_xs()
+                                    .text_size(px(11.0))
                                     .font_family(ui::MONO)
-                                    .text_color(rgb(ui::MUTED)),
+                                    .text_color(rgb(ui::MUTE)),
                             )
                             .child(
                                 text(move || format!("0x{:02x}", peer.get().permissions))
-                                    .text_xs()
+                                    .text_size(px(11.0))
                                     .font_family(ui::MONO)
-                                    .text_color(rgb(ui::TEXT_DIM)),
+                                    .tabular_nums()
+                                    .text_color(rgb(ui::MUTE)),
                             ),
                     )
                     .child(
@@ -1347,8 +1376,8 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                             }))
                             .child(ghost_button(
                                 "Revoke",
-                                ui::CORAL,
-                                ui::CORAL_SOFT,
+                                ui::BAD,
+                                ui::BAD_SOFT,
                                 move || {
                                     let id = peer.get_untracked().endpoint_id;
                                     if let Err(err) = revoke_controller.revoke_peer(&id) {
@@ -1372,25 +1401,17 @@ fn perm_button(
     view()
         .px_2()
         .py_1()
-        .rounded_md()
-        .border_1()
+        .rounded_full()
         .cursor_pointer()
         .bg(move || {
             let p = peer.get();
             if p.permissions & bit != 0 {
-                rgb(ui::ACCENT_SOFT)
+                rgb(ui::SEL)
             } else {
-                rgb(ui::CARD_HI)
+                rgb(ui::CTL)
             }
         })
-        .border_color(move || {
-            let p = peer.get();
-            if p.permissions & bit != 0 {
-                rgb(ui::ACCENT)
-            } else {
-                rgb(ui::BORDER)
-            }
-        })
+        .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
         .on_press(move || {
             let p = peer.get_untracked();
             let next = if p.permissions & bit != 0 {
@@ -1404,15 +1425,15 @@ fn perm_button(
         })
         .child(
             text(label)
-                .text_xs()
+                .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .font_family(ui::MONO)
                 .text_color(move || {
                     let p = peer.get();
                     if p.permissions & bit != 0 {
-                        rgb(ui::ACCENT)
+                        rgb(ui::ON_SEL)
                     } else {
-                        rgb(ui::MUTED)
+                        rgb(ui::MUTE)
                     }
                 }),
         )
@@ -1428,34 +1449,26 @@ fn toggle_chip(
     view()
         .px_3()
         .py_1()
-        .rounded_lg()
-        .border_1()
+        .rounded_full()
         .cursor_pointer()
         .bg(move || {
             if active() {
-                rgb(ui::ACCENT_SOFT)
+                rgb(ui::SEL)
             } else {
-                rgb(ui::CARD_HI)
+                rgb(ui::CTL)
             }
         })
-        .border_color(move || {
-            if active() {
-                rgb(ui::ACCENT)
-            } else {
-                rgb(ui::BORDER)
-            }
-        })
-        .hover(|s| s.border_color(rgb(ui::ACCENT)))
+        .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
         .on_press(move || on_press())
         .child(
             text(label)
-                .text_xs()
+                .text_size(px(12.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(move || {
                     if active() {
-                        rgb(ui::ACCENT)
+                        rgb(ui::ON_SEL)
                     } else {
-                        rgb(ui::TEXT_DIM)
+                        rgb(ui::MUTE)
                     }
                 }),
         )
@@ -1481,7 +1494,7 @@ fn viewer_section(
     let prev_controller = controller.clone();
     let next_controller = controller.clone();
     section_card()
-        .child(section_title("Viewer · Connect To Host"))
+        .child(section_title("Viewer"))
         .child(
             view()
                 .flex_row()
@@ -1495,11 +1508,11 @@ fn viewer_section(
                         .bg(move || {
                             let viewer = &snapshot.get().viewer;
                             if viewer.connected {
-                                rgb(ui::EMERALD)
+                                rgb(ui::GOOD)
                             } else if viewer.connecting {
-                                rgb(ui::AMBER)
+                                rgb(ui::WARN)
                             } else {
-                                rgb(ui::MUTED)
+                                rgb(ui::MUTE)
                             }
                         }),
                 )
@@ -1516,9 +1529,18 @@ fn viewer_section(
                             }
                         )
                     })
-                    .text_xs()
+                    .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(ui::ACCENT)),
+                    .text_color(move || {
+                        let viewer = &snapshot.get().viewer;
+                        if viewer.connected {
+                            rgb(ui::GOOD)
+                        } else if viewer.connecting {
+                            rgb(ui::WARN)
+                        } else {
+                            rgb(ui::MUTE)
+                        }
+                    }),
                 ),
         )
         .child(
@@ -1531,7 +1553,7 @@ fn viewer_section(
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(chip_label("SAS", ui::MUTED))
+                        .child(chip_label("SAS", ui::MUTE))
                         .child(
                             text(move || {
                                 snapshot
@@ -1544,7 +1566,8 @@ fn viewer_section(
                             .text_sm()
                             .font_weight(FontWeight::BOLD)
                             .font_family(ui::MONO)
-                            .text_color(rgb(ui::VIOLET)),
+                            .tabular_nums()
+                            .text_color(rgb(ui::INK)),
                         ),
                 )
                 .child(
@@ -1552,14 +1575,14 @@ fn viewer_section(
                         .flex_row()
                         .items_center()
                         .gap_2()
-                        .child(chip_label("HOST CAPS", ui::MUTED))
+                        .child(chip_label("HOST CAPS", ui::MUTE))
                         .child(
                             text(move || {
                                 format!("0x{:02x}", snapshot.get().viewer.host_capabilities)
                             })
                             .text_xs()
                             .font_family(ui::MONO)
-                            .text_color(rgb(ui::TEXT_DIM)),
+                            .text_color(rgb(ui::MUTE)),
                         ),
                 ),
         )
@@ -1598,8 +1621,8 @@ fn viewer_section(
                         }))
                         .child(ghost_button(
                             "Disconnect",
-                            ui::CORAL,
-                            ui::CORAL_SOFT,
+                            ui::BAD,
+                            ui::BAD_SOFT,
                             move || {
                                 disconnect_controller.disconnect_viewer();
                             },
@@ -1632,7 +1655,7 @@ fn viewer_section(
                     })
                     .text_xs()
                     .font_family(ui::MONO)
-                    .text_color(rgb(ui::TEXT)),
+                    .text_color(rgb(ui::INK)),
                 )
                 .child(action_button("Next ▶", false, move || {
                     next_controller.cycle_monitor(1);
@@ -1690,10 +1713,10 @@ fn viewer_section(
                 )),
         )
         .child(
-            text("HOTKEYS  Ctrl+Alt+1..9 monitor · Ctrl+Alt+←/→ prev/next · Ctrl+Alt+Shift+D HUD · Ctrl+Alt+Shift+R Raw Scancode")
-                .text_xs()
+            text("Hotkeys  Ctrl+Alt+1–9 monitor · Ctrl+Alt+←/→ prev/next · Ctrl+Alt+Shift+D HUD · Ctrl+Alt+Shift+R Raw scancode")
+                .text_size(px(10.5))
                 .font_family(ui::MONO)
-                .text_color(rgb(ui::MUTED)),
+                .text_color(rgb(ui::MUTE)),
         )
         .child(
             text(move || {
@@ -1708,7 +1731,7 @@ fn viewer_section(
                     viewer.open_monitor_windows
                 )
             })
-            .text_color(rgb(ui::TEXT_DIM))
+            .text_color(rgb(ui::MUTE))
             .text_xs(),
         )
         .child(
@@ -1721,7 +1744,7 @@ fn viewer_section(
                     state.viewer.viewport.zero_copy_imported
                 )
             })
-            .text_color(rgb(ui::MUTED))
+            .text_color(rgb(ui::MUTE))
             .text_xs(),
         )
 }
@@ -1734,26 +1757,17 @@ fn monitor_button(
     view()
         .px_3()
         .py_1()
-        .rounded_lg()
-        .border_1()
+        .rounded_full()
         .cursor_pointer()
         .bg(move || {
             let info = monitor.get();
             if info.is_primary {
-                rgb(ui::ACCENT_SOFT)
+                rgb(ui::SEL)
             } else {
-                rgb(ui::CARD_HI)
+                rgb(ui::CTL)
             }
         })
-        .border_color(move || {
-            let info = monitor.get();
-            if info.is_primary {
-                rgb(ui::ACCENT)
-            } else {
-                rgb(ui::BORDER)
-            }
-        })
-        .hover(|s| s.border_color(rgb(ui::ACCENT)))
+        .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
         .on_press(move || {
             let info = monitor.get_untracked();
             controller.select_monitor(info.id);
@@ -1762,18 +1776,20 @@ fn monitor_button(
             text(move || {
                 let info = monitor.get();
                 format!(
-                    "DISPLAY {} · {} · {}x{}",
+                    "Display {} · {} · {}x{}",
                     info.id, info.name, info.width, info.height
                 )
             })
-            .text_xs()
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
             .font_family(ui::MONO)
+            .tabular_nums()
             .text_color(move || {
                 let info = monitor.get();
                 if info.is_primary {
-                    rgb(ui::ACCENT)
+                    rgb(ui::ON_SEL)
                 } else {
-                    rgb(ui::TEXT)
+                    rgb(ui::MUTE)
                 }
             }),
         )
@@ -1783,7 +1799,7 @@ fn monitor_button(
 #[cfg(windows)]
 fn activity_section(snapshot: Signal<AppSnapshot>) -> View {
     section_card()
-        .child(section_title("Activity Log"))
+        .child(section_title("Activity log"))
         .child(
             text(move || {
                 let logs = snapshot.get().logs;
@@ -1792,7 +1808,7 @@ fn activity_section(snapshot: Signal<AppSnapshot>) -> View {
             })
             .text_xs()
             .font_family(ui::MONO)
-            .text_color(rgb(ui::TEXT_DIM)),
+            .text_color(rgb(ui::MUTE)),
         )
 }
 
@@ -1808,21 +1824,23 @@ fn hud_stat(
         .gap_1()
         .px_2()
         .py_1()
-        .rounded_md()
-        .bg(rgb(ui::FIELD))
+        .rounded(px(ui::R_CTL))
+        .bg(rgb(ui::TILE))
         .border_1()
-        .border_color(rgb(ui::BORDER))
+        .border_color(rgba(ui::EDGE_RGBA))
         .child(
             text(label)
-                .text_xs()
+                .text_size(px(10.0))
                 .font_family(ui::MONO)
-                .text_color(rgb(ui::MUTED)),
+                .letter_spacing(px(0.5))
+                .text_color(rgb(ui::MUTE)),
         )
         .child(
             text(value)
-                .text_xs()
+                .text_size(px(11.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .font_family(ui::MONO)
+                .tabular_nums()
                 .text_color(rgb(color)),
         )
 }
@@ -1843,9 +1861,9 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
         .w_full()
         .h(move || px(viewport_footer_height(snapshot.get().viewer.hud_visible)))
         .overflow_hidden()
-        .bg(rgb(ui::PANEL))
+        .bg(rgb(ui::FRAME))
         .border_t_1()
-        .border_t_color(rgb(ui::BORDER))
+        .border_t_color(rgba(ui::EDGE_RGBA))
         // Compact always-on status strip
         .child(
             view()
@@ -1866,9 +1884,9 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                 .bg(move || {
                                     let t = &snapshot.get().viewer.hud;
                                     if t.rtt_ms.is_some() {
-                                        rgb(ui::EMERALD)
+                                        rgb(ui::GOOD)
                                     } else {
-                                        rgb(ui::MUTED)
+                                        rgb(ui::MUTE)
                                     }
                                 }),
                         )
@@ -1876,17 +1894,18 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                             text(move || {
                                 let t = snapshot.get().viewer.hud;
                                 format!(
-                                    "{}  ·  {}x{}  ·  {:.1} FPS",
+                                    "{} · {}x{} · {:.1} FPS",
                                     t.path.as_str(),
                                     t.resolution.0,
                                     t.resolution.1,
                                     t.fps
                                 )
                             })
-                            .text_xs()
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_family(ui::MONO)
-                            .text_color(rgb(ui::ACCENT)),
+                            .tabular_nums()
+                            .text_color(rgb(ui::INK)),
                         )
                         .child(
                             view().flex_row().items_center().gap_1().child(
@@ -1898,9 +1917,10 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                             .map_or_else(|| "—".to_string(), |rtt| format!("{rtt:.1}ms"))
                                     )
                                 })
-                                .text_xs()
+                                .text_size(px(11.0))
                                 .font_family(ui::MONO)
-                                .text_color(rgb(ui::TEXT_DIM)),
+                                .tabular_nums()
+                                .text_color(rgb(ui::MUTE)),
                             ),
                         ),
                 )
@@ -1919,7 +1939,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     .flex_row()
                                     .items_center()
                                     .gap_1()
-                                    .child(ghost_button("◀", ui::TEXT_DIM, ui::CARD_HI, move || {
+                                    .child(ghost_button("◀", ui::MUTE, ui::CTL_HOVER, move || {
                                         prev.cycle_monitor(-1);
                                     }))
                                     .child(
@@ -1941,15 +1961,17 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                                 .unwrap_or(0);
                                             format!("MON {}/{}", index, viewer.monitors.len())
                                         })
-                                        .text_xs()
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .font_family(ui::MONO)
-                                        .text_color(rgb(ui::TEXT)),
+                                        .tabular_nums()
+                                        .text_color(rgb(ui::INK)),
                                     )
-                                    .child(ghost_button("▶", ui::TEXT_DIM, ui::CARD_HI, move || {
+                                    .child(ghost_button("▶", ui::MUTE, ui::CTL_HOVER, move || {
                                         next.cycle_monitor(1);
                                     }))
                                     .child(toggle_chip(
-                                        "RAW SCANCODE / IME",
+                                        "Raw scancode",
                                         {
                                             let snapshot = snapshot;
                                             move || snapshot.get().viewer.raw_scancode
@@ -1963,10 +1985,17 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                         .child(when(
                             move || !snapshot.get().viewer.hud_visible,
                             move || {
-                                text("HUD  Ctrl+Alt+Shift+D")
-                                    .text_xs()
-                                    .font_family(ui::MONO)
-                                    .text_color(rgb(ui::MUTED))
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(
+                                        text("HUD")
+                                            .text_size(px(10.5))
+                                            .font_family(ui::MONO)
+                                            .text_color(rgb(ui::MUTE)),
+                                    )
+                                    .child(kbd("Ctrl+Alt+Shift+D"))
                             },
                         )),
                 ),
@@ -1989,7 +2018,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     let snapshot = snapshot;
                                     move || ms(snapshot.get().viewer.hud.capture_ms)
                                 },
-                                ui::TEXT,
+                                ui::INK,
                             ))
                             .child(hud_stat(
                                 "ENC",
@@ -1997,7 +2026,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     let snapshot = snapshot;
                                     move || ms(snapshot.get().viewer.hud.encode_ms)
                                 },
-                                ui::TEXT,
+                                ui::INK,
                             ))
                             .child(hud_stat(
                                 "DEC",
@@ -2005,7 +2034,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     let snapshot = snapshot;
                                     move || ms(snapshot.get().viewer.hud.decode_ms)
                                 },
-                                ui::ACCENT,
+                                ui::INK,
                             ))
                             .child(hud_stat(
                                 "RENDER",
@@ -2013,7 +2042,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     let snapshot = snapshot;
                                     move || ms(snapshot.get().viewer.hud.render_ms)
                                 },
-                                ui::TEXT,
+                                ui::INK,
                             ))
                             .child(hud_stat(
                                 "BITRATE",
@@ -2021,7 +2050,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     let snapshot = snapshot;
                                     move || format!("{:.2} Mbps", snapshot.get().viewer.hud.bitrate_mbps)
                                 },
-                                ui::TEXT,
+                                ui::INK,
                             ))
                             .child(hud_stat(
                                 "LOSS",
@@ -2029,7 +2058,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     let snapshot = snapshot;
                                     move || format!("{:.2}%", snapshot.get().viewer.hud.packet_loss_pct)
                                 },
-                                ui::TEXT_DIM,
+                                ui::MUTE,
                             )),
                     )
                     .child(
@@ -2044,7 +2073,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     let snapshot = snapshot;
                                     move || snapshot.get().viewer.hud.codec.clone()
                                 },
-                                ui::TEXT,
+                                ui::INK,
                             ))
                             .child(hud_stat(
                                 "INPUT",
@@ -2052,7 +2081,7 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     let snapshot = snapshot;
                                     move || snapshot.get().viewer.hud.input_mode.as_str().to_string()
                                 },
-                                ui::TEXT,
+                                ui::INK,
                             ))
                             .child(
                                 view()
@@ -2061,38 +2090,38 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                     .gap_1()
                                     .px_2()
                                     .py_1()
-                                    .rounded_md()
+                                    .rounded(px(ui::R_CTL))
                                     .border_1()
                                     .bg(move || {
                                         if snapshot.get().viewer.viewport.zero_copy_imported {
-                                            rgb(ui::EMERALD_SOFT)
+                                            rgb(ui::GOOD_SOFT)
                                         } else {
-                                            rgb(ui::CARD_HI)
+                                            rgb(ui::CTL)
                                         }
                                     })
                                     .border_color(move || {
                                         if snapshot.get().viewer.viewport.zero_copy_imported {
-                                            rgb(ui::EMERALD)
+                                            rgb(ui::GOOD)
                                         } else {
-                                            rgb(ui::BORDER)
+                                            rgba(ui::EDGE_RGBA)
                                         }
                                     })
                                     .child(
                                         text(move || {
                                             if snapshot.get().viewer.viewport.zero_copy_imported {
-                                                "HW ZERO-COPY · D3D11".to_string()
+                                                "HW zero-copy · D3D11".to_string()
                                             } else {
-                                                "HW ZERO-COPY · PENDING".to_string()
+                                                "HW zero-copy · pending".to_string()
                                             }
                                         })
-                                        .text_xs()
+                                        .text_size(px(10.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .font_family(ui::MONO)
                                         .text_color(move || {
                                             if snapshot.get().viewer.viewport.zero_copy_imported {
-                                                rgb(ui::EMERALD)
+                                                rgb(ui::GOOD)
                                             } else {
-                                                rgb(ui::MUTED)
+                                                rgb(ui::MUTE)
                                             }
                                         }),
                                     ),
@@ -2104,15 +2133,15 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
             text(move || {
                 let state = snapshot.get();
                 if state.viewer.pointer_capture {
-                    "Mouse capture is ON: pointer inside the viewport controls the remote host; use the sidebar for local controls."
+                    "Mouse capture is on: pointer inside the viewport controls the remote host; use the sidebar for local controls."
                         .to_string()
                 } else {
-                    "Click 'Mouse Capture' (or Ctrl+Alt+1..9) to control the remote desktop; EVKey/IMM32 typing is captured while connected."
+                    "Click 'Mouse Capture' (or Ctrl+Alt+1–9) to control the remote desktop; EVKey/IMM32 typing is captured while connected."
                         .to_string()
                 }
             })
-            .text_color(rgb(ui::MUTED))
-            .text_xs(),
+            .text_color(rgb(ui::MUTE))
+            .text_size(px(10.5)),
         )
 }
 
