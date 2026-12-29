@@ -19,7 +19,8 @@ use rustmote_media::{
     FrameReassembler, PushOutcome, ReassemblerConfig, VideoPacketizer, nal_unit_type, split_annex_b,
 };
 use rustmote_proto::{
-    ControlMsg, CursorPosPayload, Datagram, DatagramKind, HostCapabilities, OsKind, PROTO_VERSION,
+    ControlMsg, CursorPosPayload, Datagram, DatagramKind, HostCapabilities, Orientation, OsKind,
+    PositionHint, PROTO_VERSION,
 };
 use rustmote_transport::{
     ALPN_PAIR, ALPN_SESSION, AcceptedSession, AclStore, PairApprovalRequest, PairModeKind,
@@ -163,6 +164,8 @@ pub struct Shared {
     /// keyed by session id and applied by the host session before the next IDR.
     pending_csd: Mutex<Option<(u64, EncodedFrame)>>,
     host_display: Mutex<Option<HostDisplay>>,
+    /// Direct socket hints learned from a QR pairing ticket (USB RNDIS first).
+    viewer_hints: Mutex<Option<(EndpointId, Vec<SocketAddr>)>>,
     pub approvals: Mutex<HashMap<u64, oneshot::Sender<Option<PeerPermissions>>>>,
     next_request_id: AtomicU64,
     next_session_id: AtomicU64,
@@ -179,6 +182,7 @@ impl Shared {
             outgoing: Mutex::new(None),
             pending_csd: Mutex::new(None),
             host_display: Mutex::new(None),
+            viewer_hints: Mutex::new(None),
             approvals: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(0),
             next_session_id: AtomicU64::new(0),
@@ -189,6 +193,21 @@ impl Shared {
 
     pub fn push(&self, event: Event) {
         self.events.push(&event);
+    }
+
+    pub fn set_viewer_hints(&self, peer: EndpointId, addrs: Vec<SocketAddr>) {
+        let mut guard = self.viewer_hints.lock().unwrap_or_else(|p| p.into_inner());
+        *guard = (!addrs.is_empty()).then_some((peer, addrs));
+    }
+
+    pub fn viewer_hints(&self, peer: &EndpointId) -> Vec<SocketAddr> {
+        self.viewer_hints
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .filter(|(id, _)| id == peer)
+            .map(|(_, addrs)| addrs.clone())
+            .unwrap_or_default()
     }
 
     pub fn send_control(&self, msg: ControlMsg) -> bool {
@@ -756,6 +775,15 @@ impl AppBridge {
         let addr = payload
             .to_endpoint_addr()
             .map_err(|e| format!("invalid QR address: {e}"))?;
+        let hints: Vec<SocketAddr> = addr
+            .addrs
+            .iter()
+            .filter_map(|entry| match entry {
+                TransportAddr::Ip(addr) => Some(*addr),
+                _ => None,
+            })
+            .collect();
+        self.shared.set_viewer_hints(host_id, hints);
         let endpoint = self.ensure_endpoint()?;
         let device_name = self.resolve_device_name(device_name);
         self.shared.push(Event::State {
@@ -939,6 +967,39 @@ impl AppBridge {
         })
     }
 
+    /// Request (or renegotiate) the host's virtual display for Extended Display.
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_virtual_display_request(
+        &self,
+        width: u16,
+        height: u16,
+        refresh_mhz: u32,
+        dpi_scale: f32,
+        orientation: u8,
+        position_hint: Option<PositionHint>,
+    ) -> bool {
+        let orientation = match orientation {
+            0 => Orientation::Landscape,
+            1 => Orientation::Portrait,
+            2 => Orientation::LandscapeFlipped,
+            _ => Orientation::PortraitFlipped,
+        };
+        self.shared
+            .send_control(ControlMsg::VirtualDisplayRequest {
+                width,
+                height,
+                refresh_mhz,
+                dpi_scale,
+                orientation,
+                position_hint,
+            })
+    }
+
+    /// Graceful ExtendStop: the host removes the virtual display immediately.
+    pub fn send_virtual_display_stop(&self) -> bool {
+        self.shared.send_control(ControlMsg::VirtualDisplayStop)
+    }
+
     pub fn send_pli(&self, monitor_id: u8, last_good_frame_id: u32) -> bool {
         self.shared.send_control(ControlMsg::PliRequest {
             monitor_id,
@@ -1019,22 +1080,23 @@ async fn finish_pairing(
 
 fn lan_addrs(endpoint: &RustmoteEndpoint) -> Vec<SocketAddr> {
     let local_ip = detect_local_ipv4();
-    endpoint
-        .endpoint()
-        .bound_sockets()
-        .into_iter()
-        .filter_map(|addr| match addr {
-            SocketAddr::V4(v4) => {
-                let ip = if v4.ip().is_unspecified() {
-                    local_ip?
-                } else {
-                    *v4.ip()
-                };
-                Some(SocketAddr::new(IpAddr::V4(ip), v4.port()))
-            }
-            SocketAddr::V6(_) => None,
-        })
-        .collect()
+    let mut out = Vec::new();
+    for addr in endpoint.endpoint().bound_sockets() {
+        if let SocketAddr::V4(v4) = addr {
+            let ip = if v4.ip().is_unspecified() {
+                local_ip
+            } else {
+                Some(*v4.ip())
+            };
+            out.extend(rustmote_transport::discovery::local_direct_candidates(
+                v4.port(),
+                ip,
+            ));
+        }
+    }
+    rustmote_transport::discovery::prioritize_direct_addrs(&mut out);
+    out.dedup();
+    out
 }
 
 fn detect_local_ipv4() -> Option<Ipv4Addr> {
@@ -1064,7 +1126,9 @@ fn required_permission(msg: &ControlMsg) -> Option<PeerPermissions> {
         | ControlMsg::BitrateHint { .. } => Some(PeerPermissions::VIEW_SCREEN),
         ControlMsg::InputBatch { .. } => Some(PeerPermissions::CONTROL_INPUT),
         ControlMsg::ClipboardText { .. } => Some(PeerPermissions::CLIPBOARD),
-        ControlMsg::VirtualDisplayRequest { .. } => Some(PeerPermissions::EXTENDED_DISPLAY),
+        ControlMsg::VirtualDisplayRequest { .. } | ControlMsg::VirtualDisplayStop => {
+            Some(PeerPermissions::EXTENDED_DISPLAY)
+        }
         _ => None,
     }
 }
@@ -1315,6 +1379,22 @@ fn handle_viewer_control(shared: &Shared, msg: ControlMsg) -> Option<ControlMsg>
             shared.push(Event::Clipboard { seq, text: utf8 });
             None
         }
+        ControlMsg::VirtualDisplayAck {
+            monitor_id,
+            actual_width,
+            actual_height,
+            actual_refresh_mhz,
+            error,
+        } => {
+            shared.push(Event::VirtualDisplayAck {
+                monitor_id,
+                actual_width,
+                actual_height,
+                actual_refresh_mhz,
+                error,
+            });
+            None
+        }
         _ => None,
     }
 }
@@ -1392,9 +1472,13 @@ async fn run_viewer_session(
         });
     };
 
+    let mut addrs = BTreeSet::new();
+    for hint in shared.viewer_hints(&peer_id) {
+        addrs.insert(TransportAddr::Ip(hint));
+    }
     let addr = EndpointAddr {
         id: peer_id,
-        addrs: BTreeSet::new(),
+        addrs,
     };
     let conn = match timeout(
         SESSION_DIAL_TIMEOUT,
@@ -1429,11 +1513,12 @@ async fn run_viewer_session(
         fail(&shared, format!("send hello: {err}"));
         return;
     }
-    let peer_name = match timeout(HANDSHAKE_READ_TIMEOUT, io.recv_control()).await {
+    let (peer_name, host_caps) = match timeout(HANDSHAKE_READ_TIMEOUT, io.recv_control()).await {
         Ok(Ok(ControlMsg::Hello {
             device_name: host_name,
+            capabilities,
             ..
-        })) => host_name,
+        })) => (host_name, capabilities),
         Ok(Ok(_)) => {
             fail(&shared, "host did not send Hello".to_string());
             return;
@@ -1460,6 +1545,9 @@ async fn run_viewer_session(
         frame_tx: None,
         close_tx,
         conn: Some(conn_tx.clone()),
+    });
+    shared.push(Event::HostCapabilities {
+        bits: host_caps.bits(),
     });
     shared.push(Event::Session {
         kind: SESSION_CONNECTED,
@@ -2009,6 +2097,97 @@ mod tests {
         assert_eq!(cached.data, csd);
         assert_eq!(cached.flags, 2);
         assert!(bridge.shared().take_pending_csd(42).is_none());
+    }
+
+    #[test]
+    fn virtual_display_request_stop_framing_and_viewer_ack_hints() {
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let bridge = AppBridge::new("SM-G977N".into(), store).unwrap();
+        let peer = SecretKey::generate().public();
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let (close_tx, _close_rx) = watch::channel(false);
+        bridge.shared().set_outgoing(Outgoing {
+            id: 99,
+            peer_id: Some(peer),
+            control_tx,
+            frame_tx: None,
+            close_tx,
+            conn: None,
+        });
+        assert!(bridge.send_virtual_display_request(2400, 1080, 60_000, 2.0, 0, None));
+        match control_rx.try_recv().unwrap() {
+            ControlMsg::VirtualDisplayRequest {
+                width,
+                height,
+                refresh_mhz,
+                dpi_scale,
+                orientation,
+                position_hint,
+            } => {
+                assert_eq!((width, height, refresh_mhz), (2400, 1080, 60_000));
+                assert_eq!(dpi_scale, 2.0);
+                assert_eq!(orientation, rustmote_proto::Orientation::Landscape);
+                assert_eq!(position_hint, None);
+            }
+            other => panic!("unexpected message {other:?}"),
+        }
+        assert!(bridge.send_virtual_display_request(
+            1080,
+            2400,
+            90_000,
+            1.5,
+            1,
+            Some(PositionHint { x: -1, y: 0 }),
+        ));
+        match control_rx.try_recv().unwrap() {
+            ControlMsg::VirtualDisplayRequest {
+                orientation,
+                position_hint,
+                ..
+            } => {
+                assert_eq!(orientation, rustmote_proto::Orientation::Portrait);
+                assert_eq!(position_hint, Some(PositionHint { x: -1, y: 0 }));
+            }
+            other => panic!("unexpected message {other:?}"),
+        }
+        assert!(bridge.send_virtual_display_stop());
+        assert!(matches!(
+            control_rx.try_recv().unwrap(),
+            ControlMsg::VirtualDisplayStop
+        ));
+
+        let (shared, peer) = test_shared_with_peer(PeerPermissions::ALL);
+        handle_viewer_control(
+            &shared,
+            ControlMsg::VirtualDisplayAck {
+                monitor_id: 3,
+                actual_width: 2400,
+                actual_height: 1080,
+                actual_refresh_mhz: 60_000,
+                error: None,
+            },
+        );
+        handle_viewer_control(
+            &shared,
+            ControlMsg::VirtualDisplayAck {
+                monitor_id: 0,
+                actual_width: 0,
+                actual_height: 0,
+                actual_refresh_mhz: 0,
+                error: Some("PERM_EXTENDED_DISPLAY not granted".into()),
+            },
+        );
+        let events = drain_events(&shared);
+        assert!(contains_kind(&events, crate::events::EV_VIRTUAL_DISPLAY_ACK));
+
+        let rndis = "192.168.42.2:4242".parse().unwrap();
+        let lan = "192.168.1.20:4242".parse().unwrap();
+        shared.set_viewer_hints(peer, vec![rndis, lan]);
+        assert_eq!(shared.viewer_hints(&peer), vec![rndis, lan]);
+        assert!(shared
+            .viewer_hints(&SecretKey::generate().public())
+            .is_empty());
+        assert!(!shared.send_control(ControlMsg::VirtualDisplayStop));
     }
 
     #[test]

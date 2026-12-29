@@ -1,0 +1,610 @@
+package dev.rustmote.ui
+
+import android.app.Activity
+import android.app.AlertDialog
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowInsets
+import android.view.WindowInsetsController
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.TextView
+import dev.rustmote.bridge.BridgeEvent
+import dev.rustmote.bridge.BridgeState
+import dev.rustmote.bridge.PointerButton
+import dev.rustmote.bridge.RustmoteBridge
+import dev.rustmote.bridge.SessionKind
+import dev.rustmote.bridge.TouchPhase
+import dev.rustmote.media.DecoderConfig
+import dev.rustmote.media.RemoteViewportSurface
+import kotlin.math.abs
+import kotlin.math.hypot
+import kotlin.math.roundToInt
+
+/**
+ * Extended Secondary Display mode (Phase 7): borderless sticky-immersive
+ * SurfaceView reusing the Phase 5 [RemoteViewportSurface], a floating
+ * auto-hide pill toolbar (Direct Touch / Stylus / Trackpad / Display-Only,
+ * resolution preset, rotation lock, disconnect) and 300 ms debounced
+ * portrait↔landscape renegotiation with the Windows host.
+ */
+class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
+    companion object {
+        const val EXTRA_HOST_ENDPOINT_ID = "host_endpoint_id"
+        private const val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+        private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+        private const val TOOLBAR_AUTO_HIDE_MS = 3000L
+    }
+
+    private lateinit var hostEndpointId: String
+    private val machine = ExtendedDisplayMachine()
+    private val pillAutoHide = PillAutoHide(TOOLBAR_AUTO_HIDE_MS)
+    private val handler = Handler(Looper.getMainLooper())
+
+    private lateinit var root: FrameLayout
+    private lateinit var viewport: RemoteViewportSurface
+    private lateinit var cursorOverlay: CursorOverlayView
+    private lateinit var statusText: TextView
+    private lateinit var pillButton: Button
+    private lateinit var toolbar: LinearLayout
+    private lateinit var inputModeButton: Button
+    private lateinit var presetButton: Button
+    private lateinit var rotateButton: Button
+    private lateinit var disconnectButton: Button
+
+    private var streamMonitorId = 0
+    private val pendingFlush = Runnable { flushDebouncedRequest() }
+    private val autoHideTick = object : Runnable {
+        override fun run() {
+            val visible = pillAutoHide.tick(SystemClock.uptimeMillis())
+            applyToolbarVisibility(visible)
+            if (visible) handler.postDelayed(this, 100L)
+        }
+    }
+
+    // Touch state for direct / stylus / trackpad modes.
+    private var downX = 0f
+    private var downY = 0f
+    private var lastX = 0f
+    private var lastY = 0f
+    private var downTime = 0L
+    private var directDown = false
+    private var twoFinger = false
+    private var twoStartDistance = 0f
+    private var twoLastAvgX = 0f
+    private var twoLastAvgY = 0f
+    private val trackpad = ViewerTouchMapper.TrackpadCursor()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        hostEndpointId = intent?.getStringExtra(EXTRA_HOST_ENDPOINT_ID).orEmpty()
+        if (hostEndpointId.isEmpty()) {
+            finish()
+            return
+        }
+        if (!RustmoteBridge.ensureInit(this)) {
+            finish()
+            return
+        }
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                WindowManager.LayoutParams.FLAG_FULLSCREEN,
+        )
+        hideSystemBars()
+        buildUi()
+        machine.onMetrics(metricsWidth(), metricsHeight(), metricsRefreshMhz(), metricsDensityDpi())
+        machine.beginConnect()
+        RustmoteBridge.addListener(this)
+        RustmoteBridge.videoConfigConsumer = { config ->
+            viewport.onVideoConfig(config.width, config.height, config.streamGen)
+            runOnUiThread {
+                if (config.width > 0) {
+                    showStatus("Stream gen ${config.streamGen} · ${config.width}x${config.height}")
+                }
+            }
+        }
+        RustmoteBridge.videoConsumer = { packet ->
+            viewport.submitAccessUnit(
+                packet.bytes,
+                packet.captureTsUs,
+                DecoderConfig.mediaCodecFlags(packet.flags),
+                packet.streamGen,
+            )
+        }
+        showStatus("Connecting to PC host…")
+        RustmoteBridge.connect(hostEndpointId)
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) hideSystemBars()
+    }
+
+    private fun hideSystemBars() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.setDecorFitsSystemWindows(false)
+            val controller = window.insetsController ?: return
+            controller.hide(WindowInsets.Type.systemBars())
+            controller.systemBarsBehavior =
+                WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        } else {
+            @Suppress("DEPRECATION")
+            window.decorView.systemUiVisibility = (
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                )
+        }
+    }
+
+    private fun buildUi() {
+        viewport = RemoteViewportSurface(this).apply {
+            onRequestKeyframe = {
+                val monitor = if (streamMonitorId != 0) streamMonitorId else machine.monitorId
+                if (monitor != 0) RustmoteBridge.sendPli(monitor, 0)
+            }
+            setOnTouchListener { _, event -> handleTouch(event) }
+        }
+        cursorOverlay = CursorOverlayView(this)
+        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root.addView(viewport, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(cursorOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
+
+        statusText = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            textSize = 12f
+            maxLines = 2
+            setPadding(20, 16, 20, 16)
+            setBackgroundColor(0x66000000)
+        }
+        root.addView(statusText, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
+
+        inputModeButton = toolButton {
+            machine.cycleInputMode()
+            refreshToolbarLabels()
+        }
+        presetButton = toolButton {
+            machine.cyclePreset()?.let { sendSpec(it) }
+            refreshToolbarLabels()
+        }
+        rotateButton = toolButton {
+            machine.toggleRotationLocked()
+            refreshToolbarLabels()
+        }
+        disconnectButton = toolButton {
+            gracefulDisconnect()
+            finish()
+        }
+        toolbar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0xCC101418.toInt())
+            setPadding(dp(8), dp(4), dp(56), dp(4))
+            visibility = View.GONE
+            addView(inputModeButton)
+            addView(presetButton)
+            addView(rotateButton)
+            addView(disconnectButton)
+        }
+        root.addView(toolbar, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END))
+
+        pillButton = Button(this).apply {
+            text = "☰"
+            textSize = 16f
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(18, 8, 18, 8)
+            setOnClickListener { toggleToolbar() }
+        }
+        root.addView(pillButton, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END))
+
+        // Edge-swipe hot zone: tap the left edge to reveal the floating pill/toolbar.
+        val edge = View(this).apply {
+            setOnClickListener { revealToolbar(showTools = true) }
+        }
+        root.addView(
+            edge,
+            FrameLayout.LayoutParams(dp(24), MATCH, Gravity.START or Gravity.CENTER_VERTICAL),
+        )
+
+        setContentView(root)
+        refreshToolbarLabels()
+        revealToolbar(showTools = false)
+    }
+
+    private fun toolButton(onClick: () -> Unit): Button = Button(this).apply {
+        textSize = 12f
+        isAllCaps = false
+        minWidth = 0
+        minimumWidth = 0
+        setPadding(18, 6, 18, 6)
+        setOnClickListener { onClick() }
+    }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+
+    private fun metricsWidth(): Int {
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        return dm.widthPixels
+    }
+
+    private fun metricsHeight(): Int {
+        val dm = DisplayMetrics()
+        @Suppress("DEPRECATION")
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        return dm.heightPixels
+    }
+
+    private fun metricsRefreshMhz(): Int {
+        @Suppress("DEPRECATION")
+        val hz = windowManager.defaultDisplay.refreshRate
+        return (hz * 1000f).roundToInt().coerceIn(30_000, 240_000)
+    }
+
+    private fun metricsDensityDpi(): Int = resources.displayMetrics.densityDpi
+
+    private fun refreshToolbarLabels() {
+        inputModeButton.text = machine.inputMode.label
+        val preset = machine.presets.getOrNull(machine.presetIndex)
+        presetButton.text = if (preset != null) {
+            "${preset.label} ${if (ExtendedDisplayPresets.isPortrait(machine.orientation)) preset.height else preset.width}x${if (ExtendedDisplayPresets.isPortrait(machine.orientation)) preset.width else preset.height}"
+        } else {
+            "Preset"
+        }
+        rotateButton.text = if (machine.rotationLocked) "Rotate: Locked" else "Rotate: Auto"
+        disconnectButton.text = "Disconnect"
+    }
+
+    private fun revealToolbar(showTools: Boolean) {
+        pillAutoHide.show(SystemClock.uptimeMillis())
+        if (showTools) toolbar.visibility = View.VISIBLE
+        applyToolbarVisibility(true)
+        handler.removeCallbacks(autoHideTick)
+        handler.postDelayed(autoHideTick, 100L)
+    }
+
+    private fun toggleToolbar() {
+        if (toolbar.visibility == View.VISIBLE) {
+            toolbar.visibility = View.GONE
+            pillAutoHide.touch(SystemClock.uptimeMillis())
+        } else {
+            revealToolbar(showTools = true)
+        }
+    }
+
+    private fun applyToolbarVisibility(visible: Boolean) {
+        pillButton.visibility = if (visible) View.VISIBLE else View.GONE
+        toolbar.visibility = if (visible && toolbar.visibility == View.VISIBLE) View.VISIBLE else View.GONE
+        if (!visible) toolbar.visibility = View.GONE
+    }
+
+    private fun showStatus(message: String) {
+        statusText.text = message
+    }
+
+    private fun sendSpec(spec: VirtualDisplayRequestSpec) {
+        val sent = RustmoteBridge.sendVirtualDisplayRequest(
+            spec.width,
+            spec.height,
+            spec.refreshMhz,
+            spec.dpiScale,
+            spec.orientation,
+        )
+        if (sent) {
+            showStatus(
+                "Requesting ${spec.width}x${spec.height} @ ${spec.refreshMhz / 1000} Hz " +
+                    "(${spec.dpiScale}x DPI)",
+            )
+        } else {
+            showStatus("Request failed: no active session")
+        }
+        refreshToolbarLabels()
+    }
+
+    private fun scheduleDebouncedFlush() {
+        handler.removeCallbacks(pendingFlush)
+        val deadline = machine.pendingDeadline() ?: return
+        val delay = (deadline - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+        handler.postDelayed(pendingFlush, delay)
+    }
+
+    private fun flushDebouncedRequest() {
+        val spec = machine.flushRequest(SystemClock.uptimeMillis()) ?: return
+        sendSpec(spec)
+    }
+
+    private fun showGuidedSetupDialog() {
+        if (isFinishing) return
+        AlertDialog.Builder(this)
+            .setTitle("Extended Display driver missing")
+            .setMessage(
+                "The Windows host does not advertise Extended Display " +
+                    "(optional SudoVDA virtual display driver is not installed).\n\n" +
+                    "On the PC: open Rustmote → Host mode → Install SudoVDA…, run the " +
+                    "installer once (Windows asks for Admin/UAC), then reconnect from the phone.\n\n" +
+                    "Normal remote desktop still works without it.",
+            )
+            .setPositiveButton("OK") { dialog, _ -> dialog.dismiss() }
+            .setNegativeButton("Disconnect") { _, _ -> gracefulDisconnect(); finish() }
+            .show()
+    }
+
+    override fun onBridgeEvent(event: BridgeEvent) {
+        runOnUiThread { handleEvent(event) }
+    }
+
+    private fun handleEvent(event: BridgeEvent) {
+        if (isFinishing) return
+        when (event) {
+            is BridgeEvent.HostCapabilities -> {
+                if (!machine.onHostCaps(event.bits)) {
+                    showStatus("PC host has no Extended Display driver")
+                    showGuidedSetupDialog()
+                } else {
+                    showStatus("Host supports Extended Display; negotiating mode…")
+                    sendSpec(machine.currentSpec())
+                }
+            }
+            is BridgeEvent.VirtualDisplayAck -> {
+                machine.onAck(
+                    event.monitorId,
+                    event.actualWidth,
+                    event.actualHeight,
+                    event.actualRefreshMhz,
+                    event.error,
+                )
+                if (event.error != null) {
+                    showStatus("Virtual display rejected: ${event.error}")
+                } else {
+                    showStatus(
+                        "Virtual display ready: ${event.actualWidth}x${event.actualHeight} " +
+                            "@ ${event.actualRefreshMhz / 1000} Hz",
+                    )
+                }
+                refreshToolbarLabels()
+            }
+            is BridgeEvent.Topology -> {
+                val preferred = if (machine.monitorId != 0) {
+                    event.monitors.firstOrNull { it.monitorId == machine.monitorId }
+                } else {
+                    null
+                }
+                val virtual = preferred?.takeIf { it.isVirtual }
+                    ?: event.monitors.firstOrNull { it.isVirtual }
+                    ?: preferred
+                if (virtual != null) {
+                    streamMonitorId = virtual.monitorId
+                    val fps = ((machine.currentSpec().refreshMhz / 1000).coerceIn(30, 120))
+                    RustmoteBridge.sendSelectMonitor(
+                        virtual.monitorId,
+                        virtual.width,
+                        virtual.height,
+                        fps,
+                    )
+                    showStatus(
+                        "Extended monitor ${virtual.monitorId}: ${virtual.width}x${virtual.height}",
+                    )
+                } else if (event.monitors.isNotEmpty()) {
+                    val first = event.monitors.first()
+                    streamMonitorId = first.monitorId
+                    RustmoteBridge.sendSelectMonitor(first.monitorId, first.width, first.height, 60)
+                }
+            }
+            is BridgeEvent.Session -> {
+                if (event.kind == SessionKind.CONNECTED) {
+                    // HostCapabilities arrives right after the handshake.
+                } else {
+                    streamMonitorId = 0
+                    machine.onDisconnected()
+                    showStatus("Disconnected from PC host")
+                    cursorOverlay.hideCursor()
+                }
+            }
+            is BridgeEvent.State -> {
+                when (event.state) {
+                    BridgeState.CONNECTING -> showStatus("Connecting…")
+                    BridgeState.CONNECTED -> showStatus("Connected; waiting for host capabilities…")
+                    BridgeState.DISCONNECTED -> showStatus("Disconnected")
+                    BridgeState.ERROR -> showStatus("Error: ${event.detail}")
+                    else -> Unit
+                }
+            }
+            is BridgeEvent.CursorPos -> cursorOverlay.update(event.xNorm, event.yNorm)
+            is BridgeEvent.VideoConfig -> {
+                if (event.width > 0) {
+                    showStatus("Streaming ${event.width}x${event.height} · gen ${event.streamGen}")
+                }
+            }
+            is BridgeEvent.Error -> showStatus("Error: ${event.detail}")
+            else -> Unit
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val width = metricsWidth()
+        val height = metricsHeight()
+        val orientation = when (newConfig.orientation) {
+            android.content.res.Configuration.ORIENTATION_PORTRAIT ->
+                ExtendedDisplayPresets.ORIENTATION_PORTRAIT
+            android.content.res.Configuration.ORIENTATION_LANDSCAPE ->
+                ExtendedDisplayPresets.ORIENTATION_LANDSCAPE
+            else -> ExtendedDisplayPresets.orientationFor(width, height)
+        }
+        machine.onMetrics(width, height, metricsRefreshMhz(), metricsDensityDpi())
+        if (machine.onOrientation(width, height, orientation, SystemClock.uptimeMillis())) {
+            showStatus("Rotating virtual display…")
+            scheduleDebouncedFlush()
+        }
+        refreshToolbarLabels()
+    }
+
+    private fun gracefulDisconnect() {
+        handler.removeCallbacks(pendingFlush)
+        handler.removeCallbacks(autoHideTick)
+        RustmoteBridge.sendVirtualDisplayStop()
+        RustmoteBridge.disconnect()
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacksAndMessages(null)
+        RustmoteBridge.removeListener(this)
+        if (::viewport.isInitialized) {
+            RustmoteBridge.videoConsumer = null
+            RustmoteBridge.videoConfigConsumer = null
+            gracefulDisconnect()
+            viewport.releaseDecoder()
+        }
+        super.onDestroy()
+    }
+
+    private fun sendTouch(id: Int, phase: Int, u: Float, v: Float) {
+        val monitor = if (streamMonitorId != 0) streamMonitorId else machine.monitorId
+        if (monitor == 0) return
+        RustmoteBridge.sendInput {
+            it.touch(id, phase, monitor, u, v)
+        }
+    }
+
+    private fun handleTouch(event: MotionEvent): Boolean {
+        val mode = machine.inputMode
+        val width = viewport.width.coerceAtLeast(1)
+        val height = viewport.height.coerceAtLeast(1)
+        if (mode == ExtendedInputMode.DISPLAY_ONLY) return false
+        if (mode == ExtendedInputMode.STYLUS) {
+            val (u, v) = ViewerTouchMapper.normalize(event.x, event.y, width, height)
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pillAutoHide.touch(SystemClock.uptimeMillis())
+                    sendTouch(event.getPointerId(0), TouchPhase.DOWN, u, v)
+                }
+                MotionEvent.ACTION_MOVE -> sendTouch(event.getPointerId(0), TouchPhase.MOVE, u, v)
+                MotionEvent.ACTION_UP -> sendTouch(event.getPointerId(0), TouchPhase.UP, u, v)
+                MotionEvent.ACTION_CANCEL -> sendTouch(event.getPointerId(0), TouchPhase.CANCEL, u, v)
+            }
+            return true
+        }
+        val monitor = if (streamMonitorId != 0) streamMonitorId else machine.monitorId
+        if (monitor == 0) return true
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = event.x
+                downY = event.y
+                lastX = event.x
+                lastY = event.y
+                downTime = SystemClock.uptimeMillis()
+                twoFinger = false
+                pillAutoHide.touch(SystemClock.uptimeMillis())
+                val (u, v) = ViewerTouchMapper.normalize(event.x, event.y, width, height)
+                if (mode == ExtendedInputMode.DIRECT) {
+                    RustmoteBridge.sendInput {
+                        it.pointerMove(monitor, u, v)
+                        it.pointerButton(PointerButton.LEFT, true)
+                    }
+                    directDown = true
+                } else {
+                    trackpad.set(u, v)
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                if (event.pointerCount >= 2) {
+                    if (directDown) {
+                        RustmoteBridge.sendInput { it.pointerButton(PointerButton.LEFT, false) }
+                        directDown = false
+                    }
+                    twoFinger = true
+                    twoLastAvgX = (event.getX(0) + event.getX(1)) / 2f
+                    twoLastAvgY = (event.getY(0) + event.getY(1)) / 2f
+                    twoStartDistance = hypot(
+                        event.getX(0) - event.getX(1),
+                        event.getY(0) - event.getY(1),
+                    )
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (twoFinger && event.pointerCount >= 2) {
+                    val avgX = (event.getX(0) + event.getX(1)) / 2f
+                    val avgY = (event.getY(0) + event.getY(1)) / 2f
+                    val dx = avgX - twoLastAvgX
+                    val dy = avgY - twoLastAvgY
+                    twoLastAvgX = avgX
+                    twoLastAvgY = avgY
+                    if (abs(dx) > 0.5f || abs(dy) > 0.5f) {
+                        RustmoteBridge.sendInput {
+                            it.scroll((dx * 0.05f).coerceIn(-4f, 4f), (dy * 0.05f).coerceIn(-4f, 4f))
+                        }
+                    }
+                } else if (!twoFinger) {
+                    val (u, v) = ViewerTouchMapper.normalize(event.x, event.y, width, height)
+                    if (mode == ExtendedInputMode.DIRECT) {
+                        RustmoteBridge.sendInput { it.pointerMove(monitor, u, v) }
+                    } else {
+                        val (tu, tv) = trackpad.moveBy(
+                            event.x - lastX,
+                            event.y - lastY,
+                            width,
+                            height,
+                        )
+                        RustmoteBridge.sendInput { it.pointerMove(monitor, tu, tv) }
+                    }
+                    lastX = event.x
+                    lastY = event.y
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (twoFinger && event.pointerCount <= 2) {
+                    twoFinger = false
+                    lastX = event.x
+                    lastY = event.y
+                }
+            }
+            MotionEvent.ACTION_UP -> {
+                if (twoFinger) {
+                    twoFinger = false
+                } else if (mode == ExtendedInputMode.DIRECT) {
+                    if (directDown) {
+                        val (u, v) = ViewerTouchMapper.normalize(event.x, event.y, width, height)
+                        RustmoteBridge.sendInput {
+                            it.pointerMove(monitor, u, v)
+                            it.pointerButton(PointerButton.LEFT, false)
+                        }
+                        directDown = false
+                    }
+                } else {
+                    val duration = SystemClock.uptimeMillis() - downTime
+                    if (ViewerTouchMapper.isTap(duration, event.x - downX, event.y - downY)) {
+                        RustmoteBridge.sendInput {
+                            it.pointerMove(monitor, trackpad.u, trackpad.v)
+                            it.pointerButton(PointerButton.LEFT, true)
+                            it.pointerButton(PointerButton.LEFT, false)
+                        }
+                    }
+                }
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                if (directDown) {
+                    RustmoteBridge.sendInput { it.pointerButton(PointerButton.LEFT, false) }
+                    directDown = false
+                }
+                twoFinger = false
+            }
+        }
+        return true
+    }
+}

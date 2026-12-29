@@ -20,6 +20,8 @@ object EventKind {
     const val VIDEO_CONFIG = 13
     const val ERROR = 15
     const val SESSION = 16
+    const val HOST_CAPABILITIES = 17
+    const val VIRTUAL_DISPLAY_ACK = 18
 }
 
 object BridgeState {
@@ -130,6 +132,14 @@ sealed class BridgeEvent {
     ) : BridgeEvent()
     data class Error(val code: Int, val detail: String) : BridgeEvent()
     data class Session(val kind: Int, val detail: String) : BridgeEvent()
+    data class HostCapabilities(val bits: Int) : BridgeEvent()
+    data class VirtualDisplayAck(
+        val monitorId: Int,
+        val actualWidth: Int,
+        val actualHeight: Int,
+        val actualRefreshMhz: Int,
+        val error: String?,
+    ) : BridgeEvent()
     data class Unknown(val kind: Int) : BridgeEvent()
 }
 
@@ -293,6 +303,16 @@ object BridgeProtocol {
                 BridgeEvent.Error(code, str())
             }
             EventKind.SESSION -> BridgeEvent.Session(u8(), str())
+            EventKind.HOST_CAPABILITIES -> BridgeEvent.HostCapabilities(u8())
+            EventKind.VIRTUAL_DISPLAY_ACK -> {
+                val monitorId = u8()
+                val width = buf.getShort(pos).toInt() and 0xFFFF
+                val height = buf.getShort(pos + 2).toInt() and 0xFFFF
+                val refresh = buf.getInt(pos + 4)
+                pos += 8
+                val error = str().ifEmpty { null }
+                BridgeEvent.VirtualDisplayAck(monitorId, width, height, refresh, error)
+            }
             else -> BridgeEvent.Unknown(kind)
         }
     }

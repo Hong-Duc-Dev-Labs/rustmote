@@ -129,6 +129,39 @@ object RustmoteBridge {
     fun sendPli(monitorId: Int, lastGoodFrameId: Int = 0): Boolean =
         call { RustmoteNative.nativeSendPli(monitorId, lastGoodFrameId) } == 0
 
+    /** Requests/updates the host virtual display (orientation 0..3 matches ControlMsg::Orientation). */
+    fun sendVirtualDisplayRequest(
+        width: Int,
+        height: Int,
+        refreshMhz: Int,
+        dpiScale: Float,
+        orientation: Int,
+    ): Boolean = call {
+        RustmoteNative.nativeSendVirtualDisplayRequest(
+            width,
+            height,
+            refreshMhz,
+            dpiScale,
+            orientation,
+            0,
+            0,
+        )
+    } == 0
+
+    /** Graceful ExtendStop: removes the virtual display before disconnecting. */
+    fun sendVirtualDisplayStop(): Boolean =
+        call { RustmoteNative.nativeSendVirtualDisplayStop() } == 0
+
+    /** Select a monitor with explicit capture size (virtual display uses requested dimensions). */
+    fun sendSelectMonitor(
+        monitorId: Int,
+        maxWidth: Int,
+        maxHeight: Int,
+        targetFps: Int,
+    ): Boolean = call {
+        RustmoteNative.nativeSendSelectMonitor(monitorId, maxWidth, maxHeight, targetFps)
+    } == 0
+
     fun reportDisplay(
         width: Int,
         height: Int,

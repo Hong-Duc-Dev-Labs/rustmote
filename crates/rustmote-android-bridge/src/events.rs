@@ -26,6 +26,8 @@ pub const EV_CLIPBOARD: u8 = 12;
 pub const EV_VIDEO_CONFIG: u8 = 13;
 pub const EV_ERROR: u8 = 15;
 pub const EV_SESSION: u8 = 16;
+pub const EV_HOST_CAPABILITIES: u8 = 17;
+pub const EV_VIRTUAL_DISPLAY_ACK: u8 = 18;
 
 /// `Event::State` lifecycle values.
 pub const STATE_IDLE: u8 = 0;
@@ -152,6 +154,18 @@ pub enum Event {
         kind: u8,
         detail: String,
     },
+    /// Host `HostCapabilities` bitflags advertised in `Hello`.
+    HostCapabilities {
+        bits: u8,
+    },
+    /// Response to `VirtualDisplayRequest`; `error` is `None` on success.
+    VirtualDisplayAck {
+        monitor_id: u8,
+        actual_width: u16,
+        actual_height: u16,
+        actual_refresh_mhz: u32,
+        error: Option<String>,
+    },
 }
 
 impl Event {
@@ -172,6 +186,8 @@ impl Event {
             Self::VideoConfig { .. } => EV_VIDEO_CONFIG,
             Self::Error { .. } => EV_ERROR,
             Self::Session { .. } => EV_SESSION,
+            Self::HostCapabilities { .. } => EV_HOST_CAPABILITIES,
+            Self::VirtualDisplayAck { .. } => EV_VIRTUAL_DISPLAY_ACK,
         }
     }
 
@@ -298,6 +314,22 @@ impl Event {
             Self::Session { kind, detail } => {
                 payload.push(*kind);
                 put_str(&mut payload, detail)?;
+            }
+            Self::HostCapabilities { bits } => {
+                payload.push(*bits);
+            }
+            Self::VirtualDisplayAck {
+                monitor_id,
+                actual_width,
+                actual_height,
+                actual_refresh_mhz,
+                error,
+            } => {
+                payload.push(*monitor_id);
+                put_u16(&mut payload, *actual_width);
+                put_u16(&mut payload, *actual_height);
+                payload.extend_from_slice(&actual_refresh_mhz.to_le_bytes());
+                put_str(&mut payload, error.as_deref().unwrap_or(""))?;
             }
         }
         let len = u16::try_from(payload.len()).map_err(|_| CodecError::StringTooLong)?;
@@ -671,6 +703,21 @@ mod tests {
             Event::Error {
                 code: 9,
                 detail: "boom".into(),
+            },
+            Event::HostCapabilities { bits: 0x1f },
+            Event::VirtualDisplayAck {
+                monitor_id: 2,
+                actual_width: 2400,
+                actual_height: 1080,
+                actual_refresh_mhz: 60_000,
+                error: None,
+            },
+            Event::VirtualDisplayAck {
+                monitor_id: 0,
+                actual_width: 0,
+                actual_height: 0,
+                actual_refresh_mhz: 0,
+                error: Some("PERM_EXTENDED_DISPLAY not granted".into()),
             },
         ];
         let mut buf = Vec::new();

@@ -436,6 +436,9 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
     let tray_controller = controller.clone();
     let tray_controller_off = controller.clone();
     let tray_controller_toggle = controller.clone();
+    let vdd_install_controller = controller.clone();
+    let vdd_remove_controller = controller.clone();
+    let vdd_side_controller = controller.clone();
     section_card()
         .child(section_title("Host mode"))
         .child(
@@ -509,6 +512,52 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
             })
             .text_color(rgb(0x64748b))
             .text_xs(),
+        )
+        .child(
+            text(move || {
+                let state = snapshot.get();
+                let active = if state.vdd_active > 0 {
+                    format!(" · {} active", state.vdd_active)
+                } else {
+                    String::new()
+                };
+                format!("Extended Display: {}{}", state.vdd_status, active)
+            })
+            .text_color(rgb(0x94a3b8))
+            .text_xs(),
+        )
+        .child(
+            view()
+                .flex_row()
+                .flex_wrap()
+                .gap_2()
+                .items_center()
+                .child(action_button("Install SudoVDA…", false, move || {
+                    vdd_install_controller.open_vdd_install_page();
+                }))
+                .child(action_button("Remove Virtual Displays", false, move || {
+                    vdd_remove_controller.remove_virtual_displays();
+                }))
+                .child(
+                    view()
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .bg(rgb(0x334155))
+                        .on_press(move || {
+                            vdd_side_controller.cycle_vdd_default_side();
+                        })
+                        .child(
+                            text(move || {
+                                format!(
+                                    "Extended side: {}",
+                                    snapshot.get().vdd_side
+                                )
+                            })
+                            .text_color(rgb(0xf8fafc))
+                            .text_xs(),
+                        ),
+                ),
         )
 }
 
@@ -1206,6 +1255,10 @@ mod tests {
             logs: Vec::new(),
             minimize_to_tray: false,
             input_mode_label: "",
+            vdd_status: String::new(),
+            vdd_ready: false,
+            vdd_side: "Right",
+            vdd_active: 0,
         };
         assert!(!snapshot_needs_refresh(
             &snapshot,

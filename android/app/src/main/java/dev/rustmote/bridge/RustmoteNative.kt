@@ -64,6 +64,16 @@ object RustmoteNative {
         targetFps: Int,
     ): Int
     @JvmStatic external fun nativeSendPli(monitorId: Int, lastGoodFrameId: Int): Int
+    @JvmStatic external fun nativeSendVirtualDisplayRequest(
+        width: Int,
+        height: Int,
+        refreshMhz: Int,
+        dpiScale: Float,
+        orientation: Int,
+        positionX: Int,
+        positionY: Int,
+    ): Int
+    @JvmStatic external fun nativeSendVirtualDisplayStop(): Int
     @JvmStatic external fun nativeReportDisplay(
         width: Int,
         height: Int,

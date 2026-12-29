@@ -361,6 +361,23 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         )
         content.addView(
             Button(this).apply {
+                text = "Extended Display (PC second screen)"
+                isAllCaps = false
+                setOnClickListener {
+                    val id = homeHostId?.text?.toString()?.trim().orEmpty()
+                    if (id.isEmpty()) {
+                        toast("Pair or enter the host Endpoint ID first")
+                    } else {
+                        val intent = Intent(this@MainActivity, ExtendedDisplayActivity::class.java)
+                        intent.putExtra(ExtendedDisplayActivity.EXTRA_HOST_ENDPOINT_ID, id)
+                        startActivity(intent)
+                    }
+                }
+            },
+            wideParams(),
+        )
+        content.addView(
+            Button(this).apply {
                 text = "Forget paired host on this phone"
                 isAllCaps = false
                 setOnClickListener {

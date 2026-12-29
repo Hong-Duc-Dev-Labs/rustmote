@@ -9,8 +9,9 @@
 //! decode/window threads; no blocking I/O touches the `nsh` engine thread.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,8 +19,9 @@ use iroh::endpoint::{Connection, VarInt};
 use iroh::protocol::Router;
 use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 use rustmote_core::{
-    DisplayTopology, FrameMeta, FrameRotation, InputEvent as CoreInputEvent, MonitorId,
-    PeerPermissions,
+    DisplayOrientation, DisplayPositionHint, DisplayTopology, FrameMeta, FrameRotation,
+    InputEvent as CoreInputEvent, MonitorId, PeerPermissions, VirtualDisplayBackend,
+    VirtualDisplayGovernor, VirtualDisplaySpec,
 };
 use rustmote_media::{DecodeConfig, FrameReassembler, ReassemblerConfig, WinH264Decoder};
 use rustmote_proto::{
@@ -32,8 +34,10 @@ use rustmote_transport::{
     TransportConfig, TransportError, load_or_create_device_secret, pair_with_pin, pair_with_qr,
 };
 use rustmote_win_host::{
-    ClipboardSync, DatagramSink, DpapiSecretStore, HostError, InputMode, PipelineConfig,
-    PipelineManager, StreamSelection, WinMonitorProvider, wire_monitor_id,
+    ClipboardSync, DatagramSink, DpapiSecretStore, HostError, InputMode, LayoutPreference,
+    LayoutStore, PipelineConfig, PipelineManager, StreamSelection, SudoVdaBackend,
+    VirtualDisplayManager, VirtualDisplaySide, WinMonitorProvider, default_data_dir,
+    wire_monitor_id,
 };
 use tokio::sync::{mpsc, oneshot};
 
@@ -155,6 +159,10 @@ pub struct AppSnapshot {
     pub logs: Vec<String>,
     pub minimize_to_tray: bool,
     pub input_mode_label: &'static str,
+    pub vdd_status: String,
+    pub vdd_ready: bool,
+    pub vdd_side: &'static str,
+    pub vdd_active: u32,
 }
 
 struct PendingApproval {
@@ -191,6 +199,9 @@ struct HostRuntime {
     server: Arc<SessionServer>,
     pipelines: Arc<PipelineManager>,
     provider: Arc<WinMonitorProvider>,
+    vdd: Arc<VirtualDisplayManager>,
+    governor: Arc<Mutex<VirtualDisplayGovernor>>,
+    layout: Arc<LayoutStore>,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -397,6 +408,11 @@ pub struct DesktopController {
     video_size: Arc<Mutex<(u32, u32)>>,
     input_seq: AtomicU64,
     monitor_windows: Mutex<BTreeMap<u8, MonitorStreamHandle>>,
+    data_dir: PathBuf,
+    layout: Arc<LayoutStore>,
+    vdd_status: Mutex<String>,
+    vdd_ready: AtomicBool,
+    vdd_default_side: AtomicU8,
 }
 
 // ---------------------------------------------------------------------------
@@ -448,6 +464,49 @@ pub fn take_monitor_window_context() -> Option<MonitorWindowContext> {
     })
 }
 
+fn core_orientation(orientation: rustmote_proto::Orientation) -> DisplayOrientation {
+    match orientation {
+        rustmote_proto::Orientation::Landscape => DisplayOrientation::Landscape,
+        rustmote_proto::Orientation::Portrait => DisplayOrientation::Portrait,
+        rustmote_proto::Orientation::LandscapeFlipped => DisplayOrientation::LandscapeFlipped,
+        rustmote_proto::Orientation::PortraitFlipped => DisplayOrientation::PortraitFlipped,
+    }
+}
+
+/// Wait until the freshly attached virtual monitor is enumerated by the
+/// topology provider (matching the SudoVDA adapter LUID), then return its
+/// stable `MonitorId`.
+async fn wait_for_virtual_monitor(
+    provider: &WinMonitorProvider,
+    adapter_luid: u64,
+    timeout: Duration,
+) -> Option<(MonitorId, rustmote_core::MonitorInfo)> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut fallback: Option<(MonitorId, rustmote_core::MonitorInfo)> = None;
+    loop {
+        if let Ok(topology) = provider.topology_now() {
+            for monitor in &topology.monitors {
+                if !monitor.is_virtual {
+                    continue;
+                }
+                let luid_matches = provider
+                    .binding(monitor.id)
+                    .is_some_and(|binding| binding.adapter_luid == adapter_luid);
+                if luid_matches {
+                    return Some((monitor.id, monitor.clone()));
+                }
+                if fallback.is_none() {
+                    fallback = Some((monitor.id, monitor.clone()));
+                }
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return fallback;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Controller
 // ---------------------------------------------------------------------------
@@ -468,6 +527,12 @@ impl DesktopController {
         let acl = AclStore::with_secret_store(store.clone(), ACL_SECRET_NAME)
             .map_err(|err| format!("load ACL: {err}"))?;
         let endpoint_id = secret.public().to_string();
+        let data_dir = default_data_dir().unwrap_or_else(|| std::env::temp_dir().join("Rustmote"));
+        let layout = Arc::new(LayoutStore::new(&data_dir));
+        let probe_backend = SudoVdaBackend::new(data_dir.clone());
+        let probe_status = rustmote_win_host::vdd::installer::detect_status(&probe_backend);
+        let vdd_status = rustmote_win_host::vdd::installer::status_badge(&probe_status);
+        let vdd_ready = probe_status.is_ready();
         let mut state = UiState {
             hosting: false,
             host_sessions: 0,
@@ -498,6 +563,11 @@ impl DesktopController {
             video_size: Arc::new(Mutex::new((0, 0))),
             input_seq: AtomicU64::new(0),
             monitor_windows: Mutex::new(BTreeMap::new()),
+            data_dir,
+            layout,
+            vdd_status: Mutex::new(vdd_status),
+            vdd_ready: AtomicBool::new(vdd_ready),
+            vdd_default_side: AtomicU8::new(0),
         }))
     }
 
@@ -567,6 +637,19 @@ impl DesktopController {
         } else {
             InputModeLabel::UnicodeIme.as_str()
         };
+        let vdd_active = self
+            .host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map_or(0, |host| host.vdd.active_count() as u32);
+        let vdd_status = self
+            .vdd_status
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let vdd_ready = self.vdd_ready.load(Ordering::Relaxed);
+        let vdd_side = self.vdd_default_side().as_str();
         AppSnapshot {
             endpoint_id: self.secret.public().to_string(),
             device_name: DEFAULT_DEVICE_NAME.to_string(),
@@ -580,6 +663,10 @@ impl DesktopController {
             logs: state.logs.clone(),
             minimize_to_tray: state.minimize_to_tray,
             input_mode_label,
+            vdd_status,
+            vdd_ready,
+            vdd_side,
+            vdd_active,
         }
     }
 
@@ -588,6 +675,71 @@ impl DesktopController {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .log(message);
+    }
+
+    #[must_use]
+    pub fn vdd_default_side(&self) -> VirtualDisplaySide {
+        match self.vdd_default_side.load(Ordering::Relaxed) {
+            1 => VirtualDisplaySide::Left,
+            2 => VirtualDisplaySide::Above,
+            3 => VirtualDisplaySide::Below,
+            _ => VirtualDisplaySide::Right,
+        }
+    }
+
+    pub fn cycle_vdd_default_side(&self) {
+        let next = self.vdd_default_side().next();
+        let code = match next {
+            VirtualDisplaySide::Right => 0,
+            VirtualDisplaySide::Left => 1,
+            VirtualDisplaySide::Above => 2,
+            VirtualDisplaySide::Below => 3,
+        };
+        self.vdd_default_side.store(code, Ordering::Relaxed);
+    }
+
+    fn refresh_vdd_status(&self, vdd: &VirtualDisplayManager) {
+        let status = vdd.driver_status();
+        *self.vdd_status.lock().unwrap_or_else(|p| p.into_inner()) =
+            rustmote_win_host::vdd::installer::status_badge(&status);
+        self.vdd_ready.store(status.is_ready(), Ordering::Relaxed);
+    }
+
+    /// Open the official SudoVDA releases page (never elevates or auto-installs).
+    pub fn open_vdd_install_page(&self) {
+        match rustmote_win_host::vdd::installer::open_install_page() {
+            Ok(()) => self.log("Opened SudoVDA releases page in browser"),
+            Err(err) => self.log(format!("Open SudoVDA install page failed: {err}")),
+        }
+    }
+
+    /// Emergency "Remove Virtual Displays" recovery: detach every managed
+    /// monitor and sweep any stale GUIDs recorded by a previous instance.
+    pub fn remove_virtual_displays(&self) {
+        let mut removed = 0usize;
+        let mut last_err = None;
+        if let Some(host) = self
+            .host
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            removed += host.vdd.detach_all();
+            self.refresh_vdd_status(&host.vdd);
+        }
+        let backend = SudoVdaBackend::new(self.data_dir.clone());
+        match backend.sweep_stale() {
+            Ok(count) => removed += count,
+            Err(err) => last_err = Some(err.to_string()),
+        }
+        match last_err {
+            Some(err) => self.log(format!(
+                "Remove virtual displays: detached {removed}, sweep error: {err}"
+            )),
+            None => self.log(format!(
+                "Remove virtual displays: detached {removed} virtual display(s)"
+            )),
+        }
     }
 
     fn prune_expired_approvals(&self) {
@@ -635,6 +787,14 @@ impl DesktopController {
             PipelineManager::new(provider.clone(), PipelineConfig::default())
                 .map_err(|err| format!("pipeline manager: {err}"))?,
         );
+        let backend = Arc::new(SudoVdaBackend::new(self.data_dir.clone()));
+        let vdd = Arc::new(VirtualDisplayManager::new(backend));
+        let vdd_driver = vdd.driver_status();
+        *self.vdd_status.lock().unwrap_or_else(|p| p.into_inner()) =
+            rustmote_win_host::vdd::installer::status_badge(&vdd_driver);
+        self.vdd_ready.store(vdd_driver.is_ready(), Ordering::Relaxed);
+        let governor = Arc::new(Mutex::new(VirtualDisplayGovernor::new()));
+        let layout = self.layout.clone();
         let (approval_tx, mut approval_rx) = mpsc::channel::<PairApprovalRequest>(8);
         let pairing = Arc::new(PairingHost::new(
             endpoint.id(),
@@ -642,10 +802,13 @@ impl DesktopController {
             self.acl.clone(),
             Some(approval_tx),
         ));
-        let capabilities = HostCapabilities::SCREEN_HOST
+        let mut capabilities = HostCapabilities::SCREEN_HOST
             .union(HostCapabilities::INPUT_HOST)
             .union(HostCapabilities::UNICODE_IME)
             .union(HostCapabilities::RAW_SCANCODE);
+        if vdd_driver.is_ready() {
+            capabilities.insert(HostCapabilities::VIRTUAL_DISPLAY);
+        }
         let (server, mut accepted_rx) = SessionServer::new(
             DEFAULT_DEVICE_NAME,
             OsKind::Windows,
@@ -668,8 +831,19 @@ impl DesktopController {
             server,
             pipelines,
             provider,
+            vdd,
+            governor,
+            layout,
             tasks: Mutex::new(Vec::new()),
         };
+        if vdd_driver.is_ready() {
+            self.log(format!(
+                "Extended Display backend ready: {}",
+                rustmote_win_host::vdd::installer::status_badge(&vdd_driver)
+            ));
+        } else {
+            self.log("Extended Display optional backend unavailable; standard remote desktop still works");
+        }
 
         // Approval requests → pending approval modal.
         let controller = self.clone();
@@ -749,6 +923,7 @@ impl DesktopController {
         {
             task.abort();
         }
+        host.vdd.shutdown();
         host.pipelines.shutdown();
         let router = host.router.clone();
         self.runtime.spawn(async move {
@@ -2620,6 +2795,7 @@ impl DesktopController {
 
     async fn run_host_session(&self, session: AcceptedSession) {
         let peer_name = session.peer.display_name.clone();
+        let peer_bytes = session.peer.endpoint_id;
         let initial_permissions = session.peer.permissions;
         let permission_guard = session.permission_guard();
         let connection_id = session.io.connection().stable_id();
@@ -2628,17 +2804,26 @@ impl DesktopController {
             .peer_id()
             .map(|id| id.to_string())
             .unwrap_or_else(|| "unknown".to_string());
-        let Ok(host_pipelines) = self
+        let Ok(host_runtime) = self
             .host
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .map(|host| (host.pipelines.clone(), host.provider.clone()))
+            .map(|host| {
+                (
+                    host.pipelines.clone(),
+                    host.provider.clone(),
+                    host.vdd.clone(),
+                    host.governor.clone(),
+                    host.layout.clone(),
+                )
+            })
             .ok_or(())
         else {
             return;
         };
-        let (pipelines, provider) = host_pipelines;
+        let (pipelines, provider, vdd, governor, layout_store) = host_runtime;
+        let mut owns_virtual_display = false;
         let initial_topology = match provider.topology_now() {
             Ok(topology) => topology,
             Err(err) => {
@@ -2758,6 +2943,136 @@ impl DesktopController {
                                         log::debug!("Host clipboard write: {err}");
                                     }
                                 }
+                                ControlMsg::VirtualDisplayRequest {
+                                    width,
+                                    height,
+                                    refresh_mhz,
+                                    dpi_scale,
+                                    orientation,
+                                    position_hint,
+                                } => {
+                                    let permissions = permission_guard
+                                        .current_permissions()
+                                        .unwrap_or(PeerPermissions::NONE);
+                                    let authorized = governor
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .authorize_request(peer_bytes, permissions, Instant::now());
+                                    if let Err(err) = authorized {
+                                        self.log(format!("Extended display denied for {peer_name}: {err}"));
+                                        let ack = ControlMsg::VirtualDisplayAck {
+                                            monitor_id: 0,
+                                            actual_width: 0,
+                                            actual_height: 0,
+                                            actual_refresh_mhz: 0,
+                                            error: Some(err.to_string()),
+                                        };
+                                        let _ = tx.send_control(&ack).await;
+                                        continue;
+                                    }
+                                    let mut spec = VirtualDisplaySpec::new(
+                                        u32::from(width),
+                                        u32::from(height),
+                                        refresh_mhz,
+                                        dpi_scale,
+                                    )
+                                    .clamped();
+                                    spec.orientation = core_orientation(orientation);
+                                    spec.position_hint = position_hint
+                                        .map(|hint| DisplayPositionHint { x: hint.x, y: hint.y });
+                                    spec.display_key = u64::from_le_bytes(
+                                        peer_bytes[..8].try_into().unwrap_or([0u8; 8]),
+                                    );
+                                    let side = layout_store.resolve_side(
+                                        &peer_bytes,
+                                        spec.position_hint,
+                                        self.vdd_default_side(),
+                                    );
+                                    match vdd.attach_or_update(peer_bytes, spec) {
+                                        Ok(handle) => {
+                                            owns_virtual_display = true;
+                                            layout_store.set(
+                                                peer_bytes,
+                                                LayoutPreference {
+                                                    side,
+                                                    dpi_scale: handle.spec.dpi_scale,
+                                                },
+                                            );
+                                            let monitor = wait_for_virtual_monitor(
+                                                &provider,
+                                                handle.adapter_luid,
+                                                Duration::from_millis(1500),
+                                            )
+                                            .await;
+                                            let (monitor_id, error) = match monitor {
+                                                Some((id, _)) => {
+                                                    if let Err(err) = rustmote_win_host::vdd::layout::position_virtual_display(
+                                                        handle.adapter_luid,
+                                                        handle.target_id,
+                                                        side,
+                                                    ) {
+                                                        self.log(format!("Virtual display layout: {err}"));
+                                                    }
+                                                    (wire_monitor_id(id), None)
+                                                }
+                                                None => (
+                                                    0,
+                                                    Some("virtual display attached but not yet visible".to_string()),
+                                                ),
+                                            };
+                                            let ack = ControlMsg::VirtualDisplayAck {
+                                                monitor_id,
+                                                actual_width: u16::try_from(handle.spec.width).unwrap_or(u16::MAX),
+                                                actual_height: u16::try_from(handle.spec.height).unwrap_or(u16::MAX),
+                                                actual_refresh_mhz: handle.spec.refresh_mhz,
+                                                error,
+                                            };
+                                            if tx.send_control(&ack).await.is_err() {
+                                                break;
+                                            }
+                                            if let Ok(topology_msg) = pipelines.control_topology() {
+                                                let _ = tx.send_control(&topology_msg).await;
+                                            }
+                                            self.log(format!(
+                                                "Extended display {:?} for {peer_name} ({}x{} @ {} mHz, side {})",
+                                                monitor_id,
+                                                handle.spec.width,
+                                                handle.spec.height,
+                                                handle.spec.refresh_mhz,
+                                                side.as_str()
+                                            ));
+                                        }
+                                        Err(err) => {
+                                            governor
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .release_peer(&peer_bytes);
+                                            self.log(format!("Extended display attach failed for {peer_name}: {err}"));
+                                            let ack = ControlMsg::VirtualDisplayAck {
+                                                monitor_id: 0,
+                                                actual_width: 0,
+                                                actual_height: 0,
+                                                actual_refresh_mhz: 0,
+                                                error: Some(err.to_string()),
+                                            };
+                                            let _ = tx.send_control(&ack).await;
+                                        }
+                                    }
+                                }
+                                ControlMsg::VirtualDisplayStop => {
+                                    let detached = vdd.detach(&peer_bytes);
+                                    governor
+                                        .lock()
+                                        .unwrap_or_else(|p| p.into_inner())
+                                        .release_peer(&peer_bytes);
+                                    owns_virtual_display = false;
+                                    if detached {
+                                        self.log(format!("Extended display stopped for {peer_name}"));
+                                    }
+                                    if let Ok(topology_msg) = pipelines.control_topology() {
+                                        let _ = tx.send_control(&topology_msg).await;
+                                    }
+                                }
                                 _ => {}
                             }
                         }
@@ -2817,6 +3132,13 @@ impl DesktopController {
             }
         }
         let _ = input.disconnect();
+        if owns_virtual_display {
+            vdd.detach(&peer_bytes);
+            governor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release_peer(&peer_bytes);
+        }
         // Unsubscribe only this connection's own monitor; other concurrent
         // connections from the same peer keep their streams.
         if let Some(monitor) = current_monitor.take() {
@@ -3027,22 +3349,23 @@ fn detect_local_ipv4() -> Option<Ipv4Addr> {
 
 fn local_lan_addrs(endpoint: &RustmoteEndpoint) -> Vec<SocketAddr> {
     let local_ip = detect_local_ipv4();
-    endpoint
-        .endpoint()
-        .bound_sockets()
-        .into_iter()
-        .filter_map(|addr| match addr {
-            SocketAddr::V4(v4) => {
-                let ip = if v4.ip().is_unspecified() {
-                    local_ip?
-                } else {
-                    *v4.ip()
-                };
-                Some(SocketAddr::new(IpAddr::V4(ip), v4.port()))
-            }
-            SocketAddr::V6(_) => None,
-        })
-        .collect()
+    let mut out = Vec::new();
+    for addr in endpoint.endpoint().bound_sockets() {
+        if let SocketAddr::V4(v4) = addr {
+            let ip = if v4.ip().is_unspecified() {
+                local_ip
+            } else {
+                Some(*v4.ip())
+            };
+            out.extend(rustmote_transport::discovery::local_direct_candidates(
+                v4.port(),
+                ip,
+            ));
+        }
+    }
+    rustmote_transport::discovery::prioritize_direct_addrs(&mut out);
+    out.dedup();
+    out
 }
 
 #[cfg(test)]

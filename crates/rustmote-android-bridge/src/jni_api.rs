@@ -505,6 +505,60 @@ pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendPli(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendVirtualDisplayRequest(
+    _env: JNIEnv,
+    _class: JClass,
+    width: jint,
+    height: jint,
+    refresh_mhz: jint,
+    dpi_scale: jfloat,
+    orientation: jint,
+    position_x: jint,
+    position_y: jint,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let position_hint = if position_x == 0 && position_y == 0 {
+            None
+        } else {
+            Some(proto::PositionHint {
+                x: position_x,
+                y: position_y,
+            })
+        };
+        let dpi_scale = if dpi_scale.is_finite() {
+            dpi_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        let sent = bridge.send_virtual_display_request(
+            width.clamp(2, 16_384) as u16,
+            height.clamp(2, 16_384) as u16,
+            refresh_mhz.clamp(1, 240_000) as u32,
+            dpi_scale,
+            orientation.clamp(0, 3) as u8,
+            position_hint,
+        );
+        if sent { Ok(0) } else { Err("no active session".to_string()) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendVirtualDisplayStop(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        if bridge.send_virtual_display_stop() {
+            Ok(0)
+        } else {
+            Err("no active session".to_string())
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeReportDisplay(
     _env: JNIEnv,
     _class: JClass,
