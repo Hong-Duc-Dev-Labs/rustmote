@@ -22,6 +22,7 @@ import dev.rustmote.host.HostEventBus
 import dev.rustmote.host.HostRequestNotifier
 import dev.rustmote.host.ImeSetup
 import dev.rustmote.host.RustmoteAccessibilityService
+import kotlin.math.min
 
 /**
  * Android Host panel: start/stop host, pairing QR + 6-digit PIN, SAS approval
@@ -34,7 +35,7 @@ class HostScreen(private val activity: MainActivity) {
     private val statusDot = View(activity)
     private val endpointText = TextView(activity)
     val audioControls = AudioControls(activity, host = true)
-    val transferPanel = TransfersPanel(activity)
+    val transferPanel = TransfersPanel(activity, overlay = false)
     private val hostToggle = Button(activity)
     private val pairBox = LinearLayout(activity)
     private val qrImage = ImageView(activity)
@@ -57,7 +58,9 @@ class HostScreen(private val activity: MainActivity) {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 addView(
-                    Studio.compactButton(activity, "← Back") { activity.showHome() },
+                    Studio.compactButton(activity, "← Back") { activity.showHome() }.apply {
+                        contentDescription = "Back"
+                    },
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
                 )
                 addView(
@@ -90,6 +93,9 @@ class HostScreen(private val activity: MainActivity) {
                         typeface = Studio.sans(activity)
                         setPadding(Studio.dp(activity, 8), 0, 0, 0)
                         text = "No paired PC connected."
+                        // Host state changes (connected / pairing / error) are
+                        // announced without stealing focus from the QR or PIN.
+                        accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
                     }
                     addView(statusText)
                 },
@@ -153,12 +159,19 @@ class HostScreen(private val activity: MainActivity) {
             )
         }
         controlsCard.addView(audioControls, Studio.wideParams(activity, 2, 2))
-        controlsCard.addView(transferPanel, Studio.wideParams(activity, 0, 2))
         controlsCard.addView(
             Studio.secondaryButton(activity, "Network and paired devices") { ConnectionSettings(activity).show() },
             Studio.wideParams(activity, 2, 2),
         )
         content.addView(controlsCard, Studio.wideParams(activity, 0, 10))
+
+        // Files live in their own card: the transfer strip is a self-contained
+        // list and must not nest its own surface inside the TILE controls card.
+        val filesCard = Studio.card(activity).apply {
+            addView(Studio.sectionHeader(activity, "Files"))
+            addView(transferPanel, Studio.wideParams(activity, 0, 2))
+        }
+        content.addView(filesCard, Studio.wideParams(activity, 0, 10))
 
         // Pairing window card.
         pairBox.apply {
@@ -177,7 +190,13 @@ class HostScreen(private val activity: MainActivity) {
             },
         )
         qrImage.apply {
-            layoutParams = LinearLayout.LayoutParams(Studio.dp(activity, 260), Studio.dp(activity, 260)).apply {
+            // Cap the QR on short screens: 42% of the panel height keeps the PIN
+            // and its instructions on-screen in landscape and on small phones.
+            val side = min(
+                Studio.dp(activity, 260),
+                (activity.resources.displayMetrics.heightPixels * 0.42f).toInt(),
+            ).coerceAtLeast(Studio.dp(activity, 120))
+            layoutParams = LinearLayout.LayoutParams(side, side).apply {
                 topMargin = Studio.dp(activity, 6)
             }
             scaleType = ImageView.ScaleType.FIT_CENTER

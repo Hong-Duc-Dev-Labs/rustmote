@@ -135,6 +135,7 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
                 gravity = Gravity.CENTER
                 setTextColor(Studio.INK)
                 typeface = Studio.sans(this@QrScannerActivity, Studio.WEIGHT_MEDIUM)
+                contentDescription = "Close"
                 setPadding(Studio.dp(this@QrScannerActivity, 14), Studio.dp(this@QrScannerActivity, 4), Studio.dp(this@QrScannerActivity, 4), Studio.dp(this@QrScannerActivity, 4))
                 setOnClickListener { finish() }
             },

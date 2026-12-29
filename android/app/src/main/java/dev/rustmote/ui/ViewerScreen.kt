@@ -184,6 +184,9 @@ class ViewerScreen(
             fontFeatureSettings = "tnum"
             maxLines = 2
             text = "Connecting to $hostEndpointId…"
+            // Connection, clipboard and error transitions are announced once,
+            // politely, so TalkBack never interrupts an active session.
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         monitorPill.apply {
             text = "MON"

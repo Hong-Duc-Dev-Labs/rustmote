@@ -12,8 +12,13 @@ import dev.rustmote.bridge.TransferRow
  * File-transfer strip shared by the Host and Viewer screens: a "Send file"
  * button plus one row per active/recent transfer with progress, Accept/Decline
  * for incoming files above the confirmation threshold, and Cancel.
+ *
+ * [overlay] keeps the translucent floating look used on top of the remote
+ * viewport; the Host screen passes `false` so the strip sits inside a TILE card
+ * instead of nesting a second OVERLAY surface in it.
  */
-class TransfersPanel(private val activity: MainActivity) : LinearLayout(activity) {
+class TransfersPanel(private val activity: MainActivity, overlay: Boolean = true) :
+    LinearLayout(activity) {
     private val send = Studio.compactButton(activity, "Send file") { activity.pickFileForTransfer() }
     private val summary = TextView(activity).apply {
         setTextColor(Studio.MUTE)
@@ -36,13 +41,16 @@ class TransfersPanel(private val activity: MainActivity) : LinearLayout(activity
 
     init {
         orientation = VERTICAL
-        background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
-        setPadding(
-            Studio.dp(activity, 10), Studio.dp(activity, 6),
-            Studio.dp(activity, 10), Studio.dp(activity, 6),
-        )
-        // The panel floats over the remote viewport: consume taps so touching
-        // its labels/padding can never become a remote mouse click.
+        if (overlay) {
+            background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
+            setPadding(
+                Studio.dp(activity, 10), Studio.dp(activity, 6),
+                Studio.dp(activity, 10), Studio.dp(activity, 6),
+            )
+        }
+        // In the viewer this panel floats over the remote viewport: consume
+        // taps so touching its labels/padding can never become a remote mouse
+        // click. Inside the host card the same behaviour is harmless.
         isClickable = true
         val header = LinearLayout(activity).apply {
             orientation = HORIZONTAL

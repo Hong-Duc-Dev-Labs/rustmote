@@ -2,6 +2,7 @@ package dev.rustmote.ui
 
 import android.app.Activity
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.Typeface
@@ -146,12 +147,20 @@ object Studio {
     /**
      * Pad a root view on top of its initial padding so content clears the
      * status/navigation bars, display cutout and IME on all four edges.
+     *
+     * From Android 11 the window must stop fitting system windows itself, or
+     * the platform already insets the content for the IME and this listener
+     * adds the same height again (the black gap under the soft keyboard).
+     * This listener stays the single source of padding.
      */
     fun applySystemBarPadding(root: View) {
         val baseLeft = root.paddingLeft
         val baseTop = root.paddingTop
         val baseRight = root.paddingRight
         val baseBottom = root.paddingBottom
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            hostingActivity(root.context)?.window?.setDecorFitsSystemWindows(false)
+        }
         root.setOnApplyWindowInsetsListener { view, insets ->
             var left: Int
             var top: Int
@@ -194,6 +203,16 @@ object Studio {
             insets
         }
         root.requestApplyInsets()
+    }
+
+    /** Unwraps a themed/wrapped View context to the hosting Activity, if any. */
+    private fun hostingActivity(context: Context): Activity? {
+        var current: Context? = context
+        while (current is ContextWrapper) {
+            if (current is Activity) return current
+            current = current.baseContext
+        }
+        return null
     }
 
     fun card(context: Context): LinearLayout = LinearLayout(context).apply {

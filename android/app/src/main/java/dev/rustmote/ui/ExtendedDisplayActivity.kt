@@ -17,6 +17,7 @@ import android.view.WindowInsetsController
 import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.rustmote.bridge.BridgeEvent
@@ -29,6 +30,7 @@ import dev.rustmote.media.DecoderConfig
 import dev.rustmote.media.RemoteViewportSurface
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -58,6 +60,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     private lateinit var hudText: TextView
     private lateinit var pillButton: Button
     private lateinit var toolbar: LinearLayout
+    private lateinit var toolbarScroll: HorizontalScrollView
     private lateinit var audioControls: AudioControls
     private lateinit var inputModeButton: Button
     private lateinit var presetButton: Button
@@ -237,14 +240,8 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             maxLines = 2
             setPadding(dp(14), dp(8), dp(14), dp(8))
             background = Studio.rounded(this@ExtendedDisplayActivity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        root.addView(
-            statusText,
-            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START).apply {
-                topMargin = dp(10)
-                marginStart = dp(10)
-            },
-        )
         hudText = TextView(this).apply {
             setTextColor(Studio.INK)
             textSize = 11f
@@ -307,40 +304,100 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             setPadding(dp(14), dp(6), dp(14), dp(6))
             setTextColor(Studio.INK)
             typeface = Studio.sans(this@ExtendedDisplayActivity, Studio.WEIGHT_SEMIBOLD)
+            contentDescription = "Menu"
             background = Studio.rounded(this@ExtendedDisplayActivity, Studio.OVERLAY, 14f, Studio.EDGE_HI, 1f)
             setOnClickListener { toggleToolbar() }
         }
 
-        // Lay the expandable toolbar out beside the always-visible corner pill
-        // in one row: Z-order overlap is impossible, so Disconnect stays fully
-        // visible and clickable whenever the toolbar is open.
+        // Status and controls share one row: previously both were pinned to
+        // Gravity.TOP with a 10dp margin and drew on top of each other. The
+        // status takes the free width (weight 1) while the controls keep their
+        // intrinsic size, and the toolbar is capped + scrollable so the status
+        // text and the corner pill always keep their space on a narrow phone.
+        toolbarScroll = HorizontalScrollView(this@ExtendedDisplayActivity).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(toolbar)
+            layoutParams = LinearLayout.LayoutParams(toolbarWidthCap(), WRAP)
+        }
         val topControls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(
-                android.widget.HorizontalScrollView(this@ExtendedDisplayActivity).apply {
-                    isHorizontalScrollBarEnabled = false
-                    addView(toolbar)
-                },
-                LinearLayout.LayoutParams(WRAP, WRAP, 1f),
-            )
+            addView(toolbarScroll)
             addView(
                 pillButton,
                 LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(8) },
             )
         }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                statusText,
+                LinearLayout.LayoutParams(0, WRAP, 1f).apply { marginEnd = dp(8) },
+            )
+            addView(
+                topControls,
+                LinearLayout.LayoutParams(WRAP, WRAP),
+            )
+        }
         root.addView(
-            topControls,
-            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END).apply {
+            topRow,
+            FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP or Gravity.START).apply {
                 topMargin = dp(10)
+                marginStart = dp(10)
                 marginEnd = dp(10)
             },
         )
+        // Hard margins cannot clear a notch when the panel rotates, so the row
+        // follows the display-cutout insets instead.
+        root.setOnApplyWindowInsetsListener { _, insets ->
+            val cutout = displayCutoutInsets(insets)
+            (topRow.layoutParams as? FrameLayout.LayoutParams)?.let { params ->
+                params.topMargin = dp(10) + cutout[1]
+                params.marginStart = dp(10) + cutout[0]
+                params.marginEnd = dp(10) + cutout[2]
+                topRow.layoutParams = params
+            }
+            insets
+        }
 
         setContentView(root)
+        root.requestApplyInsets()
         refreshToolbarLabels()
         revealToolbar(showTools = false)
     }
+
+    /** Widest the scrolling toolbar may get before it starts hiding the pill. */
+    private fun toolbarWidthCap(): Int = min(
+        dp(360),
+        (metricsWidth() - dp(200)).coerceAtLeast(dp(150)),
+    )
+
+    private fun updateToolbarCap() {
+        if (!::toolbarScroll.isInitialized) return
+        val cap = toolbarWidthCap()
+        val params = toolbarScroll.layoutParams ?: return
+        if (params.width != cap) {
+            params.width = cap
+            toolbarScroll.layoutParams = params
+        }
+    }
+
+    /** Left/top/right/bottom safe insets of the display cutout, all eras. */
+    private fun displayCutoutInsets(insets: WindowInsets): IntArray =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val cutout = insets.getInsets(WindowInsets.Type.displayCutout())
+            intArrayOf(cutout.left, cutout.top, cutout.right, cutout.bottom)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val cutout = insets.displayCutout
+            if (cutout == null) {
+                intArrayOf(0, 0, 0, 0)
+            } else {
+                intArrayOf(cutout.safeInsetLeft, cutout.safeInsetTop, cutout.safeInsetRight, cutout.safeInsetBottom)
+            }
+        } else {
+            intArrayOf(0, 0, 0, 0)
+        }
 
     private fun toolButton(onClick: () -> Unit): Button = Button(this).apply {
         textSize = 12f
@@ -433,6 +490,12 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         pillButton.alpha = if (visible) 0.95f else 0.35f
         toolbar.visibility = if (visible && toolbar.visibility == View.VISIBLE) View.VISIBLE else View.GONE
         if (!visible) toolbar.visibility = View.GONE
+        // The scroll container collapses with the toolbar; otherwise its
+        // reserved width would keep squeezing the status text while hidden.
+        if (::toolbarScroll.isInitialized) {
+            toolbarScroll.visibility =
+                if (toolbar.visibility == View.VISIBLE) View.VISIBLE else View.GONE
+        }
     }
 
     private fun showStatus(message: String) {
@@ -642,6 +705,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             scheduleDebouncedFlush()
         }
         refreshToolbarLabels()
+        updateToolbarCap()
         layoutViewportAspect()
     }
 
