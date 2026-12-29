@@ -70,7 +70,11 @@ static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 
 /// Custom message posted by the tray "Quit" item to the main UI HWND so the
 /// `GetMessageW` loop exits on its owning thread.
-pub const WM_APP_QUIT: u32 = 0x8001;
+///
+/// Kept outside `nsh-platform-windows`' reserved `WM_APP + 1..=15` block:
+/// `WM_APP + 1` is its engine wake-up message, so treating that as quit made
+/// the desktop app exit before its first commit was dispatched.
+pub const WM_APP_QUIT: u32 = 0x8000 + 0x1000;
 
 /// Initialise the shared desktop controller with the Win32 input bridge used
 /// by `main.rs` (idempotent; the first bridge state wins).
@@ -252,7 +256,6 @@ pub fn App() -> impl IntoElement {
                         .child(viewport_footer(snapshot)),
                 ),
         )
-        .child(app_window().id("main"))
 }
 
 #[cfg(windows)]
@@ -1316,5 +1319,15 @@ mod tests {
         let _ = unsafe { DestroyWindow(hwnd) };
         assert!(got.as_bool(), "WM_APP_QUIT must be queued on the UI thread");
         assert_eq!(msg.message, WM_APP_QUIT);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wm_app_quit_does_not_collide_with_nsh_internal_messages() {
+        // nsh-platform-windows uses WM_APP + 1..=15 (WM_NSH_WAKE = WM_APP + 1),
+        // so the quit message must stay in WM_APP's range above that block.
+        assert!(WM_APP_QUIT > 0x8000 + 15, "WM_APP_QUIT collides with nsh");
+        assert!(WM_APP_QUIT <= 0xbfff, "WM_APP_QUIT must be a WM_APP message");
+        assert_ne!(WM_APP_QUIT, 0x8001, "nsh WM_NSH_WAKE wake-up message");
     }
 }
