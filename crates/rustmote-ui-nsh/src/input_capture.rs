@@ -24,7 +24,7 @@ use rustmote_proto::{
 /// Logical width of the sidebar in the viewer layout (points at 96 DPI).
 pub const SIDEBAR_LOGICAL_WIDTH: f32 = 360.0;
 /// Logical height of the header strip (points at 96 DPI).
-pub const HEADER_LOGICAL_HEIGHT: f32 = 44.0;
+pub const HEADER_LOGICAL_HEIGHT: f32 = 52.0;
 /// Footer height with the HUD hidden: 8pt padding top/bottom, the compact
 /// status pill strip (~24pt), a 4pt gap, the hint line (16pt) and the 1pt
 /// top border, with a few points of headroom.
@@ -669,14 +669,17 @@ mod tests {
 
     #[test]
     fn pointer_normalization_respects_sidebar_header_and_letterbox() {
-        // 1400x800 client at 100%: viewport is (360, 44)..(1400, 800), 1040x756.
-        // 16:9 source letterboxes with height 585? width 1040 => height 585.
+        // 1400x800 client at 100%: viewport is (360, header)..(1400, 800).
+        // 16:9 source letterboxes at width 1040 => height 585, so the vertical
+        // bars are (748 - 585) / 2 = 81.5pt each.
+        let header = HEADER_LOGICAL_HEIGHT;
+        let bars = (800.0 - header - 1040.0 * 9.0 / 16.0) / 2.0;
         let (u, v) = normalize_viewport_point(
             1400.0,
             800.0,
             96.0,
             360.0,
-            44.0 + 85.5,
+            header + bars,
             1920,
             1080,
             0.0,
@@ -689,7 +692,7 @@ mod tests {
             800.0,
             96.0,
             1400.0,
-            800.0 - 85.5,
+            800.0 - bars,
             1920,
             1080,
             0.0,
@@ -712,9 +715,19 @@ mod tests {
         assert!(normalize_viewport_point(0.0, 0.0, 96.0, 0.0, 0.0, 1920, 1080, 0.0).is_none());
 
         // 150% DPI scales the sidebar/header.
-        let (u, _) =
-            normalize_viewport_point(2000.0, 1300.0, 144.0, 540.0, 66.0, 1920, 1080, 0.0)
-                .expect("inside at 150%");
+        let scaled_header = HEADER_LOGICAL_HEIGHT * 1.5;
+        let scaled_bars = (1300.0 - scaled_header - 1460.0 * 9.0 / 16.0) / 2.0;
+        let (u, _) = normalize_viewport_point(
+            2000.0,
+            1300.0,
+            144.0,
+            540.0,
+            scaled_header + scaled_bars,
+            1920,
+            1080,
+            0.0,
+        )
+        .expect("inside at 150%");
         assert!(u.abs() < 1e-4);
     }
 
@@ -725,7 +738,7 @@ mod tests {
         // above it.
         let footer = viewport_footer_height(false);
         assert!(footer > 0.0);
-        let inside_image = 44.0 + (800.0 - 44.0 - footer);
+        let inside_image = HEADER_LOGICAL_HEIGHT + (800.0 - HEADER_LOGICAL_HEIGHT - footer);
         assert!(
             normalize_viewport_point(
                 1400.0,
