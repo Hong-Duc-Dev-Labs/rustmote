@@ -1,0 +1,151 @@
+name: Release
+
+# Build & release only. All verification runs locally (scripts/verify-local.ps1);
+# this workflow spends zero GitHub Actions minutes on verification.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to package without leading v (optional; defaults to Cargo.toml)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Build Windows x64 release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = ''
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $version = $env:INPUT_VERSION.Trim()
+            if ($version.StartsWith('v') -or $version.StartsWith('V')) { $version = $version.Substring(1) }
+          } else {
+            $manifest = Get-Content -Path Cargo.toml -Raw
+            if ($manifest -match '(?ms)^\[workspace\.package\]\s*\n(?:[^\[]*?)version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              throw 'Unable to resolve version from Cargo.toml'
+            }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Package Windows release
+        shell: pwsh
+        run: ./scripts/package-release.ps1 -SkipAndroid -Version ${{ steps.version.outputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustmote-windows-x64
+          path: |
+            dist/rustmote-windows-x64-v*.zip
+            dist/rustmote-windows-x64-v*.zip.sha256
+          if-no-files-found: error
+
+  android:
+    name: Build Android arm64-v8a release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-36 build-tools;35.0.0 ndk;28.2.13676358'
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable-x86_64-pc-windows-msvc
+      - name: Add Android target
+        shell: pwsh
+        run: rustup target add aarch64-linux-android
+      - name: Install cargo-ndk
+        shell: pwsh
+        run: cargo install cargo-ndk --locked
+      - name: Resolve version
+        id: version
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = ''
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          } elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_VERSION)) {
+            $version = $env:INPUT_VERSION.Trim()
+            if ($version.StartsWith('v') -or $version.StartsWith('V')) { $version = $version.Substring(1) }
+          } else {
+            $manifest = Get-Content -Path Cargo.toml -Raw
+            if ($manifest -match '(?ms)^\[workspace\.package\]\s*\n(?:[^\[]*?)version\s*=\s*"([^"]+)"') {
+              $version = $Matches[1]
+            } else {
+              throw 'Unable to resolve version from Cargo.toml'
+            }
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Configure optional release signing
+        shell: pwsh
+        env:
+          KEYSTORE_BASE64: ${{ secrets.RUSTMOTE_ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.RUSTMOTE_ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.RUSTMOTE_ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.RUSTMOTE_ANDROID_KEY_PASSWORD }}
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:KEYSTORE_BASE64)) {
+            $keystore = Join-Path $env:RUNNER_TEMP 'rustmote-release.keystore'
+            [System.IO.File]::WriteAllBytes($keystore, [System.Convert]::FromBase64String($env:KEYSTORE_BASE64))
+            "RUSTMOTE_KEYSTORE_PATH=$keystore" >> $env:GITHUB_ENV
+            "RUSTMOTE_KEYSTORE_PASSWORD=$env:KEYSTORE_PASSWORD" >> $env:GITHUB_ENV
+            "RUSTMOTE_KEY_ALIAS=$env:KEY_ALIAS" >> $env:GITHUB_ENV
+            "RUSTMOTE_KEY_PASSWORD=$env:KEY_PASSWORD" >> $env:GITHUB_ENV
+            Write-Host 'Release keystore configured from repository secrets.'
+          } else {
+            Write-Host 'No release keystore secret set; Gradle falls back to the debug signing config.'
+          }
+      - name: Package Android release
+        shell: pwsh
+        run: ./scripts/package-release.ps1 -SkipWindows -Version ${{ steps.version.outputs.version }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustmote-android-arm64-v8a
+          path: |
+            dist/rustmote-android-arm64-v8a-v*.apk
+            dist/rustmote-android-arm64-v8a-v*.apk.sha256
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, android]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true
