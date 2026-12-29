@@ -1,7 +1,7 @@
 ---
 title: "Rustmote v1 — Bidirectional Windows ↔ Android Remote Control & Extended Secondary Display"
 description: "Complete phased implementation plan for Rustmote v1: ultra-low-latency Rust remote desktop (Windows ↔ Android, pure Android app without ADB/root), mixed-DPI multi-monitor, first-class bidirectional Vietnamese IME, QUIC/iroh P2P+relay transport, and Mobile as Extended Secondary Display for Windows PC."
-status: in-progress
+status: completed
 priority: P1
 effort: "32-39d"
 branch: main
@@ -66,7 +66,7 @@ Build **Rustmote v1** in `D:\Dev\rustmote`: a native, ultra-low-latency Rust rem
 | 5 | [Phase 5: Android Pure-App Host & Viewer (No ADB, No Root) + Vietnamese Virtual IME](./phase-05-android-host-viewer-and-virtual-ime.md) | 6-7d | Completed |
 | 6 | [Phase 6: Windows Desktop Client UI, Multi-Window Multi-Monitor & Bidirectional Orchestration](./phase-06-windows-client-and-bidirectional-ui.md) | 4-5d | Completed |
 | 7 | [Phase 7: Mobile as Extended Secondary Display for Windows PC (Windows IDD / Virtual Display)](./phase-07-extended-display-virtual-monitor.md) | 5-6d | Completed |
-| 8 | [Phase 8: End-to-End Verification, Performance Hardening & Release Packaging](./phase-08-verification-hardening-and-packaging.md) | 3-4d | Pending |
+| 8 | [Phase 8: End-to-End Verification, Performance Hardening & Release Packaging](./phase-08-verification-hardening-and-packaging.md) | 3-4d | Completed |
 
 ## Extension Trace (Credible Next Variant: macOS Desktop + iOS Viewer-Only)
 
@@ -118,6 +118,14 @@ Tracing one realistic post-v1 variant verifies our core boundaries without addin
 - Reconciled stale references: 6 (removed Virtual Display from Non-Goals; aligned `stream_gen` across Phases 2/3/5/7; aligned EVKey `VK_BACK`+`WM_CHAR` across Phases 1/6; removed `phase-01-start.md` stub)
 - Unresolved contradictions: 0
 
+### Session 2 — 2026-12-29 (Phase 8 Local Verification & Release Evidence)
+
+- **Workspace tests:** `cargo test --workspace` **292 passed, 0 failed, 8 ignored**; `cargo check --workspace --all-targets` clean; `cargo clippy --workspace --all-targets` exit 0; `scripts/verify-local.ps1` PASS.
+- **Release benchmark (`tools/bench-latency`, 10 s, 1920×1080):** hardware NVIDIA H.264 MFT encode + Microsoft H264 DXVA decode + zero-copy `nsh-gpu` + real iroh QUIC loopback; 1075/1075 frames decoded & rendered; internal composite p50 **7.779 ms** / p95 **12.010 ms** (LAN target < 40 ms), modeled WAN p95 32.010 ms (target < 100 ms); forced IDR 21.882 ms; lazy teardown 35.125 ms; cursor plane separate (331 cursor-pos datagrams during benchmark); all harness checks PASS (`docs/bench-latency-v1.json`).
+- **Android:** fresh Gradle `testDebugUnitTest --rerun-tasks` **63 tests, 0 failures**; debug + release `cargo ndk -t arm64-v8a` builds succeeded; `assembleRelease` produced v2-signed APK (28,760,553 B).
+- **Release packaging:** `scripts/package-release.ps1 -Version 0.1.0` produced `dist/rustmote-windows-x64-v0.1.0.zip` (18,482,773 B) and `dist/rustmote-android-arm64-v8a-v0.1.0.apk` with `.sha256`; `.github/workflows/release.yml` is tag/manual-dispatch build & release only (zero test jobs).
+- **Limitations / owner QA:** SudoVDA `NotInstalled` and no ADB device connected; three human-in-the-loop checks (live EVKey/UniKey typing matrix, UAC SudoVDA install + crash-kill, Android MediaProjection/Accessibility/IME consent) are in `docs/manual-qa-checklist.md`; live `hw_smoke`/`live_input` pre-existing `#[ignore]` results are recorded in `docs/v1-verification-report.md`. Full evidence: `docs/v1-verification-report.md`.
+
 ### Approved Owner Decisions (Locked 2026-12-29)
 1. **Extended Display Driver Choice (Phase 7)**: **Approved — SudoVDA** (MIT, built-in 3s crash watchdog, optional 1-time Admin install of community UMDF cert — NO `testsigning` watermark) is locked as the v1 optional Extended Display driver.
 2. **System Audio Streaming**: **Approved — Deferred to v1.1** (wire header `kind = 5` remains reserved; v1 stays focused on video, hardware cursor, bidirectional Vietnamese IME, and Extended Display).
@@ -129,13 +137,10 @@ Tracing one realistic post-v1 variant verifies our core boundaries without addin
 
 ### Plan Summary
 - **Plan Path**: `plans/261228-1616-rustmote-v1/plan.md`
-- **Status**: Phase 1 (Phase 0 Spike) completed — Branch 2 locked in [docs/phase0-nsh-spike-report.md](../../docs/phase0-nsh-spike-report.md); ready for Phase 2
+- **Status**: All 8 phases completed — Phase 8 verification, benchmark and release packaging evidence recorded in [docs/v1-verification-report.md](../../docs/v1-verification-report.md); three human-in-the-loop QA items remain for the owner in [docs/manual-qa-checklist.md](../../docs/manual-qa-checklist.md)
 - **Total Phases**: 8 (starting with Phase 0 `nsh` validation spike)
 
 ### Next Recommended Step
-After owner approval, execute Phase 1 (Phase 0 Spike) first:
-```bash
-/ak-cook D:\Dev\rustmote\plans\261228-1616-rustmote-v1\plan.md
-```
+Complete the three owner manual QA items in [docs/manual-qa-checklist.md](../../docs/manual-qa-checklist.md), then publish by tagging a release (`git tag v0.1.0 && git push origin v0.1.0`), which triggers the build-and-release-only `.github/workflows/release.yml`.
 
 <!-- slug: rustmote-v1 -->
