@@ -796,11 +796,13 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                         })
                         .cursor_pointer()
                         .hover(move |s| {
-                            if snapshot.get_untracked().minimize_to_tray {
-                                s.bg(rgb(ui::SEL_HOVER))
-                            } else {
-                                s.bg(rgb(ui::CTL_HOVER))
-                            }
+                            s.bg(move || {
+                                if snapshot.get().minimize_to_tray {
+                                    rgb(ui::SEL_HOVER)
+                                } else {
+                                    rgb(ui::CTL_HOVER)
+                                }
+                            })
                         })
                         .on_press(move || {
                             let now = snapshot.get_untracked().minimize_to_tray;
@@ -1417,11 +1419,13 @@ fn perm_button(
             }
         })
         .hover(move |s| {
-            if peer.get_untracked().permissions & bit != 0 {
-                s.bg(rgb(ui::SEL_HOVER))
-            } else {
-                s.bg(rgb(ui::CTL_HOVER))
-            }
+            s.bg(move || {
+                if peer.get().permissions & bit != 0 {
+                    rgb(ui::SEL_HOVER)
+                } else {
+                    rgb(ui::CTL_HOVER)
+                }
+            })
         })
         .on_press(move || {
             let p = peer.get_untracked();
@@ -1470,11 +1474,13 @@ fn toggle_chip(
             }
         })
         .hover(move |s| {
-            if active() {
-                s.bg(rgb(ui::SEL_HOVER))
-            } else {
-                s.bg(rgb(ui::CTL_HOVER))
-            }
+            s.bg(move || {
+                if active() {
+                    rgb(ui::SEL_HOVER)
+                } else {
+                    rgb(ui::CTL_HOVER)
+                }
+            })
         })
         .on_press(move || on_press())
         .child(
@@ -1785,11 +1791,13 @@ fn monitor_button(
             }
         })
         .hover(move |s| {
-            if monitor.get_untracked().is_primary {
-                s.bg(rgb(ui::SEL_HOVER))
-            } else {
-                s.bg(rgb(ui::CTL_HOVER))
-            }
+            s.bg(move || {
+                if monitor.get().is_primary {
+                    rgb(ui::SEL_HOVER)
+                } else {
+                    rgb(ui::CTL_HOVER)
+                }
+            })
         })
         .on_press(move || {
             let info = monitor.get_untracked();
