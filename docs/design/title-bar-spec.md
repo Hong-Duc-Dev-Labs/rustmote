@@ -278,7 +278,7 @@ nguyên làm lịch sử thiết kế; khi đọc để sửa code, lấy bảng
 | Nút bên phải | Settings + HUD | **HUD (`layout_dashboard`) + Mouse capture (`mouse_pointer_click`)** | app chưa có màn Settings; hai nút này là toggle thật, có label on/off qua `icons::toggle` |
 | Chip ID | `min 208 / max 232`, nền `TILE` | `max_w 232`, nền `TILE`, endpoint truncate trước nút copy | co giãn theo cửa sổ, cùng kết quả |
 | Nút copy | icon `copy` → `check` 1.2 s | có, thêm token đếm lần bấm để bấm lại không bị timer cũ tắt sớm | tránh race |
-| Host offline | chấm đặc 7XT + `circle_dot` | chấm đặc 7pt cho cả hai trạng thái (đổi màu + nền pill) | đủ phân biệt, đỡ thêm icon |
+| Host offline | chấm đặc 7pt + `circle_dot` | chấm đặc 7pt cho cả hai trạng thái (đổi màu + nền pill) | đủ phân biệt, đỡ thêm icon |
 | `CTL_HOVER` | 0x38383C | **0x32323A** | MUTE trên nền hover đạt 4.6:1 (AA) thay vì 4.22:1 |
 | `T_MICRO` | cấm < 10.5pt | **10.0** | chip `REMOTE DESKTOP`/`ID`/`VIEWER` là caption mono in hoa, đạt tương phản, giữ đồng nhất token 10/11/12/13 |
 | Icon Connect / Send file | `plug` / `send` | `link` / `upload` | có sẵn trong `kubai-icons 0.38`, nét khớp bộ còn lại |
