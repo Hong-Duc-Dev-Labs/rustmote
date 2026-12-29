@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="cyber_canvas">#090B10</color>
+    <color name="cyber_panel">#0D111A</color>
+    <color name="cyber_card">#131926</color>
+    <color name="cyber_border">#1F2A40</color>
+    <color name="cyber_accent">#00E5FF</color>
+    <color name="cyber_violet">#8B5CF6</color>
+    <color name="cyber_text">#E6EDF7</color>
+</resources>

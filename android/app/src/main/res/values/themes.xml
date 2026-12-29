@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Rustmote" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/cyber_canvas</item>
+        <item name="android:colorBackground">@color/cyber_canvas</item>
+        <item name="android:colorPrimary">@color/cyber_accent</item>
+        <item name="android:colorPrimaryDark">@color/cyber_canvas</item>
+        <item name="android:colorAccent">@color/cyber_accent</item>
+        <item name="android:textColorPrimary">@color/cyber_text</item>
+        <item name="android:textColorSecondary">#9FB0CC</item>
+        <item name="android:statusBarColor">@color/cyber_canvas</item>
+        <item name="android:navigationBarColor">@color/cyber_canvas</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:colorEdgeEffect">@color/cyber_accent</item>
+    </style>
+</resources>

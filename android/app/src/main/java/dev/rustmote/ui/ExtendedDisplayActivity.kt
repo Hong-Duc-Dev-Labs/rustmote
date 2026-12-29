@@ -3,6 +3,7 @@ package dev.rustmote.ui
 import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.Color
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -28,6 +29,7 @@ import dev.rustmote.bridge.SessionKind
 import dev.rustmote.bridge.TouchPhase
 import dev.rustmote.media.DecoderConfig
 import dev.rustmote.media.RemoteViewportSurface
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -55,6 +57,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     private lateinit var viewport: RemoteViewportSurface
     private lateinit var cursorOverlay: CursorOverlayView
     private lateinit var statusText: TextView
+    private lateinit var hudText: TextView
     private lateinit var pillButton: Button
     private lateinit var toolbar: LinearLayout
     private lateinit var inputModeButton: Button
@@ -67,6 +70,17 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     private var disconnectHandled = false
     private var videoAspectW = 0
     private var videoAspectH = 0
+    private val framesInWindow = AtomicInteger(0)
+    private var windowStartNs = System.nanoTime()
+    @Volatile
+    private var lastDecodeMs = 0.0
+    private val statsTicker = object : Runnable {
+        override fun run() {
+            if (isFinishing || isDestroyed) return
+            updateHudText()
+            handler.postDelayed(this, 1000L)
+        }
+    }
     private val pendingFlush = Runnable { flushDebouncedRequest() }
     private val autoHideTick = object : Runnable {
         override fun run() {
@@ -111,6 +125,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         }
         hideSystemBars()
         buildUi()
+        handler.postDelayed(statsTicker, 1000L)
         val width = metricsWidth()
         val height = metricsHeight()
         machine.onMetrics(width, height, metricsRefreshMhz(), metricsDensityDpi())
@@ -167,26 +182,56 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     }
 
     private fun buildUi() {
+        Cyber.applyWindow(this)
         viewport = RemoteViewportSurface(this).apply {
             onRequestKeyframe = {
                 val monitor = if (streamMonitorId != 0) streamMonitorId else machine.monitorId
                 if (monitor != 0) RustmoteBridge.sendPli(monitor, 0)
             }
+            onFrameRendered = { decodeMs ->
+                lastDecodeMs = decodeMs
+                framesInWindow.incrementAndGet()
+            }
             setOnTouchListener { _, event -> handleTouch(event) }
         }
         cursorOverlay = CursorOverlayView(this)
-        root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        root = FrameLayout(this).apply { setBackgroundColor(Cyber.BG) }
         root.addView(viewport, FrameLayout.LayoutParams(MATCH, MATCH))
         root.addView(cursorOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
 
         statusText = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 12f
+            setTextColor(Cyber.TEXT)
+            textSize = 11f
+            typeface = Cyber.mono(Typeface.BOLD)
             maxLines = 2
-            setPadding(20, 16, 20, 16)
-            setBackgroundColor(0x66000000)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            background = Cyber.rounded(this@ExtendedDisplayActivity, 0xE60D111A.toInt(), 14f, Cyber.BORDER, 1f)
         }
-        root.addView(statusText, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP))
+        root.addView(
+            statusText,
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.START).apply {
+                topMargin = dp(10)
+                marginStart = dp(10)
+            },
+        )
+        hudText = TextView(this).apply {
+            setTextColor(Cyber.ACCENT)
+            textSize = 11f
+            typeface = Cyber.mono(Typeface.BOLD)
+            letterSpacing = 0.04f
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            background = Cyber.rounded(this@ExtendedDisplayActivity, 0xCC0D111A.toInt(), 14f, Cyber.ACCENT_SOFT, 1f)
+        }
+        root.addView(
+            hudText,
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.BOTTOM or Gravity.START).apply {
+                bottomMargin = dp(14)
+                marginStart = dp(12)
+            },
+        )
+
+        // Floating auto-hide pill toolbar: sleek obsidian glass with cyan accent.
+        val toolbarPanel = Cyber.rounded(this, 0xE60D111A.toInt(), 18f, Cyber.BORDER, 1f)
 
         inputModeButton = toolButton {
             machine.cycleInputMode()
@@ -207,25 +252,42 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0xCC101418.toInt())
-            setPadding(dp(8), dp(4), dp(56), dp(4))
+            background = toolbarPanel
+            setPadding(dp(8), dp(6), dp(8), dp(6))
             visibility = View.GONE
             addView(inputModeButton)
             addView(presetButton)
             addView(rotateButton)
             addView(disconnectButton)
         }
-        root.addView(toolbar, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END))
+        root.addView(
+            toolbar,
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(10)
+                marginEnd = dp(10)
+            },
+        )
 
         pillButton = Button(this).apply {
             text = "☰"
             textSize = 16f
+            isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            setPadding(18, 8, 18, 8)
+            minimumHeight = dp(40)
+            stateListAnimator = null
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setTextColor(Cyber.ACCENT)
+            background = Cyber.rounded(this@ExtendedDisplayActivity, 0xE60D111A.toInt(), 20f, Cyber.ACCENT, 1f)
             setOnClickListener { toggleToolbar() }
         }
-        root.addView(pillButton, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END))
+        root.addView(
+            pillButton,
+            FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(10)
+                marginEnd = dp(10)
+            },
+        )
 
         setContentView(root)
         refreshToolbarLabels()
@@ -237,8 +299,28 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         isAllCaps = false
         minWidth = 0
         minimumWidth = 0
-        setPadding(18, 6, 18, 6)
+        minimumHeight = dp(36)
+        stateListAnimator = null
+        setTextColor(Cyber.TEXT)
+        typeface = Cyber.mono(Typeface.BOLD)
+        background = Cyber.rounded(this@ExtendedDisplayActivity, Cyber.CARD_HI, 10f, Cyber.BORDER, 1f)
+        setPadding(dp(12), dp(4), dp(12), dp(4))
         setOnClickListener { onClick() }
+    }
+
+    private fun updateHudText() {
+        if (!::hudText.isInitialized) return
+        val now = System.nanoTime()
+        val elapsedNs = now - windowStartNs
+        if (elapsedNs < 500_000_000L) return
+        val frames = framesInWindow.getAndSet(0)
+        val fps = frames * 1_000_000_000.0 / elapsedNs
+        windowStartNs = now
+        hudText.text = if (videoAspectW > 0 && videoAspectH > 0) {
+            "FPS %.0f · DEC %.1f ms · %dx%d".format(fps, lastDecodeMs, videoAspectW, videoAspectH)
+        } else {
+            "FPS %.0f · DEC %.1f ms · LINK".format(fps, lastDecodeMs)
+        }
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()

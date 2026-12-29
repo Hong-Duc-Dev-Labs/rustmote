@@ -4,11 +4,15 @@ import android.Manifest
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ImageFormat
 import android.graphics.Matrix
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
+import android.graphics.Typeface
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -31,10 +35,12 @@ import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.min
 
 /**
  * Camera2 QR scanner for the Rustmote pairing payload (zero Google Play Services).
@@ -54,6 +60,8 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
 
     private lateinit var textureView: TextureView
     private lateinit var statusView: TextView
+    private lateinit var cameraBadge: TextView
+    private lateinit var viewfinderOverlay: QrViewfinderOverlay
     private val lastAttemptAt = AtomicLong(0L)
     private val mainHandler = Handler(Looper.getMainLooper())
     private var decoderThread: HandlerThread? = null
@@ -82,7 +90,8 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
         decoderThread = thread
         decoderHandler = Handler(thread.looper)
 
-        val root = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        Cyber.applyWindow(this)
+        val root = FrameLayout(this).apply { setBackgroundColor(Cyber.BG) }
         textureView = TextureView(this).apply {
             surfaceTextureListener = this@QrScannerActivity
         }
@@ -93,23 +102,77 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             ),
         )
+        viewfinderOverlay = QrViewfinderOverlay(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        root.addView(viewfinderOverlay)
+
+        // Floating top HUD: title + camera status badge + close.
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(Cyber.dp(this@QrScannerActivity, 14), Cyber.dp(this@QrScannerActivity, 8), Cyber.dp(this@QrScannerActivity, 10), Cyber.dp(this@QrScannerActivity, 8))
+            background = Cyber.rounded(this@QrScannerActivity, 0xCC0D111A.toInt(), 16f, Cyber.BORDER, 1f)
+        }
+        topBar.addView(
+            TextView(this).apply {
+                text = "SCAN PAIRING QR"
+                textSize = 12f
+                letterSpacing = 0.12f
+                setTextColor(Cyber.TEXT)
+                typeface = Cyber.mono(Typeface.BOLD)
+            },
+            LinearLayout.LayoutParams(0, android.view.ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        cameraBadge = Cyber.pill(this, "STARTING", Cyber.AMBER, Cyber.AMBER_SOFT)
+        topBar.addView(cameraBadge)
+        topBar.addView(
+            TextView(this).apply {
+                text = "✕"
+                textSize = 16f
+                gravity = Gravity.CENTER
+                setTextColor(Cyber.TEXT)
+                setPadding(Cyber.dp(this@QrScannerActivity, 14), Cyber.dp(this@QrScannerActivity, 4), Cyber.dp(this@QrScannerActivity, 4), Cyber.dp(this@QrScannerActivity, 4))
+                setOnClickListener { finish() }
+            },
+        )
+        root.addView(
+            topBar,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP,
+            ).apply {
+                marginStart = Cyber.dp(this@QrScannerActivity, 14)
+                marginEnd = Cyber.dp(this@QrScannerActivity, 14)
+                topMargin = Cyber.dp(this@QrScannerActivity, 14)
+            },
+        )
+
         statusView = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 15f
+            setTextColor(Cyber.TEXT)
+            textSize = 13f
             gravity = Gravity.CENTER
-            setBackgroundColor(0x99000000.toInt())
-            setPadding(32, 24, 32, 24)
+            typeface = Cyber.mono(Typeface.BOLD)
+            background = Cyber.rounded(this@QrScannerActivity, 0xE60D111A.toInt(), 18f, Cyber.ACCENT_SOFT, 1f)
+            setPadding(Cyber.dp(this@QrScannerActivity, 18), Cyber.dp(this@QrScannerActivity, 10), Cyber.dp(this@QrScannerActivity, 18), Cyber.dp(this@QrScannerActivity, 10))
             text = "Starting camera…"
         }
         root.addView(
             statusView,
             FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM,
-            ),
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL,
+            ).apply {
+                bottomMargin = Cyber.dp(this@QrScannerActivity, 34)
+            },
         )
         setContentView(root)
+        Cyber.applySystemBarPadding(root)
 
         if (!hasCameraPermission()) {
             statusView.text = "Camera permission is required to scan the QR code"
@@ -295,6 +358,7 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
                     }
                     session.setRepeatingRequest(request.build(), null, mainHandler)
                     hideStatus()
+                    setCameraBadge("LIVE", Cyber.EMERALD, Cyber.EMERALD_SOFT)
                     Log.d(TAG, "preview streaming ${previewSize.width}x${previewSize.height}")
                 } catch (t: Throwable) {
                     failCamera("Camera preview failed: ${t.message ?: t.javaClass.simpleName}")
@@ -416,11 +480,91 @@ class QrScannerActivity : Activity(), TextureView.SurfaceTextureListener {
         statusView.visibility = View.GONE
     }
 
+    private fun setCameraBadge(label: String, fg: Int, softBg: Int) {
+        if (isDestroyed) return
+        cameraBadge.text = label
+        cameraBadge.setTextColor(fg)
+        cameraBadge.background = Cyber.rounded(this, softBg, 999f, fg, 1f)
+    }
+
     private fun failCamera(message: String) {
         closeCamera()
         if (finished || isFinishing || isDestroyed) return
         Log.w(TAG, message)
+        setCameraBadge("CAMERA ERROR", Cyber.CORAL, Cyber.CORAL_SOFT)
         showStatus(message)
         Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+    }
+}
+
+/**
+ * Neon-cyan QR viewfinder: dimmed scrim with a rounded cut-out, glowing corner
+ * brackets and a sweeping scanline. Pure overlay — never touches Camera2.
+ */
+private class QrViewfinderOverlay(context: android.content.Context) : View(context) {
+    private val density = resources.displayMetrics.density
+    private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xB3060810.toInt()
+        style = Paint.Style.FILL
+    }
+    private val bracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Cyber.ACCENT
+        style = Paint.Style.STROKE
+        strokeWidth = 3.5f * density
+        strokeCap = Paint.Cap.ROUND
+        setShadowLayer(10f * density, 0f, 0f, Cyber.ACCENT)
+    }
+    private val scanPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        setShadowLayer(12f * density, 0f, 0f, Cyber.ACCENT)
+    }
+    private val frameRect = RectF()
+    private val holePath = Path()
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        if (w <= 0f || h <= 0f) return
+        val side = min(w, h) * 0.68f
+        val left = (w - side) / 2f
+        val top = (h - side) / 2f
+        val radius = 20f * density
+        frameRect.set(left, top, left + side, top + side)
+
+        // Dim everything outside the rounded viewfinder cut-out.
+        holePath.reset()
+        holePath.fillType = Path.FillType.EVEN_ODD
+        holePath.addRect(0f, 0f, w, h, Path.Direction.CW)
+        holePath.addRoundRect(frameRect, radius, radius, Path.Direction.CCW)
+        canvas.drawPath(holePath, scrimPaint)
+
+        // Neon cyan corner brackets.
+        val corner = 30f * density
+        val l = frameRect.left
+        val t = frameRect.top
+        val r = frameRect.right
+        val b = frameRect.bottom
+        val pad = 2f * density
+        canvas.drawLine(l + pad, t + corner, l + pad, t + pad, bracketPaint)
+        canvas.drawLine(l + pad, t + pad, l + corner, t + pad, bracketPaint)
+        canvas.drawLine(r - pad, t + corner, r - pad, t + pad, bracketPaint)
+        canvas.drawLine(r - pad, t + pad, r - corner, t + pad, bracketPaint)
+        canvas.drawLine(l + pad, b - corner, l + pad, b - pad, bracketPaint)
+        canvas.drawLine(l + pad, b - pad, l + corner, b - pad, bracketPaint)
+        canvas.drawLine(r - pad, b - corner, r - pad, b - pad, bracketPaint)
+        canvas.drawLine(r - pad, b - pad, r - corner, b - pad, bracketPaint)
+
+        // Sweeping scanline.
+        val span = (frameRect.height() - 32f * density).coerceAtLeast(1f)
+        val phase = ((SystemClock.uptimeMillis() % 2200L) / 2200f)
+        val sweep = if (phase < 0.5f) phase * 2f else (1f - phase) * 2f
+        val y = frameRect.top + 16f * density + span * sweep
+        scanPaint.color = 0xCC00E5FF.toInt()
+        canvas.drawRect(frameRect.left + 14f * density, y - 1.5f * density, frameRect.right - 14f * density, y + 1.5f * density, scanPaint)
+        scanPaint.color = 0x3300E5FF
+        canvas.drawRect(frameRect.left + 14f * density, y - 12f * density, frameRect.right - 14f * density, y + 12f * density, scanPaint)
+
+        if (isAttachedToWindow) postInvalidateOnAnimation()
     }
 }

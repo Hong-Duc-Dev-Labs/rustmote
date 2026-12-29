@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.graphics.Typeface
 import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
@@ -168,39 +169,64 @@ class ViewerScreen(
         }
         viewport.onImeDirty = { drainIme() }
 
+        Cyber.applyWindow(activity)
         root = FrameLayout(activity).apply { setBackgroundColor(Color.BLACK) }
         root.addView(viewport, FrameLayout.LayoutParams(MATCH, MATCH))
         root.addView(cursorOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
 
+        // Floating HUD status pill.
         statusText.apply {
-            setTextColor(Color.WHITE)
-            textSize = 12f
+            setTextColor(Cyber.TEXT)
+            textSize = 11f
+            typeface = Cyber.mono(Typeface.BOLD)
             maxLines = 2
             text = "Connecting to $hostEndpointId…"
         }
         monitorPill.apply {
             text = "MON"
-            textSize = 12f
+            textSize = 11f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            minimumHeight = Cyber.dp(activity, 36)
+            stateListAnimator = null
+            setPadding(Cyber.dp(activity, 12), Cyber.dp(activity, 4), Cyber.dp(activity, 12), Cyber.dp(activity, 4))
+            setTextColor(Cyber.ACCENT)
+            typeface = Cyber.mono(Typeface.BOLD)
+            background = Cyber.rounded(activity, Cyber.ACCENT_SOFT, 10f, Cyber.ACCENT, 1f)
             setOnClickListener { cycleMonitor() }
         }
         val homeButton = smallButton("Home") { activity.leaveViewer() }
         val topBar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0x99000000.toInt())
-            setPadding(16, 12, 8, 12)
+            background = Cyber.rounded(activity, 0xE60D111A.toInt(), 16f, Cyber.BORDER, 1f)
+            setPadding(Cyber.dp(activity, 12), Cyber.dp(activity, 8), Cyber.dp(activity, 8), Cyber.dp(activity, 8))
         }
+        val statusDot = Cyber.statusDot(activity, Cyber.ACCENT, 8)
+        statusDot.layoutParams = LinearLayout.LayoutParams(Cyber.dp(activity, 8), Cyber.dp(activity, 8)).apply {
+            marginEnd = Cyber.dp(activity, 8)
+        }
+        topBar.addView(statusDot)
         topBar.addView(statusText, LinearLayout.LayoutParams(0, WRAP, 1f))
         topBar.addView(monitorPill)
         topBar.addView(homeButton)
         root.addView(
             topBar,
-            FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP),
+            FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP).apply {
+                marginStart = Cyber.dp(activity, 12)
+                marginEnd = Cyber.dp(activity, 12)
+                topMargin = Cyber.dp(activity, 10)
+            },
         )
 
+        styleToolButton(modeButton)
+        styleToolButton(ctrlButton)
+        styleToolButton(altButton)
+        styleToolButton(winButton)
+        styleToolButton(rawButton)
         modeButton.apply {
             text = "Touch"
-            textSize = 12f
             setOnClickListener {
                 inputMode = if (inputMode == InputMode.DIRECT) InputMode.TRACKPAD else InputMode.DIRECT
                 modeButton.text = if (inputMode == InputMode.DIRECT) "Touch" else "Trackpad"
@@ -213,22 +239,18 @@ class ViewerScreen(
         }
         ctrlButton.apply {
             text = "Ctrl"
-            textSize = 12f
             setOnClickListener { imeBridge.ctrlSticky = !imeBridge.ctrlSticky; refreshModifierLabels() }
         }
         altButton.apply {
             text = "Alt"
-            textSize = 12f
             setOnClickListener { imeBridge.altSticky = !imeBridge.altSticky; refreshModifierLabels() }
         }
         winButton.apply {
             text = "Win"
-            textSize = 12f
             setOnClickListener { imeBridge.metaSticky = !imeBridge.metaSticky; refreshModifierLabels() }
         }
         rawButton.apply {
             text = "Raw"
-            textSize = 12f
             setOnClickListener { rawScancode = !rawScancode; refreshModifierLabels() }
         }
         val escButton = smallButton("Esc") { sendRawKey(HidUsage.ESCAPE, false, false, false, false) }
@@ -237,25 +259,45 @@ class ViewerScreen(
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(8, 6, 8, 6)
+            setPadding(Cyber.dp(activity, 8), Cyber.dp(activity, 6), Cyber.dp(activity, 8), Cyber.dp(activity, 6))
         }
         listOf<View>(modeButton, ctrlButton, altButton, winButton, rawButton, escButton, tabButton, kbdButton)
             .forEach { row.addView(it) }
         val scroll = HorizontalScrollView(activity).apply {
-            setBackgroundColor(0x99000000.toInt())
+            background = Cyber.rounded(activity, 0xE60D111A.toInt(), 18f, Cyber.BORDER, 1f)
+            isHorizontalScrollBarEnabled = false
             addView(row)
         }
-        root.addView(scroll, FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM))
+        root.addView(
+            scroll,
+            FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply {
+                marginStart = Cyber.dp(activity, 12)
+                marginEnd = Cyber.dp(activity, 12)
+                bottomMargin = Cyber.dp(activity, 14)
+                gravity = Gravity.BOTTOM
+            },
+        )
+        Cyber.applySystemBarPadding(root)
         root.setOnTouchListener(::onTouch)
+    }
+
+    private fun styleToolButton(button: Button) {
+        button.textSize = 12f
+        button.isAllCaps = false
+        button.minWidth = 0
+        button.minimumWidth = 0
+        button.minimumHeight = Cyber.dp(activity, 36)
+        button.stateListAnimator = null
+        button.setPadding(Cyber.dp(activity, 12), Cyber.dp(activity, 4), Cyber.dp(activity, 12), Cyber.dp(activity, 4))
+        button.setTextColor(Cyber.TEXT)
+        button.typeface = Cyber.mono(Typeface.BOLD)
+        button.background = Cyber.rounded(activity, Cyber.CARD_HI, 10f, Cyber.BORDER, 1f)
     }
 
     private fun smallButton(label: String, onClick: () -> Unit): Button =
         Button(activity).apply {
             text = label
-            textSize = 12f
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(18, 8, 18, 8)
+            styleToolButton(this)
             setOnClickListener { onClick() }
         }
 
@@ -431,6 +473,21 @@ class ViewerScreen(
         altButton.text = if (imeBridge.altSticky) "[Alt]" else "Alt"
         winButton.text = if (imeBridge.metaSticky) "[Win]" else "Win"
         rawButton.text = if (rawScancode) "[Raw]" else "Raw"
+        styleActive(ctrlButton, imeBridge.ctrlSticky)
+        styleActive(altButton, imeBridge.altSticky)
+        styleActive(winButton, imeBridge.metaSticky)
+        styleActive(rawButton, rawScancode)
+    }
+
+    private fun styleActive(button: Button, active: Boolean) {
+        button.setTextColor(if (active) Cyber.ACCENT else Cyber.TEXT)
+        button.background = Cyber.rounded(
+            activity,
+            if (active) Cyber.ACCENT_SOFT else Cyber.CARD_HI,
+            10f,
+            if (active) Cyber.ACCENT else Cyber.BORDER,
+            1f,
+        )
     }
 
     private fun showKeyboard() {

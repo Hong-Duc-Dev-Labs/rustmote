@@ -209,11 +209,11 @@ pub fn App() -> impl IntoElement {
     });
 
     let viewport_controller = controller.clone();
-    let base = theme();
+    let footer_controller = controller.clone();
     view()
         .flex_col()
         .size_full()
-        .bg(move || base.background)
+        .bg(rgb(ui::BG))
         .child(header(snapshot))
         .child(
             view()
@@ -225,7 +225,9 @@ pub fn App() -> impl IntoElement {
                     scroll()
                         .w(px(SIDEBAR_LOGICAL_WIDTH))
                         .h_full()
-                        .bg(rgb(0x0f172a))
+                        .bg(rgb(ui::PANEL))
+                        .border_r_1()
+                        .border_r_color(rgb(ui::BORDER))
                         .child(
                             view()
                                 .flex_col()
@@ -250,10 +252,11 @@ pub fn App() -> impl IntoElement {
                         .flex_col()
                         .flex_1()
                         .h_full()
+                        .bg(rgb(ui::BG))
                         .child(gpu_view().flex_1().focusable(true).renderer(move || {
                             ViewportRenderer::new(viewport_controller.main_viewport())
                         }))
-                        .child(viewport_footer(snapshot)),
+                        .child(viewport_footer(footer_controller, snapshot)),
                 ),
         )
 }
@@ -265,9 +268,9 @@ pub fn MonitorWindowRoot() -> impl IntoElement {
         return view()
             .flex_col()
             .size_full()
-            .bg(rgb(0x0b1220))
+            .bg(rgb(ui::BG))
             .p_4()
-            .child(text("Rustmote monitor window context missing").text_color(rgb(0xe2e8f0)))
+            .child(text("Rustmote monitor window context missing").text_color(rgb(ui::TEXT)))
             .into_element();
     };
     let monitor_id = ctx.monitor_id;
@@ -288,7 +291,7 @@ pub fn MonitorWindowRoot() -> impl IntoElement {
     view()
         .flex_col()
         .size_full()
-        .bg(rgb(0x0b1220))
+        .bg(rgb(ui::BG))
         .child(
             view()
                 .flex_row()
@@ -296,7 +299,9 @@ pub fn MonitorWindowRoot() -> impl IntoElement {
                 .justify_between()
                 .h(px(HEADER_LOGICAL_HEIGHT))
                 .px_3()
-                .bg(rgb(0x111a2e))
+                .bg(rgb(ui::PANEL))
+                .border_b_1()
+                .border_b_color(rgb(ui::BORDER))
                 .child(
                     text(move || {
                         let state = snapshot.get();
@@ -309,17 +314,19 @@ pub fn MonitorWindowRoot() -> impl IntoElement {
                             .unwrap_or_else(|| format!("Monitor {monitor_id}"));
                         format!("Rustmote — Monitor {monitor_id}: {name}")
                     })
-                    .text_color(rgb(0xe2e8f0))
-                    .text_sm(),
+                    .text_color(rgb(ui::TEXT))
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD),
                 )
                 .child(
                     text(move || {
                         let _ = snapshot.get();
                         let metrics = shared.metrics();
-                        format!("{} frames", metrics.frames_rendered)
+                        format!("{} FRAMES", metrics.frames_rendered)
                     })
-                    .text_color(rgb(0x94a3b8))
-                    .text_xs(),
+                    .text_color(rgb(ui::ACCENT))
+                    .text_xs()
+                    .font_family(ui::MONO),
                 ),
         )
         .child(
@@ -366,6 +373,49 @@ pub fn SmokeViewportRoot() -> impl IntoElement {
 // UI helpers
 // ---------------------------------------------------------------------------
 
+/// Cyber / Pro Gaming design tokens (Parsec / Moonlight inspired).
+#[cfg(windows)]
+mod ui {
+    pub const BG: u32 = 0x090B10;
+    pub const PANEL: u32 = 0x0D111A;
+    pub const CARD: u32 = 0x131926;
+    pub const CARD_HI: u32 = 0x1A2233;
+    pub const FIELD: u32 = 0x0B1019;
+    pub const BORDER: u32 = 0x1F2A40;
+    pub const ACCENT: u32 = 0x00E5FF;
+    pub const ACCENT_HI: u32 = 0x5CF2FF;
+    pub const ACCENT_SOFT: u32 = 0x0C2E38;
+    pub const VIOLET: u32 = 0x8B5CF6;
+    pub const VIOLET_SOFT: u32 = 0x241A3D;
+    pub const EMERALD: u32 = 0x10B981;
+    pub const EMERALD_SOFT: u32 = 0x0C2E27;
+    pub const AMBER: u32 = 0xF59E0B;
+    pub const AMBER_SOFT: u32 = 0x3A2A0C;
+    pub const CORAL: u32 = 0xFB7185;
+    pub const CORAL_SOFT: u32 = 0x3A1A22;
+    pub const TEXT: u32 = 0xE6EDF7;
+    pub const TEXT_DIM: u32 = 0x9FB0CC;
+    pub const MUTED: u32 = 0x6B7C99;
+    pub const MONO: &str = "Cascadia Mono";
+}
+
+#[cfg(windows)]
+fn status_dot(color: u32) -> View {
+    view()
+        .w(px(8.0))
+        .h(px(8.0))
+        .rounded_full()
+        .bg(rgb(color))
+}
+
+#[cfg(windows)]
+fn chip_label(label: impl Into<String>, color: u32) -> Text {
+    text(label.into())
+        .text_xs()
+        .font_family(ui::MONO)
+        .text_color(rgb(color))
+}
+
 #[cfg(windows)]
 fn short_endpoint(id: &str) -> String {
     if id.len() <= 18 {
@@ -378,18 +428,48 @@ fn short_endpoint(id: &str) -> String {
 #[cfg(windows)]
 fn action_button(label: impl Into<String>, primary: bool, on_press: impl Fn() + 'static) -> View {
     let label: String = label.into();
-    let background = if primary {
-        rgb(0x2563eb)
+    let (bg, bg_hover, border, fg) = if primary {
+        (ui::ACCENT, ui::ACCENT_HI, ui::ACCENT, ui::BG)
     } else {
-        rgb(0x334155)
+        (ui::CARD_HI, 0x22304A, ui::BORDER, ui::TEXT)
     };
     view()
         .px_3()
         .py_1()
-        .rounded_md()
-        .bg(background)
+        .rounded_lg()
+        .bg(rgb(bg))
+        .border_1()
+        .border_color(rgb(border))
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(bg_hover)))
         .on_press(move || on_press())
-        .child(text(label).text_color(rgb(0xf8fafc)).text_sm())
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(fg)),
+        )
+}
+
+#[cfg(windows)]
+fn ghost_button(label: impl Into<String>, fg: u32, hover_bg: u32, on_press: impl Fn() + 'static) -> View {
+    let label: String = label.into();
+    view()
+        .px_3()
+        .py_1()
+        .rounded_lg()
+        .bg(rgb(ui::FIELD))
+        .border_1()
+        .border_color(rgb(ui::BORDER))
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover_bg)).border_color(rgb(fg)))
+        .on_press(move || on_press())
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(fg)),
+        )
 }
 
 #[cfg(windows)]
@@ -398,13 +478,51 @@ fn section_card() -> View {
         .flex_col()
         .gap_2()
         .p_3()
-        .rounded_lg()
-        .bg(rgb(0x1e293b))
+        .rounded_xl()
+        .bg(rgb(ui::CARD))
+        .border_1()
+        .border_color(rgb(ui::BORDER))
 }
 
 #[cfg(windows)]
-fn section_title(title: &'static str) -> Text {
-    text(title).text_color(rgb(0xe2e8f0)).text_sm()
+fn section_title(title: &'static str) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            view()
+                .w(px(3.0))
+                .h(px(12.0))
+                .rounded_full()
+                .bg(rgb(ui::ACCENT)),
+        )
+        .child(
+            text(title.to_uppercase())
+                .text_xs()
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(ui::TEXT)),
+        )
+}
+
+#[cfg(windows)]
+fn text_field(value: Signal<String>, placeholder: &'static str) -> View {
+    view()
+        .px_3()
+        .py_2()
+        .rounded_lg()
+        .bg(rgb(ui::FIELD))
+        .border_1()
+        .border_color(rgb(ui::BORDER))
+        .hover(|s| s.border_color(rgb(ui::ACCENT)))
+        .child(
+            input()
+                .value(value)
+                .placeholder(placeholder)
+                .text_color(rgb(ui::TEXT))
+                .placeholder_color(rgb(ui::MUTED))
+                .on_change(move |v: &str| value.set(v.to_string())),
+        )
 }
 
 #[cfg(windows)]
@@ -416,19 +534,113 @@ fn header(snapshot: Signal<AppSnapshot>) -> View {
         .h(px(HEADER_LOGICAL_HEIGHT))
         .w_full()
         .px_4()
-        .bg(rgb(0x111a2e))
-        .child(text(APP_TITLE).text_color(rgb(0xf8fafc)).text_lg())
+        .bg(rgb(ui::PANEL))
+        .border_b_1()
+        .border_b_color(rgb(ui::BORDER))
         .child(
-            text(move || {
-                let state = snapshot.get();
-                format!(
-                    "Host: {} | Endpoint: {}",
-                    if state.hosting { "ON" } else { "OFF" },
-                    short_endpoint(&state.endpoint_id)
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    view()
+                        .w(px(14.0))
+                        .h(px(14.0))
+                        .rounded_md()
+                        .bg(rgb(ui::ACCENT)),
                 )
-            })
-            .text_color(rgb(0x94a3b8))
-            .text_xs(),
+                .child(
+                    text(APP_TITLE)
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(ui::TEXT)),
+                )
+                .child(
+                    text("REMOTE DESKTOP")
+                        .text_xs()
+                        .font_family(ui::MONO)
+                        .text_color(rgb(ui::MUTED)),
+                ),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(move || {
+                            if snapshot.get().hosting {
+                                rgb(ui::EMERALD_SOFT)
+                            } else {
+                                rgb(ui::CARD_HI)
+                            }
+                        })
+                        .border_1()
+                        .border_color(move || {
+                            if snapshot.get().hosting {
+                                rgb(ui::EMERALD)
+                            } else {
+                                rgb(ui::BORDER)
+                            }
+                        })
+                        .child(
+                            view()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .bg(move || {
+                                    if snapshot.get().hosting {
+                                        rgb(ui::EMERALD)
+                                    } else {
+                                        rgb(ui::MUTED)
+                                    }
+                                }),
+                        )
+                        .child(
+                            text(move || {
+                                if snapshot.get().hosting {
+                                    "HOST ONLINE".to_string()
+                                } else {
+                                    "HOST OFFLINE".to_string()
+                                }
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                if snapshot.get().hosting {
+                                    rgb(ui::EMERALD)
+                                } else {
+                                    rgb(ui::TEXT_DIM)
+                                }
+                            }),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(rgb(ui::FIELD))
+                        .border_1()
+                        .border_color(rgb(ui::BORDER))
+                        .child(chip_label("ENDPOINT", ui::MUTED))
+                        .child(
+                            text(move || short_endpoint(&snapshot.get().endpoint_id))
+                                .text_xs()
+                                .font_family(ui::MONO)
+                                .text_color(rgb(ui::TEXT)),
+                        ),
+                ),
         )
 }
 
@@ -443,17 +655,37 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
     let vdd_remove_controller = controller.clone();
     let vdd_side_controller = controller.clone();
     section_card()
-        .child(section_title("Host mode"))
+        .child(section_title("Host Mode"))
         .child(
-            text(move || snapshot.get().host_status)
-                .text_color(rgb(0x94a3b8))
-                .text_xs(),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    view()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded_full()
+                        .bg(move || {
+                            if snapshot.get().hosting {
+                                rgb(ui::EMERALD)
+                            } else {
+                                rgb(ui::MUTED)
+                            }
+                        }),
+                )
+                .child(
+                    text(move || snapshot.get().host_status)
+                        .text_xs()
+                        .text_color(rgb(ui::TEXT_DIM)),
+                ),
         )
         .child(
             view()
                 .flex_row()
                 .gap_2()
                 .items_center()
+                .flex_wrap()
                 .child(when(
                     move || !snapshot.get().hosting,
                     move || {
@@ -467,7 +699,7 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                     move || snapshot.get().hosting,
                     move || {
                         let controller = tray_controller_off.clone();
-                        action_button("Stop Host", false, move || {
+                        ghost_button("Stop Host", ui::CORAL, ui::CORAL_SOFT, move || {
                             controller.toggle_host();
                         })
                     },
@@ -477,88 +709,175 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                         log::warn!("open pairing: {err}");
                     }
                 }))
-                .child(action_button("Close Pairing", false, move || {
-                    close_controller.close_pairing_window();
-                })),
-        )
-        .child(
-            view().flex_row().gap_2().items_center().child(
-                view()
-                    .px_3()
-                    .py_1()
-                    .rounded_md()
-                    .bg(rgb(0x334155))
-                    .on_press(move || {
-                        let now = snapshot.get_untracked().minimize_to_tray;
-                        tray_controller_toggle.set_minimize_to_tray(!now);
-                    })
-                    .child(
-                        text(move || {
-                            if snapshot.get().minimize_to_tray {
-                                "Close to tray: ON"
-                            } else {
-                                "Close to tray: OFF"
-                            }
-                        })
-                        .text_color(rgb(0xf8fafc))
-                        .text_xs(),
-                    ),
-            ),
-        )
-        .child(
-            text(move || {
-                let state = snapshot.get();
-                format!(
-                    "Active viewers: {} | Endpoint: {}",
-                    state.host_sessions, state.endpoint_id
-                )
-            })
-            .text_color(rgb(0x64748b))
-            .text_xs(),
-        )
-        .child(
-            text(move || {
-                let state = snapshot.get();
-                let active = if state.vdd_active > 0 {
-                    format!(" · {} active", state.vdd_active)
-                } else {
-                    String::new()
-                };
-                format!("Extended Display: {}{}", state.vdd_status, active)
-            })
-            .text_color(rgb(0x94a3b8))
-            .text_xs(),
+                .child(ghost_button(
+                    "Close Pairing",
+                    ui::TEXT_DIM,
+                    ui::CARD_HI,
+                    move || {
+                        close_controller.close_pairing_window();
+                    },
+                )),
         )
         .child(
             view()
-                .flex_row()
-                .flex_wrap()
+                .flex_col()
                 .gap_2()
-                .items_center()
-                .child(action_button("Install SudoVDA…", false, move || {
-                    vdd_install_controller.open_vdd_install_page();
-                }))
-                .child(action_button("Remove Virtual Displays", false, move || {
-                    vdd_remove_controller.remove_virtual_displays();
-                }))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(status_dot(ui::ACCENT))
+                        .child(
+                            text(move || {
+                                let state = snapshot.get();
+                                format!(
+                                    "VIEWERS {}  ·  {}",
+                                    state.host_sessions,
+                                    short_endpoint(&state.endpoint_id)
+                                )
+                            })
+                            .text_xs()
+                            .font_family(ui::MONO)
+                            .text_color(rgb(ui::TEXT_DIM)),
+                        ),
+                )
                 .child(
                     view()
                         .px_3()
                         .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x334155))
+                        .rounded_full()
+                        .bg(move || {
+                            if snapshot.get().minimize_to_tray {
+                                rgb(ui::VIOLET_SOFT)
+                            } else {
+                                rgb(ui::FIELD)
+                            }
+                        })
+                        .border_1()
+                        .border_color(move || {
+                            if snapshot.get().minimize_to_tray {
+                                rgb(ui::VIOLET)
+                            } else {
+                                rgb(ui::BORDER)
+                            }
+                        })
+                        .cursor_pointer()
                         .on_press(move || {
-                            vdd_side_controller.cycle_vdd_default_side();
+                            let now = snapshot.get_untracked().minimize_to_tray;
+                            tray_controller_toggle.set_minimize_to_tray(!now);
                         })
                         .child(
                             text(move || {
-                                format!(
-                                    "Extended side: {}",
-                                    snapshot.get().vdd_side
-                                )
+                                if snapshot.get().minimize_to_tray {
+                                    "CLOSE TO TRAY  ON"
+                                } else {
+                                    "CLOSE TO TRAY  OFF"
+                                }
                             })
-                            .text_color(rgb(0xf8fafc))
-                            .text_xs(),
+                            .text_xs()
+                            .font_family(ui::MONO)
+                            .text_color(move || {
+                                if snapshot.get().minimize_to_tray {
+                                    rgb(ui::VIOLET)
+                                } else {
+                                    rgb(ui::MUTED)
+                                }
+                            }),
+                        ),
+                ),
+        )
+        // Extended Display (SudoVDA) status card
+        .child(
+            view()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded_lg()
+                .bg(rgb(ui::FIELD))
+                .border_1()
+                .border_color(rgb(ui::BORDER))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap_2()
+                                .child(status_dot(ui::VIOLET))
+                                .child(
+                                    text("EXTENDED DISPLAY · SudoVDA")
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family(ui::MONO)
+                                        .text_color(rgb(ui::TEXT)),
+                                ),
+                        )
+                        .child(
+                            text(move || {
+                                let active = snapshot.get().vdd_active;
+                                if active > 0 {
+                                    format!("{active} ACTIVE")
+                                } else {
+                                    "IDLE".to_string()
+                                }
+                            })
+                            .text_xs()
+                            .font_family(ui::MONO)
+                            .text_color(move || {
+                                if snapshot.get().vdd_active > 0 {
+                                    rgb(ui::EMERALD)
+                                } else {
+                                    rgb(ui::MUTED)
+                                }
+                            }),
+                        ),
+                )
+                .child(
+                    text(move || snapshot.get().vdd_status)
+                        .text_xs()
+                        .text_color(rgb(ui::TEXT_DIM)),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_2()
+                        .items_center()
+                        .child(action_button("Install SudoVDA…", false, move || {
+                            vdd_install_controller.open_vdd_install_page();
+                        }))
+                        .child(ghost_button(
+                            "Remove Virtual Displays",
+                            ui::CORAL,
+                            ui::CORAL_SOFT,
+                            move || {
+                                vdd_remove_controller.remove_virtual_displays();
+                            },
+                        ))
+                        .child(
+                            view()
+                                .px_3()
+                                .py_1()
+                                .rounded_lg()
+                                .bg(rgb(ui::CARD_HI))
+                                .border_1()
+                                .border_color(rgb(ui::BORDER))
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    vdd_side_controller.cycle_vdd_default_side();
+                                })
+                                .child(
+                                    text(move || {
+                                        format!("SIDE  {}", snapshot.get().vdd_side)
+                                    })
+                                    .text_xs()
+                                    .font_family(ui::MONO)
+                                    .text_color(rgb(ui::TEXT)),
+                                ),
                         ),
                 ),
         )
@@ -572,48 +891,95 @@ fn pairing_section(
 ) -> impl IntoElement {
     let open_controller = controller.clone();
     section_card()
-        .child(section_title("Host pairing (QR + PIN + SAS)"))
+        .child(section_title("Host Pairing · QR + PIN + SAS"))
         .child(when(
             move || snapshot.get().pairing.is_some(),
             move || {
                 let controller = controller.clone();
                 view()
                     .flex_col()
-                    .gap_2()
+                    .gap_3()
                     .child(
-                        text(move || {
-                            let state = snapshot.get();
-                            state
-                                .pairing
-                                .as_ref()
-                                .map(|pairing| {
-                                    let card = pairing_countdown_line(pairing);
-                                    format!("PIN: {} | {}", pairing.pin, card)
-                                })
-                                .unwrap_or_default()
-                        })
-                        .text_color(rgb(0x38bdf8))
-                        .text_base(),
+                        view()
+                            .flex_row()
+                            .gap_3()
+                            .items_center()
+                            .child(
+                                view()
+                                    .p_2()
+                                    .rounded_lg()
+                                    .bg(rgb(0xFFFFFF))
+                                    .border_1()
+                                    .border_color(rgb(ui::ACCENT))
+                                    .child(dynamic(move || {
+                                        let state = snapshot.get();
+                                        let Some(pairing) = state.pairing.as_ref() else {
+                                            return text("").into_element();
+                                        };
+                                        if pairing.qr_svg.is_empty() {
+                                            let reason = pairing
+                                                .qr_error
+                                                .clone()
+                                                .unwrap_or_else(|| "QR unavailable".to_string());
+                                            return text(reason)
+                                                .text_color(rgb(ui::CORAL))
+                                                .into_element();
+                                        }
+                                        svg(ImageSrc::svg_markup(&pairing.qr_svg))
+                                            .w(px(168.0))
+                                            .h(px(168.0))
+                                            .into_element()
+                                    })),
+                            )
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .gap_2()
+                                    .flex_1()
+                                    .child(
+                                        text("PAIRING PIN")
+                                            .text_xs()
+                                            .font_family(ui::MONO)
+                                            .text_color(rgb(ui::MUTED)),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            let state = snapshot.get();
+                                            state
+                                                .pairing
+                                                .as_ref()
+                                                .map(|pairing| {
+                                                    pairing
+                                                        .pin
+                                                        .chars()
+                                                        .collect::<Vec<_>>()
+                                                        .chunks(3)
+                                                        .map(|c| c.iter().collect::<String>())
+                                                        .collect::<Vec<_>>()
+                                                        .join(" ")
+                                                })
+                                                .unwrap_or_default()
+                                        })
+                                        .text_2xl()
+                                        .font_weight(FontWeight::BOLD)
+                                        .font_family(ui::MONO)
+                                        .text_color(rgb(ui::ACCENT)),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            let state = snapshot.get();
+                                            state
+                                                .pairing
+                                                .as_ref()
+                                                .map(pairing_countdown_line)
+                                                .unwrap_or_default()
+                                        })
+                                        .text_xs()
+                                        .font_family(ui::MONO)
+                                        .text_color(rgb(ui::AMBER)),
+                                    ),
+                            ),
                     )
-                    .child(dynamic(move || {
-                        let state = snapshot.get();
-                        let Some(pairing) = state.pairing.as_ref() else {
-                            return text("").into_element();
-                        };
-                        if pairing.qr_svg.is_empty() {
-                            let reason = pairing
-                                .qr_error
-                                .clone()
-                                .unwrap_or_else(|| "QR unavailable".to_string());
-                            return text(reason)
-                                .text_color(rgb(0xf87171))
-                                .into_element();
-                        }
-                        svg(ImageSrc::svg_markup(&pairing.qr_svg))
-                            .w(px(220.0))
-                            .h(px(220.0))
-                            .into_element()
-                    }))
                     .child(
                         text(move || {
                             let state = snapshot.get();
@@ -622,30 +988,55 @@ fn pairing_section(
                                 .as_ref()
                                 .map(|pairing| {
                                     if pairing.rotated {
-                                        "PIN rotated after a failed attempt; QR ticket was reissued".to_string()
+                                        "PIN rotated after a failed attempt; QR ticket was reissued.".to_string()
                                     } else {
-                                        "Scan the QR ticket (60 s) or type the 6-digit PIN on the other device".to_string()
+                                        "Scan the QR ticket (60 s) or type the 6-digit PIN on the other device. Match the 4-digit SAS before approving.".to_string()
                                     }
                                 })
                                 .unwrap_or_default()
                         })
-                        .text_color(rgb(0x94a3b8))
+                        .text_color(rgb(ui::TEXT_DIM))
                         .text_xs(),
                     )
-                    .child(action_button("Regenerate Window", false, move || {
-                        if let Err(err) = controller.open_pairing_window() {
-                            log::warn!("regenerate pairing window: {err}");
-                        }
-                    }))
+                    .child(
+                        view().flex_row().gap_2().child(action_button(
+                            "Regenerate Window",
+                            false,
+                            move || {
+                                if let Err(err) = controller.open_pairing_window() {
+                                    log::warn!("regenerate pairing window: {err}");
+                                }
+                            },
+                        )),
+                    )
             },
         ))
         .child(when(
             move || snapshot.get().pairing.is_none(),
             move || {
-                view().flex_col().gap_1()
+                view().flex_col().gap_2()
                     .child(
-                        text("No pairing window open. Start Host, then Open Pairing to show a QR + 6-digit PIN.")
-                            .text_color(rgb(0x94a3b8))
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .rounded_full()
+                            .bg(rgb(ui::AMBER_SOFT))
+                            .border_1()
+                            .border_color(rgb(ui::AMBER))
+                            .child(status_dot(ui::AMBER))
+                            .child(
+                                text("NO ACTIVE PAIRING WINDOW")
+                                    .text_xs()
+                                    .font_family(ui::MONO)
+                                    .text_color(rgb(ui::AMBER)),
+                            ),
+                    )
+                    .child(
+                        text("Start Host, then Open Pairing to show a QR + 6-digit PIN.")
+                            .text_color(rgb(ui::TEXT_DIM))
                             .text_xs(),
                     )
                     .child({
@@ -659,23 +1050,12 @@ fn pairing_section(
             },
         ))
         .child(
-            text("Viewer QR payload (paste a host QR string):")
-                .text_color(rgb(0x94a3b8))
-                .text_xs(),
+            text("VIEWER QR PAYLOAD")
+                .text_xs()
+                .font_family(ui::MONO)
+                .text_color(rgb(ui::MUTED)),
         )
-        .child(
-            view()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .bg(rgb(0x0f172a))
-                .child(
-                    input()
-                        .value(qr_input)
-                        .placeholder("Paste QR pairing JSON")
-                        .on_change(move |value: &str| qr_input.set(value.to_string())),
-                ),
-        )
+        .child(text_field(qr_input, "Paste QR pairing JSON"))
 }
 
 #[cfg(windows)]
@@ -700,18 +1080,25 @@ fn pairing_countdown_line(pairing: &PairingUi) -> String {
 fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
     let seed_controller = controller.clone();
     section_card()
-        .child(section_title("Incoming peer approval (SAS)"))
+        .child(section_title("Incoming Peer Approval · SAS"))
         .child(
-            text(move || {
-                let pending = snapshot.get().pending_approvals.len();
-                if pending == 0 {
-                    "No pending pairing requests".to_string()
-                } else {
-                    format!("{pending} pending — compare the 4-digit SAS with the other device")
-                }
-            })
-            .text_color(rgb(0x94a3b8))
-            .text_xs(),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(status_dot(ui::VIOLET))
+                .child(
+                    text(move || {
+                        let pending = snapshot.get().pending_approvals.len();
+                        if pending == 0 {
+                            "No pending pairing requests".to_string()
+                        } else {
+                            format!("{pending} pending — compare the 4-digit SAS with the other device")
+                        }
+                    })
+                    .text_color(rgb(ui::TEXT_DIM))
+                    .text_xs(),
+                ),
         )
         .child(each(
             move || snapshot.get().pending_approvals,
@@ -721,31 +1108,78 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                 let reject_controller = seed_controller.clone();
                 view()
                     .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(0x0f172a))
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(ui::FIELD))
+                    .border_1()
+                    .border_color(rgb(ui::VIOLET))
                     .child(
-                        text(move || {
-                            let request = pending.get();
-                            format!(
-                                "{} [{}] SAS {:04}",
-                                request.device_name,
-                                pairing_view::pair_mode_label(request.mode),
-                                request.sas
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(move || pending.get().device_name.clone())
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ui::TEXT)),
                             )
-                        })
-                        .text_color(rgb(0xf8fafc))
-                        .text_xs(),
-                    )
-                    .child(
-                        text(move || short_endpoint(&pending.get().endpoint_id))
-                            .text_color(rgb(0x64748b))
-                            .text_xs(),
+                            .child(
+                                text(move || {
+                                    pairing_view::pair_mode_label(pending.get().mode).to_string()
+                                })
+                                .text_xs()
+                                .font_family(ui::MONO)
+                                .text_color(rgb(ui::VIOLET)),
+                            ),
                     )
                     .child(
                         view()
                             .flex_row()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        text("SAS CODE")
+                                            .text_xs()
+                                            .font_family(ui::MONO)
+                                            .text_color(rgb(ui::MUTED)),
+                                    )
+                                    .child(
+                                        text(move || format!("{:04}", pending.get().sas))
+                                            .text_2xl()
+                                            .font_weight(FontWeight::BOLD)
+                                            .font_family(ui::MONO)
+                                            .text_color(rgb(ui::VIOLET)),
+                                    ),
+                            )
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .gap_1()
+                                    .flex_1()
+                                    .child(
+                                        text("ENDPOINT")
+                                            .text_xs()
+                                            .font_family(ui::MONO)
+                                            .text_color(rgb(ui::MUTED)),
+                                    )
+                                    .child(
+                                        text(move || short_endpoint(&pending.get().endpoint_id))
+                                            .text_xs()
+                                            .font_family(ui::MONO)
+                                            .text_color(rgb(ui::TEXT_DIM)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
                             .gap_2()
                             .child(action_button("Approve (SAS matches)", true, move || {
                                 approve_controller.approve_pairing(
@@ -753,9 +1187,15 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                                     PeerPermissions::ALL.bits(),
                                 );
                             }))
-                            .child(action_button("Reject", false, move || {
-                                reject_controller.approve_pairing(pending.get_untracked().id, 0);
-                            })),
+                            .child(ghost_button(
+                                "Reject",
+                                ui::CORAL,
+                                ui::CORAL_SOFT,
+                                move || {
+                                    reject_controller
+                                        .approve_pairing(pending.get_untracked().id, 0);
+                                },
+                            )),
                     )
             },
         ))
@@ -765,18 +1205,25 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
 fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
     let row_controller = controller.clone();
     section_card()
-        .child(section_title("Paired devices & permissions"))
+        .child(section_title("Paired Devices · ACL"))
         .child(
-            text(move || {
-                let peers = &snapshot.get().peers;
-                if peers.is_empty() {
-                    "No paired devices yet".to_string()
-                } else {
-                    format!("{} paired device(s)", peers.len())
-                }
-            })
-            .text_color(rgb(0x94a3b8))
-            .text_xs(),
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(status_dot(ui::ACCENT))
+                .child(
+                    text(move || {
+                        let peers = &snapshot.get().peers;
+                        if peers.is_empty() {
+                            "No paired devices yet".to_string()
+                        } else {
+                            format!("{} paired device(s)", peers.len())
+                        }
+                    })
+                    .text_color(rgb(ui::TEXT_DIM))
+                    .text_xs(),
+                ),
         )
         .child(each(
             move || snapshot.get().peers,
@@ -787,37 +1234,89 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                 let perm_controller = row_controller.clone();
                 view()
                     .flex_col()
-                    .gap_1()
-                    .p_2()
-                    .rounded_md()
-                    .bg(rgb(0x0f172a))
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(rgb(ui::FIELD))
+                    .border_1()
+                    .border_color(rgb(ui::BORDER))
+                    .hover(|s| s.border_color(rgb(ui::ACCENT)))
                     .child(
-                        text(move || {
-                            let p = peer.get();
-                            format!(
-                                "{} {}",
-                                p.display_name,
-                                if p.online {
-                                    "● online"
-                                } else {
-                                    "○ offline"
-                                }
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(move || peer.get().display_name.clone())
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(ui::TEXT)),
                             )
-                        })
-                        .text_color(rgb(0xf8fafc))
-                        .text_xs(),
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_full()
+                                    .bg(move || {
+                                        if peer.get().online {
+                                            rgb(ui::EMERALD_SOFT)
+                                        } else {
+                                            rgb(ui::CARD_HI)
+                                        }
+                                    })
+                                    .child(
+                                        view()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(move || {
+                                                if peer.get().online {
+                                                    rgb(ui::EMERALD)
+                                                } else {
+                                                    rgb(ui::MUTED)
+                                                }
+                                            }),
+                                    )
+                                    .child(
+                                        text(move || {
+                                            if peer.get().online {
+                                                "ONLINE".to_string()
+                                            } else {
+                                                "OFFLINE".to_string()
+                                            }
+                                        })
+                                        .text_xs()
+                                        .font_family(ui::MONO)
+                                        .text_color(move || {
+                                            if peer.get().online {
+                                                rgb(ui::EMERALD)
+                                            } else {
+                                                rgb(ui::MUTED)
+                                            }
+                                        }),
+                                    ),
+                            ),
                     )
                     .child(
-                        text(move || {
-                            let p = peer.get();
-                            format!(
-                                "{} | perms 0x{:02x}",
-                                short_endpoint(&p.endpoint_id),
-                                p.permissions
+                        view()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                text(move || short_endpoint(&peer.get().endpoint_id))
+                                    .text_xs()
+                                    .font_family(ui::MONO)
+                                    .text_color(rgb(ui::MUTED)),
                             )
-                        })
-                        .text_color(rgb(0x64748b))
-                        .text_xs(),
+                            .child(
+                                text(move || format!("0x{:02x}", peer.get().permissions))
+                                    .text_xs()
+                                    .font_family(ui::MONO)
+                                    .text_color(rgb(ui::TEXT_DIM)),
+                            ),
                     )
                     .child(
                         view()
@@ -837,6 +1336,7 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                     .child(
                         view()
                             .flex_row()
+                            .flex_wrap()
                             .gap_2()
                             .child(action_button("Connect", true, move || {
                                 let id = peer.get_untracked().endpoint_id;
@@ -844,12 +1344,17 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                                     log::warn!("connect peer: {err}");
                                 }
                             }))
-                            .child(action_button("Revoke", false, move || {
-                                let id = peer.get_untracked().endpoint_id;
-                                if let Err(err) = revoke_controller.revoke_peer(&id) {
-                                    log::warn!("revoke peer: {err}");
-                                }
-                            })),
+                            .child(ghost_button(
+                                "Revoke",
+                                ui::CORAL,
+                                ui::CORAL_SOFT,
+                                move || {
+                                    let id = peer.get_untracked().endpoint_id;
+                                    if let Err(err) = revoke_controller.revoke_peer(&id) {
+                                        log::warn!("revoke peer: {err}");
+                                    }
+                                },
+                            )),
                     )
             },
         ))
@@ -867,12 +1372,22 @@ fn perm_button(
         .px_2()
         .py_1()
         .rounded_md()
+        .border_1()
+        .cursor_pointer()
         .bg(move || {
             let p = peer.get();
             if p.permissions & bit != 0 {
-                rgb(0x166534)
+                rgb(ui::ACCENT_SOFT)
             } else {
-                rgb(0x334155)
+                rgb(ui::CARD_HI)
+            }
+        })
+        .border_color(move || {
+            let p = peer.get();
+            if p.permissions & bit != 0 {
+                rgb(ui::ACCENT)
+            } else {
+                rgb(ui::BORDER)
             }
         })
         .on_press(move || {
@@ -886,8 +1401,63 @@ fn perm_button(
                 log::warn!("set permissions: {err}");
             }
         })
-        .child(text(label).text_color(rgb(0xf8fafc)).text_xs())
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .font_family(ui::MONO)
+                .text_color(move || {
+                    let p = peer.get();
+                    if p.permissions & bit != 0 {
+                        rgb(ui::ACCENT)
+                    } else {
+                        rgb(ui::MUTED)
+                    }
+                }),
+        )
         .into_element()
+}
+
+#[cfg(windows)]
+fn toggle_chip(
+    label: &'static str,
+    active: impl Fn() -> bool + Copy + 'static,
+    on_press: impl Fn() + 'static,
+) -> View {
+    view()
+        .px_3()
+        .py_1()
+        .rounded_lg()
+        .border_1()
+        .cursor_pointer()
+        .bg(move || {
+            if active() {
+                rgb(ui::ACCENT_SOFT)
+            } else {
+                rgb(ui::CARD_HI)
+            }
+        })
+        .border_color(move || {
+            if active() {
+                rgb(ui::ACCENT)
+            } else {
+                rgb(ui::BORDER)
+            }
+        })
+        .hover(|s| s.border_color(rgb(ui::ACCENT)))
+        .on_press(move || on_press())
+        .child(
+            text(label)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || {
+                    if active() {
+                        rgb(ui::ACCENT)
+                    } else {
+                        rgb(ui::TEXT_DIM)
+                    }
+                }),
+        )
 }
 
 #[cfg(windows)]
@@ -910,69 +1480,97 @@ fn viewer_section(
     let prev_controller = controller.clone();
     let next_controller = controller.clone();
     section_card()
-        .child(section_title("Viewer — connect to Android / Windows host"))
+        .child(section_title("Viewer · Connect To Host"))
         .child(
-            text(move || {
-                let state = snapshot.get();
-                format!(
-                    "{} | peer: {}",
-                    state.viewer.status,
-                    if state.viewer.peer_name.is_empty() {
-                        "—".to_string()
-                    } else {
-                        state.viewer.peer_name.clone()
-                    }
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    view()
+                        .w(px(8.0))
+                        .h(px(8.0))
+                        .rounded_full()
+                        .bg(move || {
+                            let viewer = &snapshot.get().viewer;
+                            if viewer.connected {
+                                rgb(ui::EMERALD)
+                            } else if viewer.connecting {
+                                rgb(ui::AMBER)
+                            } else {
+                                rgb(ui::MUTED)
+                            }
+                        }),
                 )
-            })
-            .text_color(rgb(0x38bdf8))
-            .text_xs(),
+                .child(
+                    text(move || {
+                        let state = snapshot.get();
+                        format!(
+                            "{}  ·  peer: {}",
+                            state.viewer.status,
+                            if state.viewer.peer_name.is_empty() {
+                                "—".to_string()
+                            } else {
+                                state.viewer.peer_name.clone()
+                            }
+                        )
+                    })
+                    .text_xs()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(ui::ACCENT)),
+                ),
         )
         .child(
-            text(move || {
-                let state = snapshot.get();
-                let sas = state
-                    .viewer
-                    .sas
-                    .map(|sas| format!("{sas:04}"))
-                    .unwrap_or_else(|| "—".to_string());
-                format!(
-                    "SAS: {} | host caps 0x{:02x}",
-                    sas, state.viewer.host_capabilities
+            view()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(chip_label("SAS", ui::MUTED))
+                        .child(
+                            text(move || {
+                                snapshot
+                                    .get()
+                                    .viewer
+                                    .sas
+                                    .map(|sas| format!("{sas:04}"))
+                                    .unwrap_or_else(|| "————".to_string())
+                            })
+                            .text_sm()
+                            .font_weight(FontWeight::BOLD)
+                            .font_family(ui::MONO)
+                            .text_color(rgb(ui::VIOLET)),
+                        ),
                 )
-            })
-            .text_color(rgb(0x94a3b8))
-            .text_xs(),
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(chip_label("HOST CAPS", ui::MUTED))
+                        .child(
+                            text(move || {
+                                format!("0x{:02x}", snapshot.get().viewer.host_capabilities)
+                            })
+                            .text_xs()
+                            .font_family(ui::MONO)
+                            .text_color(rgb(ui::TEXT_DIM)),
+                        ),
+                ),
         )
         .child(
             view()
                 .flex_col()
-                .gap_1()
-                .child(
-                    view()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x0f172a))
-                        .child(
-                            input()
-                                .value(endpoint_input)
-                                .placeholder("Host EndpointId (or pick a paired device)")
-                                .on_change(move |value: &str| endpoint_input.set(value.to_string())),
-                        ),
-                )
-                .child(
-                    view()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(rgb(0x0f172a))
-                        .child(
-                            input()
-                                .value(pin_input)
-                                .placeholder("6-digit pairing PIN")
-                                .on_change(move |value: &str| pin_input.set(value.to_string())),
-                        ),
-                )
+                .gap_2()
+                .child(text_field(
+                    endpoint_input,
+                    "Host EndpointId (or pick a paired device)",
+                ))
+                .child(text_field(pin_input, "6-digit pairing PIN"))
                 .child(
                     view()
                         .flex_row()
@@ -997,9 +1595,14 @@ fn viewer_section(
                                 log::warn!("connect: {err}");
                             }
                         }))
-                        .child(action_button("Disconnect", false, move || {
-                            disconnect_controller.disconnect_viewer();
-                        })),
+                        .child(ghost_button(
+                            "Disconnect",
+                            ui::CORAL,
+                            ui::CORAL_SOFT,
+                            move || {
+                                disconnect_controller.disconnect_viewer();
+                            },
+                        )),
                 ),
         )
         // Monitor switcher
@@ -1009,25 +1612,30 @@ fn viewer_section(
                 .items_center()
                 .gap_2()
                 .flex_wrap()
-                .child(action_button("◀ Prev", false, move || prev_controller.cycle_monitor(-1)))
+                .child(action_button("◀ Prev", false, move || {
+                    prev_controller.cycle_monitor(-1);
+                }))
                 .child(
                     text(move || {
                         let state = snapshot.get();
                         if state.viewer.monitors.is_empty() {
-                            "Monitors: —".to_string()
+                            "MONITORS —".to_string()
                         } else {
                             format!(
-                                "Monitor {}/{} (active {})",
+                                "MON {}/{} · ACTIVE {}",
                                 state.viewer.selected_monitor,
                                 state.viewer.monitors.len(),
                                 state.viewer.active_monitor
                             )
                         }
                     })
-                    .text_color(rgb(0xe2e8f0))
-                    .text_xs(),
+                    .text_xs()
+                    .font_family(ui::MONO)
+                    .text_color(rgb(ui::TEXT)),
                 )
-                .child(action_button("Next ▶", false, move || next_controller.cycle_monitor(1))),
+                .child(action_button("Next ▶", false, move || {
+                    next_controller.cycle_monitor(1);
+                })),
         )
         .child(each(
             move || snapshot.get().viewer.monitors,
@@ -1035,27 +1643,56 @@ fn viewer_section(
             move |monitor, _index| monitor_button(monitor, monitor_controller.clone()),
         ))
         .child(
-            text("Hotkeys: Ctrl+Alt+1..9 switch monitor | Ctrl+Alt+←/→ prev/next | Ctrl+Alt+Shift+D HUD | Ctrl+Alt+Shift+R Raw Scancode")
-                .text_color(rgb(0x64748b))
-                .text_xs(),
-        )
-        .child(
             view()
                 .flex_row()
                 .gap_2()
                 .flex_wrap()
-                .child(action_button("Toggle Raw Scancode", false, move || {
-                    raw_controller.toggle_raw_scancode();
-                }))
-                .child(action_button("Toggle HUD", false, move || {
-                    hud_controller.toggle_hud();
-                }))
-                .child(action_button("1-Window-Per-Monitor", false, move || {
-                    multi_controller.toggle_multi_window();
-                }))
-                .child(action_button("Mouse Capture", false, move || {
-                    pointer_controller.toggle_pointer_capture();
-                })),
+                .child(toggle_chip(
+                    "Raw Scancode",
+                    {
+                        let snapshot = snapshot;
+                        move || snapshot.get().viewer.raw_scancode
+                    },
+                    move || {
+                        raw_controller.toggle_raw_scancode();
+                    },
+                ))
+                .child(toggle_chip(
+                    "Telemetry HUD",
+                    {
+                        let snapshot = snapshot;
+                        move || snapshot.get().viewer.hud_visible
+                    },
+                    move || {
+                        hud_controller.toggle_hud();
+                    },
+                ))
+                .child(toggle_chip(
+                    "1-Window-Per-Monitor",
+                    {
+                        let snapshot = snapshot;
+                        move || snapshot.get().viewer.multi_window
+                    },
+                    move || {
+                        multi_controller.toggle_multi_window();
+                    },
+                ))
+                .child(toggle_chip(
+                    "Mouse Capture",
+                    {
+                        let snapshot = snapshot;
+                        move || snapshot.get().viewer.pointer_capture
+                    },
+                    move || {
+                        pointer_controller.toggle_pointer_capture();
+                    },
+                )),
+        )
+        .child(
+            text("HOTKEYS  Ctrl+Alt+1..9 monitor · Ctrl+Alt+←/→ prev/next · Ctrl+Alt+Shift+D HUD · Ctrl+Alt+Shift+R Raw Scancode")
+                .text_xs()
+                .font_family(ui::MONO)
+                .text_color(rgb(ui::MUTED)),
         )
         .child(
             text(move || {
@@ -1070,7 +1707,7 @@ fn viewer_section(
                     viewer.open_monitor_windows
                 )
             })
-            .text_color(rgb(0x94a3b8))
+            .text_color(rgb(ui::TEXT_DIM))
             .text_xs(),
         )
         .child(
@@ -1083,7 +1720,7 @@ fn viewer_section(
                     state.viewer.viewport.zero_copy_imported
                 )
             })
-            .text_color(rgb(0x64748b))
+            .text_color(rgb(ui::MUTED))
             .text_xs(),
         )
 }
@@ -1094,17 +1731,28 @@ fn monitor_button(
     controller: Arc<DesktopController>,
 ) -> AnyElement {
     view()
-        .px_2()
+        .px_3()
         .py_1()
-        .rounded_md()
+        .rounded_lg()
+        .border_1()
+        .cursor_pointer()
         .bg(move || {
             let info = monitor.get();
             if info.is_primary {
-                rgb(0x1d4ed8)
+                rgb(ui::ACCENT_SOFT)
             } else {
-                rgb(0x334155)
+                rgb(ui::CARD_HI)
             }
         })
+        .border_color(move || {
+            let info = monitor.get();
+            if info.is_primary {
+                rgb(ui::ACCENT)
+            } else {
+                rgb(ui::BORDER)
+            }
+        })
+        .hover(|s| s.border_color(rgb(ui::ACCENT)))
         .on_press(move || {
             let info = monitor.get_untracked();
             controller.select_monitor(info.id);
@@ -1113,46 +1761,334 @@ fn monitor_button(
             text(move || {
                 let info = monitor.get();
                 format!(
-                    "Monitor {} — {} ({}x{})",
+                    "DISPLAY {} · {} · {}x{}",
                     info.id, info.name, info.width, info.height
                 )
             })
-            .text_color(rgb(0xf8fafc))
-            .text_xs(),
+            .text_xs()
+            .font_family(ui::MONO)
+            .text_color(move || {
+                let info = monitor.get();
+                if info.is_primary {
+                    rgb(ui::ACCENT)
+                } else {
+                    rgb(ui::TEXT)
+                }
+            }),
         )
         .into_element()
 }
 
 #[cfg(windows)]
 fn activity_section(snapshot: Signal<AppSnapshot>) -> View {
-    section_card().child(section_title("Activity")).child(
-        text(move || snapshot.get().logs.join("\n"))
-            .text_color(rgb(0x94a3b8))
-            .text_xs(),
-    )
+    section_card()
+        .child(section_title("Activity Log"))
+        .child(
+            text(move || {
+                let logs = snapshot.get().logs;
+                let start = logs.len().saturating_sub(8);
+                logs[start..].join("\n")
+            })
+            .text_xs()
+            .font_family(ui::MONO)
+            .text_color(rgb(ui::TEXT_DIM)),
+        )
 }
 
 #[cfg(windows)]
-fn viewport_footer(snapshot: Signal<AppSnapshot>) -> View {
+fn hud_stat(
+    label: &'static str,
+    value: impl Fn() -> String + Copy + 'static,
+    color: u32,
+) -> View {
+    view()
+        .flex_row()
+        .items_center()
+        .gap_1()
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(rgb(ui::FIELD))
+        .border_1()
+        .border_color(rgb(ui::BORDER))
+        .child(
+            text(label)
+                .text_xs()
+                .font_family(ui::MONO)
+                .text_color(rgb(ui::MUTED)),
+        )
+        .child(
+            text(value)
+                .text_xs()
+                .font_weight(FontWeight::SEMIBOLD)
+                .font_family(ui::MONO)
+                .text_color(rgb(color)),
+        )
+}
+
+#[cfg(windows)]
+fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
+    let prev_controller = controller.clone();
+    let next_controller = controller.clone();
+    let raw_controller = controller.clone();
+    let ms = |value: Option<f32>| -> String {
+        value.map_or_else(|| "n/a".to_string(), |ms| format!("{ms:.1}ms"))
+    };
     view()
         .flex_col()
         .gap_1()
-        .p_2()
+        .px_3()
+        .py_2()
         .w_full()
         .h(move || px(viewport_footer_height(snapshot.get().viewer.hud_visible)))
         .overflow_hidden()
-        .bg(rgb(0x111827))
+        .bg(rgb(ui::PANEL))
+        .border_t_1()
+        .border_t_color(rgb(ui::BORDER))
+        // Compact always-on status strip
         .child(
-            text(move || snapshot.get().viewer.hud.status_line())
-                .text_color(rgb(0xe2e8f0))
-                .text_xs(),
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            view()
+                                .w(px(8.0))
+                                .h(px(8.0))
+                                .rounded_full()
+                                .bg(move || {
+                                    let t = &snapshot.get().viewer.hud;
+                                    if t.rtt_ms.is_some() {
+                                        rgb(ui::EMERALD)
+                                    } else {
+                                        rgb(ui::MUTED)
+                                    }
+                                }),
+                        )
+                        .child(
+                            text(move || {
+                                let t = snapshot.get().viewer.hud;
+                                format!(
+                                    "{}  ·  {}x{}  ·  {:.1} FPS",
+                                    t.path.as_str(),
+                                    t.resolution.0,
+                                    t.resolution.1,
+                                    t.fps
+                                )
+                            })
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .font_family(ui::MONO)
+                            .text_color(rgb(ui::ACCENT)),
+                        )
+                        .child(
+                            view().flex_row().items_center().gap_1().child(
+                                text(move || {
+                                    let t = snapshot.get().viewer.hud;
+                                    format!(
+                                        "RTT {}",
+                                        t.rtt_ms
+                                            .map_or_else(|| "—".to_string(), |rtt| format!("{rtt:.1}ms"))
+                                    )
+                                })
+                                .text_xs()
+                                .font_family(ui::MONO)
+                                .text_color(rgb(ui::TEXT_DIM)),
+                            ),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .child(when(
+                            move || snapshot.get().viewer.hud_visible,
+                            move || {
+                                let prev = prev_controller.clone();
+                                let next = next_controller.clone();
+                                let raw = raw_controller.clone();
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(ghost_button("◀", ui::TEXT_DIM, ui::CARD_HI, move || {
+                                        prev.cycle_monitor(-1);
+                                    }))
+                                    .child(
+                                        text(move || {
+                                            let viewer = &snapshot.get().viewer;
+                                            let index = viewer
+                                                .monitors
+                                                .iter()
+                                                .position(|m| m.id == viewer.active_monitor)
+                                                .map(|i| i + 1)
+                                                .unwrap_or(0);
+                                            format!("MON {}/{}", index, viewer.monitors.len())
+                                        })
+                                        .text_xs()
+                                        .font_family(ui::MONO)
+                                        .text_color(rgb(ui::TEXT)),
+                                    )
+                                    .child(ghost_button("▶", ui::TEXT_DIM, ui::CARD_HI, move || {
+                                        next.cycle_monitor(1);
+                                    }))
+                                    .child(toggle_chip(
+                                        "RAW SCANCODE / IME",
+                                        {
+                                            let snapshot = snapshot;
+                                            move || snapshot.get().viewer.raw_scancode
+                                        },
+                                        move || {
+                                            raw.toggle_raw_scancode();
+                                        },
+                                    ))
+                            },
+                        ))
+                        .child(when(
+                            move || !snapshot.get().viewer.hud_visible,
+                            move || {
+                                text("HUD  Ctrl+Alt+Shift+D")
+                                    .text_xs()
+                                    .font_family(ui::MONO)
+                                    .text_color(rgb(ui::MUTED))
+                            },
+                        )),
+                ),
         )
+        // Expanded telemetry HUD
         .child(when(
             move || snapshot.get().viewer.hud_visible,
             move || {
-                text(move || snapshot.get().viewer.hud.hud_lines().join("\n"))
-                    .text_color(rgb(0x94a3b8))
-                    .text_xs()
+                view()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(hud_stat(
+                                "CAP",
+                                {
+                                    let snapshot = snapshot;
+                                    move || ms(snapshot.get().viewer.hud.capture_ms)
+                                },
+                                ui::TEXT,
+                            ))
+                            .child(hud_stat(
+                                "ENC",
+                                {
+                                    let snapshot = snapshot;
+                                    move || ms(snapshot.get().viewer.hud.encode_ms)
+                                },
+                                ui::TEXT,
+                            ))
+                            .child(hud_stat(
+                                "DEC",
+                                {
+                                    let snapshot = snapshot;
+                                    move || ms(snapshot.get().viewer.hud.decode_ms)
+                                },
+                                ui::ACCENT,
+                            ))
+                            .child(hud_stat(
+                                "RENDER",
+                                {
+                                    let snapshot = snapshot;
+                                    move || ms(snapshot.get().viewer.hud.render_ms)
+                                },
+                                ui::TEXT,
+                            ))
+                            .child(hud_stat(
+                                "BITRATE",
+                                {
+                                    let snapshot = snapshot;
+                                    move || format!("{:.2} Mbps", snapshot.get().viewer.hud.bitrate_mbps)
+                                },
+                                ui::TEXT,
+                            ))
+                            .child(hud_stat(
+                                "LOSS",
+                                {
+                                    let snapshot = snapshot;
+                                    move || format!("{:.2}%", snapshot.get().viewer.hud.packet_loss_pct)
+                                },
+                                ui::TEXT_DIM,
+                            )),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(hud_stat(
+                                "CODEC",
+                                {
+                                    let snapshot = snapshot;
+                                    move || snapshot.get().viewer.hud.codec.clone()
+                                },
+                                ui::TEXT,
+                            ))
+                            .child(hud_stat(
+                                "INPUT",
+                                {
+                                    let snapshot = snapshot;
+                                    move || snapshot.get().viewer.hud.input_mode.as_str().to_string()
+                                },
+                                ui::TEXT,
+                            ))
+                            .child(
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_1()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .bg(move || {
+                                        if snapshot.get().viewer.viewport.zero_copy_imported {
+                                            rgb(ui::EMERALD_SOFT)
+                                        } else {
+                                            rgb(ui::CARD_HI)
+                                        }
+                                    })
+                                    .border_color(move || {
+                                        if snapshot.get().viewer.viewport.zero_copy_imported {
+                                            rgb(ui::EMERALD)
+                                        } else {
+                                            rgb(ui::BORDER)
+                                        }
+                                    })
+                                    .child(
+                                        text(move || {
+                                            if snapshot.get().viewer.viewport.zero_copy_imported {
+                                                "HW ZERO-COPY · D3D11".to_string()
+                                            } else {
+                                                "HW ZERO-COPY · PENDING".to_string()
+                                            }
+                                        })
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .font_family(ui::MONO)
+                                        .text_color(move || {
+                                            if snapshot.get().viewer.viewport.zero_copy_imported {
+                                                rgb(ui::EMERALD)
+                                            } else {
+                                                rgb(ui::MUTED)
+                                            }
+                                        }),
+                                    ),
+                            ),
+                    )
             },
         ))
         .child(
@@ -1166,7 +2102,7 @@ fn viewport_footer(snapshot: Signal<AppSnapshot>) -> View {
                         .to_string()
                 }
             })
-            .text_color(rgb(0x64748b))
+            .text_color(rgb(ui::MUTED))
             .text_xs(),
         )
 }
