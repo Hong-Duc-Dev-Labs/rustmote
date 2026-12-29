@@ -9,6 +9,8 @@ import dev.rustmote.bridge.BridgeEvent
 import dev.rustmote.bridge.InputEvent
 import dev.rustmote.bridge.RustmoteBridge
 import dev.rustmote.bridge.SessionKind
+import dev.rustmote.bridge.RustmoteNative
+import dev.rustmote.media.AudioState
 
 /** Tracks foreground activities for Android 14+ background FGS launch checks. */
 object AppVisibility {
@@ -58,7 +60,11 @@ object HostEventBus : RustmoteBridge.Listener {
     var ime: RustmoteImeService? = null
 
     @Volatile
-    var captureActive = false
+    var captureSession = 0L
+    val captureActive get() = captureSession != 0L
+
+    @Volatile
+    var pendingSession = 0L
 
     @Volatile
     var pendingCapture: BridgeEvent.CaptureRequest? = null
@@ -80,11 +86,14 @@ object HostEventBus : RustmoteBridge.Listener {
         val context = appContext
         when (event) {
             is BridgeEvent.CaptureRequest -> {
+                val state = AudioState(RustmoteNative.nativeAudioState())
+                if (!state.host || state.id == 0L) return
+                pendingSession = state.id
                 pendingCapture = event
                 ScreenCaptureService.onSelectMonitor(event)
                 if (context != null) {
                     val launch = Runnable {
-                        if (!captureActive) {
+                        if (!captureActive && pendingSession == state.id && pendingCapture != null) {
                             if (AppVisibility.isForeground()) {
                                 HostConsentActivity.launch(context)
                             } else {
@@ -96,7 +105,8 @@ object HostEventBus : RustmoteBridge.Listener {
                 }
             }
             is BridgeEvent.InputBatch -> {
-                if (!SessionGate.allowsInput()) return
+                if (!SessionGate.allowsInput() || !captureActive ||
+                    !AudioState(RustmoteNative.nativeAudioState()).ownsProjection(captureSession)) return
                 val pointerEvents = event.events.filter { it !is InputEvent.Ime }
                 if (pointerEvents.isNotEmpty()) accessibility?.onInputEvents(pointerEvents)
                 val imeEvents = event.events.filterIsInstance<InputEvent.Ime>()
@@ -109,7 +119,9 @@ object HostEventBus : RustmoteBridge.Listener {
                 if (connected) {
                     reportCurrentDisplay()
                 } else {
-                    captureActive = false
+                    captureSession = 0L
+                    pendingSession = 0L
+                    if (context != null) HostRequestNotifier.cancel(context)
                     pendingCapture = null
                     ScreenCaptureService.stopCapture()
                     val dropInput = Runnable {

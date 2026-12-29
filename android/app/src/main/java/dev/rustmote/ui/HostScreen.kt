@@ -33,6 +33,8 @@ class HostScreen(private val activity: MainActivity) {
     private val statusText = TextView(activity)
     private val statusDot = View(activity)
     private val endpointText = TextView(activity)
+    val audioControls = AudioControls(activity, host = true)
+    val transferPanel = TransfersPanel(activity)
     private val hostToggle = Button(activity)
     private val pairBox = LinearLayout(activity)
     private val qrImage = ImageView(activity)
@@ -150,6 +152,12 @@ class HostScreen(private val activity: MainActivity) {
                 Studio.wideParams(activity, 3, 2),
             )
         }
+        controlsCard.addView(audioControls, Studio.wideParams(activity, 2, 2))
+        controlsCard.addView(transferPanel, Studio.wideParams(activity, 0, 2))
+        controlsCard.addView(
+            Studio.secondaryButton(activity, "Network and paired devices") { ConnectionSettings(activity).show() },
+            Studio.wideParams(activity, 2, 2),
+        )
         content.addView(controlsCard, Studio.wideParams(activity, 0, 10))
 
         // Pairing window card.

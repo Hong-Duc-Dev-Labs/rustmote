@@ -27,6 +27,8 @@ import android.view.WindowManager
 import dev.rustmote.bridge.BridgeEvent
 import dev.rustmote.bridge.RustmoteBridge
 import dev.rustmote.bridge.RustmoteNative
+import dev.rustmote.media.AudioEngine
+import dev.rustmote.media.AudioState
 import dev.rustmote.ui.MainActivity
 import java.nio.ByteBuffer
 
@@ -42,6 +44,8 @@ class ScreenCaptureService : Service() {
     companion object {
         const val ACTION_START = "dev.rustmote.android.action.START_CAPTURE"
         const val ACTION_STOP = "dev.rustmote.android.action.STOP_CAPTURE"
+        const val EXTRA_SESSION = "session"
+        private const val ACTION_MUTE = "dev.rustmote.android.action.MUTE_MIC"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_RESULT_DATA = "result_data"
         const val EXTRA_WIDTH = "width"
@@ -75,6 +79,9 @@ class ScreenCaptureService : Service() {
             instance?.mainHandler?.post { instance?.applyBitrateOnMain(kbps) }
         }
 
+        fun setMicrophone(session: Long, active: Boolean): Boolean =
+            instance?.changeMicrophone(session, active) == true
+
         fun stopCapture() {
             val service = instance ?: return
             service.mainHandler.post { service.stopEverything() }
@@ -83,6 +90,9 @@ class ScreenCaptureService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var mediaProjection: MediaProjection? = null
+    private var projectionSession = 0L
+    private var micForeground = false
+    private var audio: AudioEngine? = null
     private var virtualDisplay: VirtualDisplay? = null
 
     // Encoder state is owned by the main thread (setParameters/stop/release).
@@ -124,6 +134,7 @@ class ScreenCaptureService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopEverything()
+            ACTION_MUTE -> changeMicrophone(intent.getLongExtra(EXTRA_SESSION, 0), false)
             ACTION_START -> intent?.let(::startCaptureFromIntent)
         }
         return START_NOT_STICKY
@@ -134,20 +145,55 @@ class ScreenCaptureService : Service() {
         super.onDestroy()
     }
 
-    private fun enterForeground(notification: Notification) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION,
-            )
+    private fun enterForeground(notification: Notification, mic: Boolean = false) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            var types = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            if (mic && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                types = types or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            startForeground(NOTIFICATION_ID, notification, types)
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
     }
 
+    private fun changeMicrophone(session: Long, active: Boolean): Boolean {
+        if (session == 0L || session != projectionSession || audio == null) return false
+        if (active) {
+            // Called synchronously by the visible Activity, before opening AudioRecord.
+            if (!AudioEngine.canRecord(this)) return false
+            try {
+                enterForeground(buildNotification("Sharing screen and microphone", true), true)
+                micForeground = true
+            } catch (_: RuntimeException) {
+                return false
+            }
+        }
+        val applied = RustmoteNative.nativeSetAudio(session, 1, if (active) 1 else 0) == 0
+        audio?.refresh()
+        if (!active || !applied) dropMicrophoneType()
+        return applied
+    }
+
+    private fun dropMicrophoneType() {
+        if (!micForeground) return
+        micForeground = false
+        runCatching { enterForeground(buildNotification("Sharing screen with paired PC")) }
+            .onFailure { mainHandler.post { stopEverything() } }
+    }
+
     private fun startCaptureFromIntent(intent: Intent) {
+        val requested = intent.getLongExtra(EXTRA_SESSION, 0L)
+        val state = AudioState(RustmoteNative.nativeAudioState())
+        if (!state.ownsProjection(requested)) {
+            if (mediaProjection == null) {
+                runCatching { enterForeground(buildNotification("Sharing request expired")) }
+                stopSelf()
+            }
+            return
+        }
         if (mediaProjection != null) {
+            if (projectionSession != requested) return
             val newMaxWidth = intent.getIntExtra(EXTRA_MAX_WIDTH, maxWidth)
             val newMaxHeight = intent.getIntExtra(EXTRA_MAX_HEIGHT, maxHeight)
             val newFps = intent.getIntExtra(EXTRA_FPS, fps).coerceIn(1, 120)
@@ -159,6 +205,7 @@ class ScreenCaptureService : Service() {
             }
             return
         }
+        projectionSession = requested
         val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
         val resultData: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
@@ -261,7 +308,12 @@ class ScreenCaptureService : Service() {
             displayManager?.registerDisplayListener(displayListener, mainHandler)
             displayRegistered = true
         }
-        HostEventBus.captureActive = true
+        if (!AudioState(RustmoteNative.nativeAudioState()).ownsProjection(projectionSession)) {
+            teardownInternal(closeSession = false)
+            return
+        }
+        HostEventBus.captureSession = projectionSession
+        audio = AudioEngine(this, projection, projectionSession, ::dropMicrophoneType).also { it.start() }
         HostEventBus.pendingCapture = null
         HostRequestNotifier.cancel(this)
         RustmoteBridge.reportDisplay(w, h, CaptureGeometry.dpiScale(densityDpi), refreshMhz, rotationDeg)
@@ -313,7 +365,8 @@ class ScreenCaptureService : Service() {
     private fun startEncoderThread(codec: MediaCodec, w: Int, h: Int, rotation: Int) {
         encoding = true
         val buffer = ByteBuffer.allocateDirect(maxOf(2 * 1024 * 1024, (w * h) / 2))
-        val thread = Thread({ encodeLoop(codec, w, h, rotation, buffer) }, "rustmote-encoder")
+        val owner = projectionSession
+        val thread = Thread({ encodeLoop(codec, w, h, rotation, buffer, owner) }, "rustmote-encoder")
         thread.isDaemon = true
         encoderThread = thread
         thread.start()
@@ -325,6 +378,7 @@ class ScreenCaptureService : Service() {
         h: Int,
         rotation: Int,
         buffer: ByteBuffer,
+        owner: Long,
     ) {
         val info = MediaCodec.BufferInfo()
         while (encoding) {
@@ -355,6 +409,7 @@ class ScreenCaptureService : Service() {
                         target.put(out)
                         val flags = info.flags
                         var sent = RustmoteNative.nativeSendAccessUnit(
+                            owner,
                             target,
                             0,
                             info.size,
@@ -369,6 +424,7 @@ class ScreenCaptureService : Service() {
                             // so a config sample is never silently lost on a race.
                             runCatching { Thread.sleep(5) }
                             sent = RustmoteNative.nativeSendAccessUnit(
+                                owner,
                                 target,
                                 0,
                                 info.size,
@@ -593,15 +649,19 @@ class ScreenCaptureService : Service() {
                 runCatching { display.release() }
             }
             stopEncoder()
+            audio?.stop()
+            audio = null
+            micForeground = false
             val projection = mediaProjection
             mediaProjection = null
             if (projection != null) {
                 runCatching { projection.unregisterCallback(projectionCallback) }
                 runCatching { projection.stop() }
             }
-            if (closeSession) RustmoteBridge.hostCaptureStopped()
-            HostEventBus.captureActive = false
-            HostEventBus.pendingCapture = null
+            if (closeSession) RustmoteBridge.hostCaptureStopped(projectionSession)
+            if (HostEventBus.captureSession == projectionSession) HostEventBus.captureSession = 0
+            if (HostEventBus.pendingSession == projectionSession) HostEventBus.pendingCapture = null
+            projectionSession = 0
             if (instance === this) instance = null
             runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
             stopSelf()
@@ -610,7 +670,7 @@ class ScreenCaptureService : Service() {
         }
     }
 
-    private fun buildNotification(text: String): Notification {
+    private fun buildNotification(text: String, mic: Boolean = false): Notification {
         ensureChannel()
         val open = PendingIntent.getActivity(
             this,
@@ -625,6 +685,15 @@ class ScreenCaptureService : Service() {
             .setContentIntent(open)
             .setOngoing(true)
             .setCategory(Notification.CATEGORY_SERVICE)
+            .apply {
+                if (mic) {
+                    val mute = Intent(this@ScreenCaptureService, ScreenCaptureService::class.java)
+                        .setAction(ACTION_MUTE).putExtra(EXTRA_SESSION, projectionSession)
+                    val action = PendingIntent.getService(this@ScreenCaptureService, 1, mute,
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+                    addAction(Notification.Action.Builder(null, "Mute mic", action).build())
+                }
+            }
             .build()
     }
 

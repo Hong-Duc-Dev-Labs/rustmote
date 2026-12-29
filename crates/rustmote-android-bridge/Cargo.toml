@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 bytes = "1"
+bytemuck = "1"
 iroh = "1.7"
 jni = "0.21"
 rustmote-core = { path = "../rustmote-core" }

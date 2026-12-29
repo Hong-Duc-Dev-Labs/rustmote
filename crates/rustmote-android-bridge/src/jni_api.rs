@@ -160,6 +160,175 @@ pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeGetEndpoint
     })
 }
 
+// The upper bits identify the session. A late permission callback or PCM
+// worker cannot enable the microphone on a replacement connection.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeAudioState(
+    _env: JNIEnv, _class: JClass,
+) -> jlong {
+    jni_try!(0, {
+        Ok(get_bridge()?.shared().current_audio().map_or(0, |a| {
+            ((a.id() << 8) | u64::from(a.flags())) as jlong
+        }))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSetAudio(
+    _env: JNIEnv, _class: JClass, session: jlong, microphone: jint, enabled: jint,
+) -> jint {
+    jni_try!(-1, {
+        let Some(audio) = get_bridge()?.shared().audio_for(session as u64) else { return Ok(-1) };
+        let applied = if microphone == 1 { audio.set_mic(enabled != 0) } else { audio.set_speaker(enabled != 0) };
+        Ok(if applied { 0 } else { -1 })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativePushAudioPcm(
+    env: JNIEnv, _class: JClass, session: jlong, channel: jint, buffer: JByteBuffer, restart: jint,
+) -> jint {
+    jni_try!(-1, {
+        let Some(audio) = get_bridge()?.shared().audio_for(session as u64) else { return Ok(-1) };
+        let channel = match channel {
+            0 => proto::AudioChannel::System,
+            1 => proto::AudioChannel::Mic,
+            _ => return Ok(-1),
+        };
+        let bytes = rustmote_media::audio_codec::FRAME_SAMPLES * usize::from(channel.channels()) * 2;
+        let (ptr, len) = direct_buffer_range(&env, &buffer, 0, bytes as jint)?;
+        // SAFETY: checked capacity, owned by the calling capture thread for this call only.
+        let raw = unsafe { std::slice::from_raw_parts(ptr, len) };
+        let pcm = bytemuck::try_cast_slice(raw).map_err(|_| "unaligned PCM".to_string())?;
+        if restart != 0 { audio.restart_capture(channel); }
+        Ok(i32::from(audio.capture(channel, pcm)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativePullAudioPcm(
+    env: JNIEnv, _class: JClass, session: jlong, buffer: JByteBuffer,
+) -> jint {
+    jni_try!(-1, {
+        let Some(audio) = get_bridge()?.shared().audio_for(session as u64) else { return Ok(-1) };
+        let bytes = rustmote_media::audio_codec::STEREO_SAMPLES * 2;
+        let (ptr, len) = direct_buffer_range(&env, &buffer, 0, bytes as jint)?;
+        // SAFETY: the private playback buffer is writable and not shared with other threads.
+        let raw = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+        let pcm = bytemuck::try_cast_slice_mut::<u8, i16>(raw).map_err(|_| "unaligned PCM".to_string())?;
+        audio.render(pcm.try_into().map_err(|_| "invalid PCM length".to_string())?);
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSetDownloadDir(
+    mut env: JNIEnv, _class: JClass, dir: JString,
+) -> jint {
+    jni_try!(-1, {
+        let path = jstr(&mut env, &dir)?;
+        if path.is_empty() {
+            return Ok(-1);
+        }
+        get_bridge()?.shared().set_download_dir(path);
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeTransfers(
+    env: JNIEnv, _class: JClass,
+) -> jstring {
+    jni_try!(ptr::null_mut(), {
+        Ok(env
+            .new_string(get_bridge()?.shared().transfers_snapshot())
+            .map_err(|e| e.to_string())?
+            .into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeTransferDecide(
+    _env: JNIEnv, _class: JClass, id: jlong, accept: jint,
+) -> jint {
+    jni_try!(-1, {
+        let applied = get_bridge()?.shared().transfer_decide(id as u64, accept != 0);
+        Ok(if applied { 0 } else { -1 })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeTransferCancel(
+    _env: JNIEnv, _class: JClass, id: jlong,
+) -> jint {
+    jni_try!(-1, {
+        let applied = get_bridge()?.shared().transfer_cancel(id as u64);
+        Ok(if applied { 0 } else { -1 })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendFile(
+    mut env: JNIEnv, _class: JClass, path: JString,
+) -> jlong {
+    jni_try!(-1, {
+        let path = jstr(&mut env, &path)?;
+        if path.is_empty() {
+            return Ok(-1);
+        }
+        Ok(get_bridge()?.shared().send_file_path(std::path::Path::new(&path))? as jlong)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendFileDescriptor(
+    mut env: JNIEnv, _class: JClass, fd: jint, name: JString,
+) -> jlong {
+    jni_try!(-1, {
+        let name = jstr(&mut env, &name)?;
+        Ok(get_bridge()?.shared().send_file_descriptor(fd, &name)? as jlong)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeListPeers(
+    env: JNIEnv, _class: JClass,
+) -> jstring {
+    jni_try!(ptr::null_mut(), {
+        Ok(env.new_string(get_bridge()?.list_peers()).map_err(|e| e.to_string())?.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSetPeerPermissions(
+    mut env: JNIEnv, _class: JClass, peer: JString, permissions: jint,
+) -> jint {
+    jni_try!(-1, {
+        let bits = u8::try_from(permissions).map_err(|_| "invalid permissions".to_owned())?;
+        get_bridge()?.set_peer_permissions(&jstr(&mut env, &peer)?, bits)?;
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeRelaySetting(
+    env: JNIEnv, _class: JClass,
+) -> jstring {
+    jni_try!(ptr::null_mut(), {
+        Ok(env.new_string(get_bridge()?.relay_setting()).map_err(|e| e.to_string())?.into_raw())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeRebindEndpoint(
+    mut env: JNIEnv, _class: JClass, setting: JString,
+) -> jint {
+    jni_try!(-1, {
+        get_bridge()?.rebind_endpoint(&jstr(&mut env, &setting)?)?;
+        Ok(0)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeStartHost(
     _env: JNIEnv,
@@ -390,6 +559,7 @@ pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativePollVideoFr
 pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendAccessUnit(
     env: JNIEnv,
     _class: JClass,
+    session: jlong,
     buffer: JByteBuffer,
     offset: jint,
     length: jint,
@@ -405,6 +575,7 @@ pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendAccessU
         // SAFETY: range validated against the direct buffer capacity.
         let data = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
         bridge.send_access_unit(
+            session as u64,
             data,
             width.max(2) as u32,
             height.max(2) as u32,
@@ -599,10 +770,11 @@ pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeReportDispl
 pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeHostCaptureStopped(
     _env: JNIEnv,
     _class: JClass,
+    session: jlong,
 ) {
     jni_try!((), {
         if let Ok(bridge) = get_bridge() {
-            bridge.host_capture_stopped();
+            bridge.host_capture_stopped(session as u64);
         }
         Ok(())
     })

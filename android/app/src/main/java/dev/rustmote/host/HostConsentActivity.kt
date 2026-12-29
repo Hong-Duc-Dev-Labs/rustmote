@@ -1,6 +1,11 @@
 package dev.rustmote.host
 
+import android.Manifest
 import android.app.Activity
+import android.os.Build
+import dev.rustmote.bridge.RustmoteNative
+import dev.rustmote.media.AudioEngine
+import dev.rustmote.media.AudioState
 import android.content.Context
 import android.content.Intent
 import android.media.projection.MediaProjectionManager
@@ -17,6 +22,7 @@ import android.widget.Toast
  */
 class HostConsentActivity : Activity() {
     companion object {
+        private const val REQUEST_PLAYBACK = 7000
         private const val REQUEST_PROJECTION = 7001
 
         fun launch(context: Context) {
@@ -26,10 +32,36 @@ class HostConsentActivity : Activity() {
         }
     }
 
+    private var owner = 0L
+
+    private fun stillPending(): Boolean =
+        HostEventBus.pendingCapture != null && HostEventBus.pendingSession == owner &&
+            AudioState(RustmoteNative.nativeAudioState()).ownsProjection(owner)
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putLong(ScreenCaptureService.EXTRA_SESSION, owner)
+        super.onSaveInstanceState(outState)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        owner = savedInstanceState?.getLong(ScreenCaptureService.EXTRA_SESSION) ?: HostEventBus.pendingSession
+        if (!stillPending()) { finish(); return }
         if (savedInstanceState != null) return
-        if (HostEventBus.pendingCapture == null) {
+        if (Build.VERSION.SDK_INT >= 29 && AudioState(RustmoteNative.nativeAudioState()).available &&
+            !AudioEngine.canRecord(this)) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_PLAYBACK)
+        } else requestProjection()
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        // Denying playback capture must still allow video. Never turn on voice here.
+        if (code == REQUEST_PLAYBACK) requestProjection()
+    }
+
+    private fun requestProjection() {
+        if (!stillPending()) {
             finish()
             return
         }
@@ -60,15 +92,15 @@ class HostConsentActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode != REQUEST_PROJECTION) return
-        HostRequestNotifier.cancel(this)
         val request = HostEventBus.pendingCapture
-        if (request == null) {
+        if (request == null || !stillPending()) {
             // The PC disconnected while the consent dialog was up: starting a
             // foreground capture now would record into a dead session.
             Toast.makeText(this, "Screen sharing request was cancelled", Toast.LENGTH_SHORT).show()
             finish()
             return
         }
+        HostRequestNotifier.cancel(this)
         if (resultCode != RESULT_OK || data == null) {
             HostEventBus.pendingCapture = null
             Toast.makeText(this, "Screen sharing was not allowed", Toast.LENGTH_SHORT).show()
@@ -92,6 +124,7 @@ class HostConsentActivity : Activity() {
         )
         val serviceIntent = Intent(this, ScreenCaptureService::class.java)
             .setAction(ScreenCaptureService.ACTION_START)
+            .putExtra(ScreenCaptureService.EXTRA_SESSION, owner)
             .putExtra(ScreenCaptureService.EXTRA_RESULT_CODE, resultCode)
             .putExtra(ScreenCaptureService.EXTRA_RESULT_DATA, data)
             .putExtra(ScreenCaptureService.EXTRA_WIDTH, targetW)

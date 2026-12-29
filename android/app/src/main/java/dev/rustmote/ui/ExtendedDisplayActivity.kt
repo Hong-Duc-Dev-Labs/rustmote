@@ -58,6 +58,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     private lateinit var hudText: TextView
     private lateinit var pillButton: Button
     private lateinit var toolbar: LinearLayout
+    private lateinit var audioControls: AudioControls
     private lateinit var inputModeButton: Button
     private lateinit var presetButton: Button
     private lateinit var rotateButton: Button
@@ -160,13 +161,20 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
 
     override fun onResume() {
         super.onResume()
+        if (::audioControls.isInitialized) audioControls.resume()
         handler.removeCallbacks(statsTicker)
         windowStartNs = System.nanoTime()
         framesInWindow.set(0)
         handler.postDelayed(statsTicker, 1000L)
     }
 
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == AudioControls.REQUEST_MIC && ::audioControls.isInitialized) audioControls.permissionResult()
+    }
+
     override fun onPause() {
+        if (::audioControls.isInitialized) audioControls.pause()
         handler.removeCallbacks(statsTicker)
         super.onPause()
     }
@@ -274,6 +282,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             gracefulDisconnect()
             finish()
         }
+        audioControls = AudioControls(this, host = false)
         toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -283,6 +292,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             addView(inputModeButton)
             addView(presetButton)
             addView(rotateButton)
+            addView(audioControls)
             addView(disconnectButton)
         }
 
@@ -307,7 +317,13 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         val topControls = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            addView(toolbar)
+            addView(
+                android.widget.HorizontalScrollView(this@ExtendedDisplayActivity).apply {
+                    isHorizontalScrollBarEnabled = false
+                    addView(toolbar)
+                },
+                LinearLayout.LayoutParams(WRAP, WRAP, 1f),
+            )
             addView(
                 pillButton,
                 LinearLayout.LayoutParams(WRAP, WRAP).apply { marginStart = dp(8) },
@@ -638,6 +654,7 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     }
 
     override fun onDestroy() {
+        if (::audioControls.isInitialized) audioControls.pause()
         handler.removeCallbacksAndMessages(null)
         RustmoteBridge.removeListener(this)
         if (::viewport.isInitialized) {

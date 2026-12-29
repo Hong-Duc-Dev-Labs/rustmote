@@ -3,7 +3,9 @@ package dev.rustmote.ui
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.text.InputType
 import android.view.View
 import android.view.ViewGroup
@@ -24,7 +26,8 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
     companion object {
         const val REQUEST_NOTIFICATIONS = 601
         private const val REQUEST_SCAN_QR = 602
-        private const val PERMISSIONS_ALL = 0x0F
+        private const val REQUEST_SEND_FILE = 604
+        private const val DEFAULT_PAIRED = dev.rustmote.bridge.PeerAccess.DEFAULT_PAIRED
     }
 
     private var homeScroll: ScrollView? = null
@@ -184,11 +187,17 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         super.onResume()
         AppVisibility.onActivityResumed()
         RustmoteBridge.addListener(this)
+        if (viewerShown) viewerScreen?.audioControls?.resume()
+        viewerScreen?.transferPanel?.resume()
+        hostScreen?.transferPanel?.resume()
         if (hostShown) hostScreen?.refresh()
         if (!viewerShown && !hostShown) refreshHome()
     }
 
     override fun onPause() {
+        viewerScreen?.audioControls?.pause()
+        hostScreen?.transferPanel?.pause()
+        viewerScreen?.transferPanel?.pause()
         RustmoteBridge.removeListener(this)
         AppVisibility.onActivityPaused()
         super.onPause()
@@ -198,6 +207,38 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         if (viewerScreen != null) viewerScreen?.onHidden()
         super.onDestroy()
     }
+
+    /** SAF picker for the "Send file" action; zero AndroidX dependencies. */
+    fun pickFileForTransfer() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivityForResult(intent, REQUEST_SEND_FILE)
+        } catch (t: Throwable) {
+            Toast.makeText(this, "No document picker: ${t.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun sendPickedFile(uri: Uri) {
+        val name = displayName(uri) ?: "transfer.bin"
+        val sent = runCatching {
+            contentResolver.openFileDescriptor(uri, "r")?.use { pfd ->
+                RustmoteBridge.sendFileDescriptor(pfd.detachFd(), name)
+            } ?: -1L
+        }.getOrDefault(-1L)
+        if (sent < 0) {
+            Toast.makeText(this, "Cannot send file: ${RustmoteBridge.lastError}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun displayName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }.getOrNull()
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
@@ -487,6 +528,10 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
             )
         }
         content.addView(extendedCard, Studio.wideParams(this@MainActivity, 0, 10))
+        content.addView(
+            Studio.secondaryButton(this, "Network and paired devices") { ConnectionSettings(this).show() },
+            Studio.wideParams(this, 0, 10),
+        )
 
         content.addView(
             Studio.dangerButton(this@MainActivity, "Forget paired host on this phone") {
@@ -661,7 +706,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
             .setTitle("Pairing request")
             .setMessage(message)
             .setPositiveButton("Approve (View + Control)") { _, _ ->
-                RustmoteBridge.approvePairing(event.requestId, PERMISSIONS_ALL)
+                RustmoteBridge.approvePairing(event.requestId, DEFAULT_PAIRED)
             }
             .setNegativeButton("Reject") { _, _ ->
                 RustmoteBridge.approvePairing(event.requestId, 0)
@@ -672,6 +717,9 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQUEST_SEND_FILE && resultCode == RESULT_OK) {
+            data?.data?.let(::sendPickedFile)
+        }
         if (requestCode == REQUEST_SCAN_QR && resultCode == RESULT_OK) {
             val qr = data?.getStringExtra(QrScannerActivity.EXTRA_QR_RESULT)
             if (!qr.isNullOrBlank()) {
@@ -688,6 +736,10 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == REQUEST_NOTIFICATIONS) hostScreen?.refresh()
+        if (requestCode == AudioControls.REQUEST_MIC) {
+            if (viewerShown) viewerScreen?.audioControls?.permissionResult()
+            if (hostShown) hostScreen?.audioControls?.permissionResult()
+        }
     }
 
     private fun toast(message: String) = Toast.makeText(this, message, Toast.LENGTH_SHORT).show()

@@ -3,6 +3,7 @@ package dev.rustmote.bridge
 import android.content.Context
 import android.os.Build
 import android.view.WindowManager
+import java.io.File
 import dev.rustmote.host.HostEventBus
 import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
@@ -65,6 +66,10 @@ object RustmoteBridge {
         appContext = app
         HostEventBus.attach(app)
         val store = AndroidSecretStore(app)
+        // App-private external storage: no runtime permission and no MediaStore
+        // staging copy, so a >100 MB receive never doubles its disk cost.
+        val downloads = File(app.getExternalFilesDir(null), "Rustmote").apply { mkdirs() }
+        runCatching { RustmoteNative.nativeSetDownloadDir(downloads.absolutePath) }
         val name = (Build.MODEL ?: "Android").takeIf { it.isNotBlank() } ?: "Android"
         val result = try {
             RustmoteNative.nativeInit(name, store)
@@ -99,6 +104,34 @@ object RustmoteBridge {
     fun removeListener(listener: Listener) {
         listeners.remove(listener)
     }
+
+    fun listPeers(): List<PeerAccess> =
+        if (started) PeerAccess.decode(RustmoteNative.nativeListPeers().orEmpty()) else emptyList()
+
+    fun setPeerPermissions(endpointId: String, bits: Int): Boolean =
+        call { RustmoteNative.nativeSetPeerPermissions(endpointId, bits) } == 0
+
+    /** Active/recent transfers of the single Android session. */
+    fun transfers(): List<TransferRow> =
+        if (started) TransferRow.decode(RustmoteNative.nativeTransfers().orEmpty()) else emptyList()
+
+    fun decideTransfer(id: Long, accept: Boolean): Boolean =
+        call { RustmoteNative.nativeTransferDecide(id, if (accept) 1 else 0) } == 0
+
+    fun cancelTransfer(id: Long): Boolean =
+        call { RustmoteNative.nativeTransferCancel(id) } == 0
+
+    fun sendFile(path: String): Long =
+        if (!started) -1L else runCatching { RustmoteNative.nativeSendFile(path) }.getOrDefault(-1L)
+
+    /** Streams a SAF document without copying it to a temp file. */
+    fun sendFileDescriptor(fd: Int, name: String): Long =
+        if (!started) -1L else runCatching { RustmoteNative.nativeSendFileDescriptor(fd, name) }.getOrDefault(-1L)
+
+    fun relaySetting(): String = if (started) RustmoteNative.nativeRelaySetting().orEmpty() else ""
+
+    fun rebindEndpoint(setting: String): Boolean =
+        call { RustmoteNative.nativeRebindEndpoint(setting) } == 0
 
     fun startHost(): Boolean = call { RustmoteNative.nativeStartHost() } == 0
     fun stopHost() = callVoid { RustmoteNative.nativeStopHost() }
@@ -178,9 +211,9 @@ object RustmoteBridge {
         }
     }
 
-    fun hostCaptureStopped() {
+    fun hostCaptureStopped(session: Long) {
         if (!started) return
-        runCatching { RustmoteNative.nativeHostCaptureStopped() }
+        runCatching { RustmoteNative.nativeHostCaptureStopped(session) }
     }
 
     fun sendSelectMonitor(context: Context, monitorId: Int): Boolean {

@@ -115,6 +115,8 @@ class ViewerScreen(
     private val cursorOverlay = CursorOverlayView(activity)
     private val statusText = TextView(activity)
     private val statusDot = View(activity)
+    val audioControls = AudioControls(activity, host = false)
+    val transferPanel = TransfersPanel(activity)
     private val monitorPill = Button(activity)
     private val modeButton = Button(activity)
     private val rawButton = Button(activity)
@@ -211,6 +213,7 @@ class ViewerScreen(
         }
         topBar.addView(statusDot)
         topBar.addView(statusText, LinearLayout.LayoutParams(0, WRAP, 1f))
+        topBar.addView(audioControls)
         topBar.addView(monitorPill)
         topBar.addView(homeButton)
         root.addView(
@@ -219,6 +222,14 @@ class ViewerScreen(
                 marginStart = Studio.dp(activity, 12)
                 marginEnd = Studio.dp(activity, 12)
                 topMargin = Studio.dp(activity, 10)
+            },
+        )
+        root.addView(
+            transferPanel,
+            FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP).apply {
+                marginStart = Studio.dp(activity, 12)
+                marginEnd = Studio.dp(activity, 12)
+                topMargin = Studio.dp(activity, 62)
             },
         )
 
@@ -328,6 +339,8 @@ class ViewerScreen(
     }
 
     fun onHidden() {
+        transferPanel.pause()
+        audioControls.pause()
         shown = false
         root.removeCallbacks(statsTicker)
         if (RustmoteBridge.videoConsumer != null) RustmoteBridge.videoConsumer = null

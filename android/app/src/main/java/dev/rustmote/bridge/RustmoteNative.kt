@@ -15,6 +15,20 @@ object RustmoteNative {
     @JvmStatic external fun nativeGetLastError(): String
     @JvmStatic external fun nativeGetEndpointId(): String
 
+    @JvmStatic external fun nativeAudioState(): Long
+    @JvmStatic external fun nativeSetAudio(session: Long, microphone: Int, enabled: Int): Int
+    @JvmStatic external fun nativePushAudioPcm(session: Long, channel: Int, buffer: ByteBuffer, restart: Int): Int
+    @JvmStatic external fun nativePullAudioPcm(session: Long, buffer: ByteBuffer): Int
+    @JvmStatic external fun nativeSetDownloadDir(dir: String): Int
+    @JvmStatic external fun nativeTransfers(): String?
+    @JvmStatic external fun nativeTransferDecide(id: Long, accept: Int): Int
+    @JvmStatic external fun nativeTransferCancel(id: Long): Int
+    @JvmStatic external fun nativeSendFile(path: String): Long
+    @JvmStatic external fun nativeSendFileDescriptor(fd: Int, name: String): Long
+    @JvmStatic external fun nativeListPeers(): String?
+    @JvmStatic external fun nativeSetPeerPermissions(endpointId: String, permissions: Int): Int
+    @JvmStatic external fun nativeRelaySetting(): String?
+    @JvmStatic external fun nativeRebindEndpoint(setting: String): Int
     @JvmStatic external fun nativeStartHost(): Int
     @JvmStatic external fun nativeStopHost()
     @JvmStatic external fun nativeOpenPairingWindow(): Int
@@ -41,6 +55,7 @@ object RustmoteNative {
     @JvmStatic external fun nativePollVideoFrame(meta: LongArray, buffer: ByteBuffer): Int
 
     @JvmStatic external fun nativeSendAccessUnit(
+        session: Long,
         buffer: ByteBuffer,
         offset: Int,
         length: Int,
@@ -82,5 +97,5 @@ object RustmoteNative {
         refreshMhz: Int,
         rotationDeg: Int,
     )
-    @JvmStatic external fun nativeHostCaptureStopped()
+    @JvmStatic external fun nativeHostCaptureStopped(session: Long)
 }
