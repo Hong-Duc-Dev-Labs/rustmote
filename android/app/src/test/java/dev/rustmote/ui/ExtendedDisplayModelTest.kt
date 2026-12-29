@@ -190,6 +190,38 @@ class ExtendedDisplayModelTest {
     }
 
     @Test
+    fun initial_portrait_launch_requests_1080x2400_without_stretching() {
+        val machine = ExtendedDisplayMachine()
+        machine.onMetrics(1080, 2400, 60_000, 420)
+        machine.initializeOrientation(1080, 2400)
+        machine.beginConnect()
+        assertTrue(machine.onHostCaps(ExtendedDisplayPresets.CAP_VIRTUAL_DISPLAY))
+        val portrait = machine.currentSpec()
+        assertEquals(1080, portrait.width)
+        assertEquals(2400, portrait.height)
+        assertEquals(ExtendedDisplayPresets.ORIENTATION_PORTRAIT, portrait.orientation)
+        // Rotating to landscape afterward is not ignored and debounces normally.
+        assertTrue(machine.onOrientation(2400, 1080, ExtendedDisplayPresets.ORIENTATION_LANDSCAPE, 1_000))
+        val flushed = machine.flushRequest(1_300)
+        assertNotNull(flushed)
+        assertEquals(2400, flushed!!.width)
+        assertEquals(1080, flushed.height)
+        assertEquals(ExtendedDisplayPresets.ORIENTATION_LANDSCAPE, flushed.orientation)
+    }
+
+    @Test
+    fun aspect_fit_letterboxes_mismatched_mobile_and_tablet_panels() {
+        // Exact 20:9 portrait fills the phone with no scaling.
+        assertEquals(Pair(1080, 2400), ExtendedDisplayPresets.fitAspect(1080, 2400, 1080, 2400))
+        // Tablet 16:10 panel showing 20:9 landscape gets letterboxed vertically.
+        assertEquals(Pair(2560, 1152), ExtendedDisplayPresets.fitAspect(2560, 1600, 2400, 1080))
+        // 16:9 landscape video on a 20:9 phone is pillarboxed horizontally.
+        assertEquals(Pair(1920, 1080), ExtendedDisplayPresets.fitAspect(2400, 1080, 1920, 1080))
+        // Invalid/zero inputs never divide by zero.
+        assertEquals(Pair(1080, 2400), ExtendedDisplayPresets.fitAspect(1080, 2400, 0, 0))
+    }
+
+    @Test
     fun floating_pill_auto_hides_after_three_seconds_and_touch_resets() {
         val pill = PillAutoHide(3000)
         assertFalse(pill.visible)

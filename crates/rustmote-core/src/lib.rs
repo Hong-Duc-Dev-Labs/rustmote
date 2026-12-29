@@ -12,7 +12,7 @@ pub use session::{
 pub use traits::{
     CoreError, DecodedFrame, DisplayOrientation, DisplayPositionHint, DisplayTopology,
     DriverStatus, EditorAction, FrameMeta, FrameRotation, ImeCompositionState, ImeEvent,
-    InputEvent, InputSource, Modifiers, MonitorId, MonitorInfo, MonitorProvider,
+    InputEvent, InputSource, ModeUpdateResult, Modifiers, MonitorId, MonitorInfo, MonitorProvider,
     NativeFrameHandle, PointerButton, RectPx, SharedTextureHandle, SharedTextureSync, TouchPhase,
     VideoSink, VirtualDisplayBackend, VirtualDisplaySpec, VirtualMonitorHandle,
 };

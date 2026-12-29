@@ -119,6 +119,9 @@ object RustmoteBridge {
 
     fun disconnect() = callVoid { RustmoteNative.nativeDisconnect() }
 
+    /** Flushes VirtualDisplayStop on the stream (<=200 ms) before disconnecting. */
+    fun disconnectGracefully() = callVoid { RustmoteNative.nativeDisconnectGracefully() }
+
     /** Revokes the peer from the Keystore-backed ACL and closes any session with it. */
     fun revokePeer(peerEndpointId: String): Boolean =
         call { RustmoteNative.nativeRevokePeer(peerEndpointId) } == 0

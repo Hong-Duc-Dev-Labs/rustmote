@@ -427,6 +427,7 @@ mod tests {
             device_name: r"\\.\DISPLAY2".into(),
             hmonitor: 0,
             adapter_luid: 0,
+            target_id: 0,
         }
     }
 

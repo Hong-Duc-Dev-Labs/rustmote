@@ -1256,7 +1256,6 @@ mod tests {
             minimize_to_tray: false,
             input_mode_label: "",
             vdd_status: String::new(),
-            vdd_ready: false,
             vdd_side: "Right",
             vdd_active: 0,
         };

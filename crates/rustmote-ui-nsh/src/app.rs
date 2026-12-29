@@ -160,7 +160,6 @@ pub struct AppSnapshot {
     pub minimize_to_tray: bool,
     pub input_mode_label: &'static str,
     pub vdd_status: String,
-    pub vdd_ready: bool,
     pub vdd_side: &'static str,
     pub vdd_active: u32,
 }
@@ -411,7 +410,6 @@ pub struct DesktopController {
     data_dir: PathBuf,
     layout: Arc<LayoutStore>,
     vdd_status: Mutex<String>,
-    vdd_ready: AtomicBool,
     vdd_default_side: AtomicU8,
 }
 
@@ -473,38 +471,61 @@ fn core_orientation(orientation: rustmote_proto::Orientation) -> DisplayOrientat
     }
 }
 
+/// Match a virtual monitor strictly by `(adapter_luid, target_id)`. SudoVDA
+/// exposes every virtual monitor on the same adapter LUID, so matching only
+/// the LUID would hand Peer 2 Peer 1's monitor.
+fn match_virtual_monitor(
+    topology: &DisplayTopology,
+    binding_for: impl Fn(MonitorId) -> Option<rustmote_win_host::MonitorBinding>,
+    adapter_luid: u64,
+    target_id: u32,
+) -> Option<(MonitorId, rustmote_core::MonitorInfo)> {
+    topology.monitors.iter().find_map(|monitor| {
+        if !monitor.is_virtual {
+            return None;
+        }
+        let binding = binding_for(monitor.id)?;
+        (binding.adapter_luid == adapter_luid && binding.target_id == target_id)
+            .then(|| (monitor.id, monitor.clone()))
+    })
+}
+
 /// Wait until the freshly attached virtual monitor is enumerated by the
-/// topology provider (matching the SudoVDA adapter LUID), then return its
-/// stable `MonitorId`.
+/// topology provider (matching adapter LUID + target id), then return its
+/// stable `MonitorId`. Never falls back to another monitor.
 async fn wait_for_virtual_monitor(
     provider: &WinMonitorProvider,
     adapter_luid: u64,
+    target_id: u32,
     timeout: Duration,
 ) -> Option<(MonitorId, rustmote_core::MonitorInfo)> {
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut fallback: Option<(MonitorId, rustmote_core::MonitorInfo)> = None;
     loop {
-        if let Ok(topology) = provider.topology_now() {
-            for monitor in &topology.monitors {
-                if !monitor.is_virtual {
-                    continue;
-                }
-                let luid_matches = provider
-                    .binding(monitor.id)
-                    .is_some_and(|binding| binding.adapter_luid == adapter_luid);
-                if luid_matches {
-                    return Some((monitor.id, monitor.clone()));
-                }
-                if fallback.is_none() {
-                    fallback = Some((monitor.id, monitor.clone()));
-                }
-            }
+        if let Ok(topology) = provider.topology_now()
+            && let Some(found) = match_virtual_monitor(
+                &topology,
+                |id| provider.binding(id),
+                adapter_luid,
+                target_id,
+            )
+        {
+            return Some(found);
         }
         if tokio::time::Instant::now() >= deadline {
-            return fallback;
+            return None;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+fn apply_host_topology(
+    mirror: &mut HostTopologyMirror,
+    input: &mut rustmote_win_host::InputController,
+    latest: DisplayTopology,
+) -> bool {
+    let changed = mirror.update(latest.clone());
+    input.set_topology(latest);
+    changed
 }
 
 // ---------------------------------------------------------------------------
@@ -532,7 +553,7 @@ impl DesktopController {
         let probe_backend = SudoVdaBackend::new(data_dir.clone());
         let probe_status = rustmote_win_host::vdd::installer::detect_status(&probe_backend);
         let vdd_status = rustmote_win_host::vdd::installer::status_badge(&probe_status);
-        let vdd_ready = probe_status.is_ready();
+        let startup_sweep = probe_status.is_ready().then(|| probe_backend.sweep_stale());
         let mut state = UiState {
             hosting: false,
             host_sessions: 0,
@@ -543,6 +564,13 @@ impl DesktopController {
             minimize_to_tray: false,
         };
         state.log(format!("Device endpoint: {}", short_id(&endpoint_id)));
+        if let Some(Ok(count)) = startup_sweep
+            && count > 0
+        {
+            state.log(format!("Cleaned {count} stale virtual display(s) from a previous run"));
+        } else if let Some(Err(err)) = startup_sweep {
+            state.log(format!("Startup virtual display sweep failed: {err}"));
+        }
         Ok(Arc::new(Self {
             runtime,
             secret,
@@ -566,7 +594,6 @@ impl DesktopController {
             data_dir,
             layout,
             vdd_status: Mutex::new(vdd_status),
-            vdd_ready: AtomicBool::new(vdd_ready),
             vdd_default_side: AtomicU8::new(0),
         }))
     }
@@ -648,7 +675,6 @@ impl DesktopController {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let vdd_ready = self.vdd_ready.load(Ordering::Relaxed);
         let vdd_side = self.vdd_default_side().as_str();
         AppSnapshot {
             endpoint_id: self.secret.public().to_string(),
@@ -664,7 +690,6 @@ impl DesktopController {
             minimize_to_tray: state.minimize_to_tray,
             input_mode_label,
             vdd_status,
-            vdd_ready,
             vdd_side,
             vdd_active,
         }
@@ -702,7 +727,6 @@ impl DesktopController {
         let status = vdd.driver_status();
         *self.vdd_status.lock().unwrap_or_else(|p| p.into_inner()) =
             rustmote_win_host::vdd::installer::status_badge(&status);
-        self.vdd_ready.store(status.is_ready(), Ordering::Relaxed);
     }
 
     /// Open the official SudoVDA releases page (never elevates or auto-installs).
@@ -718,20 +742,26 @@ impl DesktopController {
     pub fn remove_virtual_displays(&self) {
         let mut removed = 0usize;
         let mut last_err = None;
-        if let Some(host) = self
-            .host
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-        {
+        let host_guard = self.host.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(host) = host_guard.as_ref() {
             removed += host.vdd.detach_all();
+            host.governor
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear_active();
+            match host.vdd.sweep_stale() {
+                Ok(count) => removed += count,
+                Err(err) => last_err = Some(err.to_string()),
+            }
             self.refresh_vdd_status(&host.vdd);
+        } else {
+            let backend = SudoVdaBackend::new(self.data_dir.clone());
+            match backend.sweep_stale() {
+                Ok(count) => removed += count,
+                Err(err) => last_err = Some(err.to_string()),
+            }
         }
-        let backend = SudoVdaBackend::new(self.data_dir.clone());
-        match backend.sweep_stale() {
-            Ok(count) => removed += count,
-            Err(err) => last_err = Some(err.to_string()),
-        }
+        drop(host_guard);
         match last_err {
             Some(err) => self.log(format!(
                 "Remove virtual displays: detached {removed}, sweep error: {err}"
@@ -792,8 +822,16 @@ impl DesktopController {
         let vdd_driver = vdd.driver_status();
         *self.vdd_status.lock().unwrap_or_else(|p| p.into_inner()) =
             rustmote_win_host::vdd::installer::status_badge(&vdd_driver);
-        self.vdd_ready.store(vdd_driver.is_ready(), Ordering::Relaxed);
         let governor = Arc::new(Mutex::new(VirtualDisplayGovernor::new()));
+        {
+            let governor_hook = governor.clone();
+            vdd.set_release_hook(move |peer| {
+                governor_hook
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .release_peer(peer);
+            });
+        }
         let layout = self.layout.clone();
         let (approval_tx, mut approval_rx) = mpsc::channel::<PairApprovalRequest>(8);
         let pairing = Arc::new(PairingHost::new(
@@ -2823,7 +2861,8 @@ impl DesktopController {
             return;
         };
         let (pipelines, provider, vdd, governor, layout_store) = host_runtime;
-        let mut owns_virtual_display = false;
+        let owner_connection = connection_id as u64;
+        let mut owns_virtual_display: Option<u64> = None;
         let initial_topology = match provider.topology_now() {
             Ok(topology) => topology,
             Err(err) => {
@@ -2882,12 +2921,67 @@ impl DesktopController {
                             }
                             if let Err(err) = permission_guard.check_control_permission(&msg) {
                                 self.log(format!("Host denied {peer_name}: {err}"));
+                                match &msg {
+                                    ControlMsg::VirtualDisplayRequest { .. } => {
+                                        let ack = ControlMsg::VirtualDisplayAck {
+                                            monitor_id: 0,
+                                            actual_width: 0,
+                                            actual_height: 0,
+                                            actual_refresh_mhz: 0,
+                                            error: Some(err.to_string()),
+                                        };
+                                        let _ = tx.send_control(&ack).await;
+                                    }
+                                    ControlMsg::VirtualDisplayStop => {
+                                        let detached = vdd.detach_if_owner(&peer_bytes, owner_connection);
+                                        if !vdd.has_peer(&peer_bytes) {
+                                            governor
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .release_peer(&peer_bytes);
+                                        }
+                                        owns_virtual_display = None;
+                                        if detached {
+                                            self.log(format!("Extended display stopped for {peer_name}"));
+                                        }
+                                        if let Ok(latest) = provider.topology_now() {
+                                            apply_host_topology(&mut topology, &mut input, latest.clone());
+                                            let _ = tx
+                                                .send_control(&rustmote_win_host::monitors::control_topology(&latest))
+                                                .await;
+                                        }
+                                    }
+                                    _ => {}
+                                }
                                 continue;
                             }
                             if let Some(perms) = permission_guard.current_permissions() {
                                 let _ = input.set_permissions(perms);
                                 if perms.contains(PeerPermissions::CLIPBOARD) {
                                     let _ = input.start_clipboard_watcher();
+                                }
+                                if !perms.contains(PeerPermissions::EXTENDED_DISPLAY)
+                                    && owns_virtual_display == Some(owner_connection)
+                                {
+                                    let detached = vdd.detach_if_owner(&peer_bytes, owner_connection);
+                                    if !vdd.has_peer(&peer_bytes) {
+                                        governor
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .release_peer(&peer_bytes);
+                                    }
+                                    owns_virtual_display = None;
+                                    if detached {
+                                        self.log(format!(
+                                            "Extended display revoked for {peer_name}; virtual monitor removed"
+                                        ));
+                                    }
+                                    if let Ok(latest) = provider.topology_now() {
+                                        apply_host_topology(&mut topology, &mut input, latest.clone());
+                                        let _ = tx
+                                            .send_control(&rustmote_win_host::monitors::control_topology(&latest))
+                                            .await;
+                                    }
                                 }
                             }
                             if let ControlMsg::InputMode { raw_scancode } = msg {
@@ -2988,19 +3082,17 @@ impl DesktopController {
                                         spec.position_hint,
                                         self.vdd_default_side(),
                                     );
-                                    match vdd.attach_or_update(peer_bytes, spec) {
+                                    match vdd.attach_or_update(peer_bytes, owner_connection, spec) {
                                         Ok(handle) => {
-                                            owns_virtual_display = true;
+                                            owns_virtual_display = Some(owner_connection);
                                             layout_store.set(
                                                 peer_bytes,
-                                                LayoutPreference {
-                                                    side,
-                                                    dpi_scale: handle.spec.dpi_scale,
-                                                },
+                                                LayoutPreference { side },
                                             );
                                             let monitor = wait_for_virtual_monitor(
                                                 &provider,
                                                 handle.adapter_luid,
+                                                handle.target_id,
                                                 Duration::from_millis(1500),
                                             )
                                             .await;
@@ -3020,6 +3112,12 @@ impl DesktopController {
                                                     Some("virtual display attached but not yet visible".to_string()),
                                                 ),
                                             };
+                                            // Refresh topology mirrors BEFORE telling Android, so
+                                            // an immediate SelectMonitor resolves the virtual id.
+                                            let latest_topology = provider.topology_now().ok();
+                                            if let Some(latest) = &latest_topology {
+                                                apply_host_topology(&mut topology, &mut input, latest.clone());
+                                            }
                                             let ack = ControlMsg::VirtualDisplayAck {
                                                 monitor_id,
                                                 actual_width: u16::try_from(handle.spec.width).unwrap_or(u16::MAX),
@@ -3030,8 +3128,13 @@ impl DesktopController {
                                             if tx.send_control(&ack).await.is_err() {
                                                 break;
                                             }
-                                            if let Ok(topology_msg) = pipelines.control_topology() {
-                                                let _ = tx.send_control(&topology_msg).await;
+                                            if let Some(latest) = &latest_topology
+                                                && tx
+                                                    .send_control(&rustmote_win_host::monitors::control_topology(latest))
+                                                    .await
+                                                    .is_err()
+                                            {
+                                                break;
                                             }
                                             self.log(format!(
                                                 "Extended display {:?} for {peer_name} ({}x{} @ {} mHz, side {})",
@@ -3043,10 +3146,12 @@ impl DesktopController {
                                             ));
                                         }
                                         Err(err) => {
-                                            governor
-                                                .lock()
-                                                .unwrap_or_else(|p| p.into_inner())
-                                                .release_peer(&peer_bytes);
+                                            if !vdd.has_peer(&peer_bytes) {
+                                                governor
+                                                    .lock()
+                                                    .unwrap_or_else(|p| p.into_inner())
+                                                    .release_peer(&peer_bytes);
+                                            }
                                             self.log(format!("Extended display attach failed for {peer_name}: {err}"));
                                             let ack = ControlMsg::VirtualDisplayAck {
                                                 monitor_id: 0,
@@ -3060,17 +3165,22 @@ impl DesktopController {
                                     }
                                 }
                                 ControlMsg::VirtualDisplayStop => {
-                                    let detached = vdd.detach(&peer_bytes);
-                                    governor
-                                        .lock()
-                                        .unwrap_or_else(|p| p.into_inner())
-                                        .release_peer(&peer_bytes);
-                                    owns_virtual_display = false;
+                                    let detached = vdd.detach_if_owner(&peer_bytes, owner_connection);
+                                    if !vdd.has_peer(&peer_bytes) {
+                                        governor
+                                            .lock()
+                                            .unwrap_or_else(|p| p.into_inner())
+                                            .release_peer(&peer_bytes);
+                                    }
+                                    owns_virtual_display = None;
                                     if detached {
                                         self.log(format!("Extended display stopped for {peer_name}"));
                                     }
-                                    if let Ok(topology_msg) = pipelines.control_topology() {
-                                        let _ = tx.send_control(&topology_msg).await;
+                                    if let Ok(latest) = provider.topology_now() {
+                                        apply_host_topology(&mut topology, &mut input, latest.clone());
+                                        let _ = tx
+                                            .send_control(&rustmote_win_host::monitors::control_topology(&latest))
+                                            .await;
                                     }
                                 }
                                 _ => {}
@@ -3092,6 +3202,36 @@ impl DesktopController {
                     if tx.send_control(&ControlMsg::Heartbeat { ts_us: unix_now_secs() }).await.is_err() {
                         break;
                     }
+                    if let Some(perms) = permission_guard.current_permissions() {
+                        let _ = input.set_permissions(perms);
+                        if !perms.contains(PeerPermissions::EXTENDED_DISPLAY)
+                            && owns_virtual_display == Some(owner_connection)
+                        {
+                            let detached = vdd.detach_if_owner(&peer_bytes, owner_connection);
+                            if !vdd.has_peer(&peer_bytes) {
+                                governor
+                                    .lock()
+                                    .unwrap_or_else(|p| p.into_inner())
+                                    .release_peer(&peer_bytes);
+                            }
+                            owns_virtual_display = None;
+                            if detached {
+                                self.log(format!(
+                                    "Extended display revoked for {peer_name}; virtual monitor removed"
+                                ));
+                            }
+                            if let Ok(latest) = provider.topology_now() {
+                                apply_host_topology(&mut topology, &mut input, latest.clone());
+                                if tx
+                                    .send_control(&rustmote_win_host::monitors::control_topology(&latest))
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
                     if let Some(monitor) = current_monitor
                         && let Some(stats) = pipelines.stats(monitor)
                     {
@@ -3112,9 +3252,8 @@ impl DesktopController {
                         }
                     }
                     if let Ok(latest) = provider.topology_now()
-                        && topology.update(latest.clone())
+                        && apply_host_topology(&mut topology, &mut input, latest.clone())
                     {
-                        let _ = input.set_topology(latest);
                         if let Ok(msg) = pipelines.control_topology()
                             && tx.send_control(&msg).await.is_err()
                         {
@@ -3132,8 +3271,12 @@ impl DesktopController {
             }
         }
         let _ = input.disconnect();
-        if owns_virtual_display {
-            vdd.detach(&peer_bytes);
+        if owns_virtual_display == Some(owner_connection) {
+            vdd.detach_if_owner(&peer_bytes, owner_connection);
+        }
+        // Only release the governor slot when no newer connection owns the
+        // peer's virtual display (reconnect replaces the owner).
+        if !vdd.has_peer(&peer_bytes) {
             governor
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -3472,5 +3615,82 @@ mod tests {
         })
         .await
         .expect("sender drop wakes waiter");
+    }
+
+    fn binding_for(
+        monitor: rustmote_core::MonitorInfo,
+        adapter_luid: u64,
+        target_id: u32,
+    ) -> rustmote_win_host::MonitorBinding {
+        rustmote_win_host::MonitorBinding {
+            monitor,
+            device_name: r"\\.\DISPLAY9".into(),
+            hmonitor: 0,
+            adapter_luid,
+            target_id,
+        }
+    }
+
+    #[test]
+    fn virtual_monitor_matching_requires_target_id_for_second_concurrent_display() {
+        let physical = test_monitor(0x10A, "Main");
+        let mut virtual_one = test_monitor(0x120, "Phone-1");
+        virtual_one.is_primary = false;
+        virtual_one.is_virtual = true;
+        let mut virtual_two = test_monitor(0x130, "Phone-2");
+        virtual_two.is_primary = false;
+        virtual_two.is_virtual = true;
+        // SudoVDA exposes both virtual monitors on the same adapter LUID.
+        let mut bindings = HashMap::new();
+        bindings.insert(physical.id, binding_for(physical.clone(), 0x100, 7));
+        bindings.insert(virtual_one.id, binding_for(virtual_one.clone(), 0xAAA, 1));
+        bindings.insert(virtual_two.id, binding_for(virtual_two.clone(), 0xAAA, 2));
+        let topology = DisplayTopology {
+            generation: 2,
+            monitors: vec![physical, virtual_one, virtual_two],
+        };
+        let lookup = |id: MonitorId| bindings.get(&id).cloned();
+        assert_eq!(
+            match_virtual_monitor(&topology, lookup, 0xAAA, 1).map(|(id, _)| id),
+            Some(MonitorId(0x120))
+        );
+        assert_eq!(
+            match_virtual_monitor(&topology, lookup, 0xAAA, 2).map(|(id, _)| id),
+            Some(MonitorId(0x130))
+        );
+        assert!(
+            match_virtual_monitor(&topology, lookup, 0xAAA, 99).is_none(),
+            "no fallback to another monitor on the same adapter"
+        );
+        assert!(
+            match_virtual_monitor(&topology, lookup, 0x100, 7).is_none(),
+            "physical primary is never matched as a virtual monitor"
+        );
+    }
+
+    #[test]
+    fn apply_host_topology_refreshes_mirror_and_input_controller_immediately() {
+        let main = test_monitor(0x10A, "Main");
+        let mut virtual_monitor = test_monitor(0x120, "Phone");
+        virtual_monitor.is_primary = false;
+        virtual_monitor.is_virtual = true;
+        let initial = DisplayTopology {
+            generation: 1,
+            monitors: vec![main.clone()],
+        };
+        let mut mirror = HostTopologyMirror::new(initial.clone());
+        let mut input = rustmote_win_host::InputController::new(initial);
+        let latest = DisplayTopology {
+            generation: 2,
+            monitors: vec![main, virtual_monitor],
+        };
+        assert!(apply_host_topology(&mut mirror, &mut input, latest.clone()));
+        assert_eq!(mirror.resolve(wire_monitor_id(MonitorId(0x120))), Some(MonitorId(0x120)));
+        assert!(input
+            .topology()
+            .monitors
+            .iter()
+            .any(|monitor| monitor.id == MonitorId(0x120) && monitor.is_virtual));
+        assert!(!mirror.update(latest));
     }
 }

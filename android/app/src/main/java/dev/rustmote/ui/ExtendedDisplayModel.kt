@@ -63,6 +63,28 @@ object ExtendedDisplayPresets {
     fun isPortrait(orientation: Int): Boolean =
         orientation == ORIENTATION_PORTRAIT || orientation == ORIENTATION_PORTRAIT_FLIPPED
 
+    /**
+     * Fit `videoW x videoH` inside `containerW x containerH` preserving aspect
+     * ratio (letterbox/pillarbox) so SurfaceView rendering and touch mapping
+     * never stretch when negotiated dimensions differ from the panel.
+     */
+    fun fitAspect(containerW: Int, containerH: Int, videoW: Int, videoH: Int): Pair<Int, Int> {
+        if (containerW <= 0 || containerH <= 0 || videoW <= 0 || videoH <= 0) {
+            return Pair(maxOf(containerW, 1), maxOf(containerH, 1))
+        }
+        val videoAspect = videoW.toDouble() / videoH.toDouble()
+        val containerAspect = containerW.toDouble() / containerH.toDouble()
+        return if (containerAspect > videoAspect) {
+            val height = containerH
+            val width = (height * videoAspect).roundToInt().coerceIn(1, containerW)
+            Pair(width, height)
+        } else {
+            val width = containerW
+            val height = (width / videoAspect).roundToInt().coerceIn(1, containerH)
+            Pair(width, height)
+        }
+    }
+
     fun orientationFor(width: Int, height: Int, flipped: Boolean = false): Int = when {
         width >= height -> if (flipped) ORIENTATION_LANDSCAPE_FLIPPED else ORIENTATION_LANDSCAPE
         else -> if (flipped) ORIENTATION_PORTRAIT_FLIPPED else ORIENTATION_PORTRAIT
@@ -152,6 +174,11 @@ class ExtendedDisplayMachine(private val debounceMs: Long = 300L) {
     private var screenH: Int = 1080
     private var pendingSpec: VirtualDisplayRequestSpec? = null
     private var pendingDeadlineMs: Long? = null
+
+    /** Set the initial request orientation before the first capability check. */
+    fun initializeOrientation(width: Int, height: Int, orientation: Int = ExtendedDisplayPresets.orientationFor(width, height)) {
+        this.orientation = orientation
+    }
 
     fun beginConnect() {
         phase = ExtendedPhase.WAITING_HOST

@@ -9,10 +9,10 @@ use std::sync::Mutex;
 use rustmote_core::{DisplayPositionHint, RectPx};
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, DISPLAYCONFIG_PATH_INFO,
-    QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_APPLY, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
-    SetDisplayConfig,
+    GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig, SDC_APPLY,
+    SDC_USE_SUPPLIED_DISPLAY_CONFIG, SDC_VALIDATE, SetDisplayConfig,
 };
-use windows::Win32::Foundation::{ERROR_SUCCESS, POINTL};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, POINTL};
 
 use crate::error::HostError;
 
@@ -112,11 +112,10 @@ pub fn layout_rect(primary: RectPx, virtual_size: (u32, u32), side: VirtualDispl
     }
 }
 
-/// Persisted per-peer side and DPI preference.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Persisted per-peer side preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayoutPreference {
     pub side: VirtualDisplaySide,
-    pub dpi_scale: f32,
 }
 
 /// Per-peer layout preferences stored as a tiny line-oriented text file.
@@ -153,15 +152,17 @@ impl LayoutStore {
     }
 
     pub fn set(&self, peer: [u8; 32], pref: LayoutPreference) {
-        let snapshot = {
-            let mut map = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            map.insert(peer, pref);
-            map.clone()
-        };
+        let mut map = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(peer, pref);
         if let Some(parent) = self.path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let _ = fs::write(&self.path, format_prefs(&snapshot));
+        let tmp = self.path.with_extension("tmp");
+        if fs::write(&tmp, format_prefs(&map)).is_ok() {
+            let _ = fs::rename(&tmp, &self.path);
+        } else {
+            let _ = fs::remove_file(&tmp);
+        }
     }
 
     /// Resolve the side for a request: explicit hint wins, then persisted pref,
@@ -188,8 +189,7 @@ fn format_prefs(map: &HashMap<[u8; 32], LayoutPreference>) -> String {
         }
         out.push(' ');
         out.push_str(pref.side.as_str());
-        out.push(' ');
-        out.push_str(&format!("{:.2}\n", pref.dpi_scale));
+        out.push('\n');
     }
     out
 }
@@ -198,7 +198,7 @@ fn parse_prefs(text: &str) -> HashMap<[u8; 32], LayoutPreference> {
     let mut map = HashMap::new();
     for line in text.lines() {
         let mut parts = line.split_whitespace();
-        let (Some(hex), Some(side), Some(dpi)) = (parts.next(), parts.next(), parts.next()) else {
+        let (Some(hex), Some(side)) = (parts.next(), parts.next()) else {
             continue;
         };
         if hex.len() != 64 {
@@ -215,20 +215,116 @@ fn parse_prefs(text: &str) -> HashMap<[u8; 32], LayoutPreference> {
                 }
             }
         }
-        let (Some(side), Ok(dpi)) = (VirtualDisplaySide::parse(side), dpi.parse::<f32>()) else {
+        let Some(side) = VirtualDisplaySide::parse(side) else {
             continue;
         };
-        if ok && dpi.is_finite() {
-            map.insert(
-                peer,
-                LayoutPreference {
-                    side,
-                    dpi_scale: dpi.clamp(0.5, 4.0),
-                },
-            );
+        if ok {
+            map.insert(peer, LayoutPreference { side });
         }
     }
     map
+}
+
+/// Geometry of one active DisplayConfig path, used for pure selection tests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivePathGeometry {
+    pub adapter_luid: u64,
+    pub target_id: u32,
+    pub position: (i32, i32),
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ActivePathGeometry {
+    #[must_use]
+    pub fn rect(&self) -> RectPx {
+        RectPx {
+            x: self.position.0,
+            y: self.position.1,
+            width: self.width,
+            height: self.height,
+        }
+    }
+}
+
+/// True when two physical rectangles share at least one pixel.
+#[must_use]
+pub fn rects_overlap(a: RectPx, b: RectPx) -> bool {
+    let a_right = a.x.saturating_add(a.width as i32);
+    let a_bottom = a.y.saturating_add(a.height as i32);
+    let b_right = b.x.saturating_add(b.width as i32);
+    let b_bottom = b.y.saturating_add(b.height as i32);
+    a.x < b_right && b.x < a_right && a.y < b_bottom && b.y < a_bottom
+}
+
+/// Find the requested virtual path strictly by `(adapter_luid, target_id)`.
+/// Never falls back to another monitor and refuses to move the primary source
+/// at `(0, 0)`.
+pub fn select_virtual_path_index(
+    paths: &[ActivePathGeometry],
+    adapter_luid: u64,
+    target_id: u32,
+) -> Result<usize, HostError> {
+    let index = paths
+        .iter()
+        .position(|path| path.adapter_luid == adapter_luid && path.target_id == target_id)
+        .ok_or_else(|| {
+            HostError::Pipeline(format!(
+                "virtual display path ({adapter_luid:#x}, target {target_id}) not active"
+            ))
+        })?;
+    if paths[index].position == (0, 0) {
+        return Err(HostError::Pipeline(
+            "refusing to move the primary display at (0, 0)".into(),
+        ));
+    }
+    Ok(index)
+}
+
+/// Compute a non-overlapping placement on `side` of `primary`, shifting along
+/// the shared edge when another monitor already occupies the first slot.
+#[must_use]
+pub fn choose_non_overlapping_rect(
+    primary: RectPx,
+    virtual_size: (u32, u32),
+    side: VirtualDisplaySide,
+    occupied: &[RectPx],
+) -> Option<RectPx> {
+    let base = layout_rect(primary, virtual_size, side);
+    let w = virtual_size.0 as i32;
+    let h = virtual_size.1 as i32;
+    let mut candidates = vec![base];
+    for step in 1..=8 {
+        let shift = step as i32;
+        match side {
+            VirtualDisplaySide::Right | VirtualDisplaySide::Left => {
+                candidates.push(RectPx {
+                    y: base.y.saturating_add(shift.saturating_mul(h)),
+                    ..base
+                });
+                candidates.push(RectPx {
+                    y: base.y.saturating_sub(shift.saturating_mul(h)),
+                    ..base
+                });
+            }
+            VirtualDisplaySide::Above | VirtualDisplaySide::Below => {
+                candidates.push(RectPx {
+                    x: base.x.saturating_add(shift.saturating_mul(w)),
+                    ..base
+                });
+                candidates.push(RectPx {
+                    x: base.x.saturating_sub(shift.saturating_mul(w)),
+                    ..base
+                });
+            }
+        }
+    }
+    candidates.into_iter().find(|candidate| {
+        !rects_overlap(*candidate, primary)
+            && !occupied
+                .iter()
+                .any(|rect| rects_overlap(*candidate, *rect))
+    })
 }
 
 /// Reposition the virtual display identified by `(adapter_luid, target_id)` next
@@ -246,73 +342,72 @@ pub fn position_virtual_display(
         return Err(HostError::Pipeline("no active display paths".into()));
     }
 
-    let mut primary_rect: Option<RectPx> = None;
-    let mut virtual_path_idx: Option<usize> = None;
-    let mut fallback_path_idx: Option<usize> = None;
-
-    for (idx, path) in paths.iter().enumerate() {
+    let mut geometries = Vec::with_capacity(paths.len());
+    for path in &paths {
         let source_idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
-        let Some(source_mode) = modes.get(source_idx) else {
-            continue;
-        };
+        let source_mode = modes.get(source_idx).ok_or_else(|| {
+            HostError::Pipeline("display source mode unavailable".into())
+        })?;
         if source_mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-            continue;
+            return Err(HostError::Pipeline(
+                "display path does not reference a source mode".into(),
+            ));
         }
         let source = unsafe { source_mode.Anonymous.sourceMode };
-        if primary_rect.is_none() && source.position.x == 0 && source.position.y == 0 {
-            primary_rect = Some(RectPx {
-                x: 0,
-                y: 0,
-                width: source.width,
-                height: source.height,
-            });
-        }
-        let target_luid = ((path.targetInfo.adapterId.HighPart as u32 as u64) << 32)
+        let luid = ((path.targetInfo.adapterId.HighPart as u32 as u64) << 32)
             | u64::from(path.targetInfo.adapterId.LowPart);
-        if target_luid == adapter_luid && path.targetInfo.id == target_id {
-            virtual_path_idx = Some(idx);
-        } else if target_luid == adapter_luid && fallback_path_idx.is_none() {
-            fallback_path_idx = Some(idx);
-        }
+        geometries.push(ActivePathGeometry {
+            adapter_luid: luid,
+            target_id: path.targetInfo.id,
+            position: (source.position.x, source.position.y),
+            width: source.width,
+            height: source.height,
+        });
     }
 
-    let primary = primary_rect
-        .or_else(|| {
-            paths.iter().find_map(|path| {
-                let source_idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
-                let source_mode = modes.get(source_idx)?;
-                if source_mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                    return None;
-                }
-                let source = unsafe { source_mode.Anonymous.sourceMode };
-                Some(RectPx {
-                    x: source.position.x,
-                    y: source.position.y,
-                    width: source.width,
-                    height: source.height,
-                })
-            })
-        })
-        .ok_or_else(|| HostError::Pipeline("primary display mode unavailable".into()))?;
-
-    let target_idx = virtual_path_idx
-        .or(fallback_path_idx)
-        .ok_or_else(|| HostError::Pipeline("virtual display path not active yet".into()))?;
-    let target_source_idx = unsafe { paths[target_idx].sourceInfo.Anonymous.modeInfoIdx } as usize;
-    let target_mode = modes.get(target_source_idx).ok_or_else(|| {
-        HostError::Pipeline("virtual display source mode unavailable".into())
-    })?;
-    let target_source = unsafe { target_mode.Anonymous.sourceMode };
-    let rect = layout_rect(
+    let target_idx = select_virtual_path_index(&geometries, adapter_luid, target_id)?;
+    let primary = geometries
+        .iter()
+        .find(|path| path.position == (0, 0))
+        .map(ActivePathGeometry::rect)
+        .ok_or_else(|| HostError::Pipeline("primary display at (0, 0) not found".into()))?;
+    let occupied: Vec<RectPx> = geometries
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx != target_idx)
+        .map(|(_, path)| path.rect())
+        .collect();
+    let target = geometries[target_idx];
+    let rect = choose_non_overlapping_rect(
         primary,
-        (target_source.width, target_source.height),
+        (target.width, target.height),
         side,
-    );
-    if let Some(mode) = modes.get_mut(target_source_idx) {
-        mode.Anonymous.sourceMode.position = POINTL {
-            x: rect.x,
-            y: rect.y,
-        };
+        &occupied,
+    )
+    .ok_or_else(|| {
+        HostError::Pipeline(format!(
+            "no non-overlapping position for virtual display {}x{} on side {}",
+            target.width,
+            target.height,
+            side.as_str()
+        ))
+    })?;
+    let target_source_idx = unsafe { paths[target_idx].sourceInfo.Anonymous.modeInfoIdx } as usize;
+    modes[target_source_idx].Anonymous.sourceMode.position = POINTL {
+        x: rect.x,
+        y: rect.y,
+    };
+    let validate = unsafe {
+        SetDisplayConfig(
+            Some(&paths),
+            Some(&modes),
+            SDC_VALIDATE | SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+        )
+    };
+    if validate != 0 {
+        return Err(HostError::Pipeline(format!(
+            "SetDisplayConfig validation failed with status {validate}"
+        )));
     }
     let result = unsafe {
         SetDisplayConfig(
@@ -330,43 +425,45 @@ pub fn position_virtual_display(
 }
 
 fn query_active() -> Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>), HostError> {
-    let mut path_count = 0u32;
-    let mut mode_count = 0u32;
-    let status = unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            std::ptr::null_mut(),
-            &mut mode_count,
-            std::ptr::null_mut(),
-            None,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(HostError::Pipeline(format!(
-            "QueryDisplayConfig size query failed: {status:?}"
-        )));
+    for _attempt in 0..4 {
+        let mut path_count = 0u32;
+        let mut mode_count = 0u32;
+        let status = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
+        if status != ERROR_SUCCESS {
+            return Err(HostError::Pipeline(format!(
+                "GetDisplayConfigBufferSizes failed: {status:?}"
+            )));
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+        let status = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if status == ERROR_INSUFFICIENT_BUFFER {
+            // Topology changed between size query and fill; retry with fresh sizes.
+            continue;
+        }
+        if status != ERROR_SUCCESS {
+            return Err(HostError::Pipeline(format!(
+                "QueryDisplayConfig failed: {status:?}"
+            )));
+        }
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        return Ok((paths, modes));
     }
-    let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
-    let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
-    let status = unsafe {
-        QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut path_count,
-            paths.as_mut_ptr(),
-            &mut mode_count,
-            modes.as_mut_ptr(),
-            None,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(HostError::Pipeline(format!(
-            "QueryDisplayConfig failed: {status:?}"
-        )));
-    }
-    paths.truncate(path_count as usize);
-    modes.truncate(mode_count as usize);
-    Ok((paths, modes))
+    Err(HostError::Pipeline(
+        "QueryDisplayConfig buffer sizes changed repeatedly".into(),
+    ))
 }
 
 #[cfg(test)]
@@ -413,7 +510,7 @@ mod tests {
     }
 
     #[test]
-    fn layout_store_roundtrips_per_peer_side_and_dpi() {
+    fn layout_store_roundtrips_per_peer_side_and_tolerates_legacy_dpi_column() {
         let dir = std::env::temp_dir().join(format!("rustmote-vdd-layout-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let store = LayoutStore::new(&dir);
@@ -424,14 +521,12 @@ mod tests {
             peer_a,
             LayoutPreference {
                 side: VirtualDisplaySide::Left,
-                dpi_scale: 1.5,
             },
         );
         store.set(
             peer_b,
             LayoutPreference {
                 side: VirtualDisplaySide::Below,
-                dpi_scale: 2.0,
             },
         );
         let reloaded = LayoutStore::new(&dir);
@@ -439,14 +534,20 @@ mod tests {
             reloaded.get(&peer_a),
             Some(LayoutPreference {
                 side: VirtualDisplaySide::Left,
-                dpi_scale: 1.5
             })
         );
         assert_eq!(
             reloaded.get(&peer_b),
             Some(LayoutPreference {
                 side: VirtualDisplaySide::Below,
-                dpi_scale: 2.0
+            })
+        );
+        // Legacy 3-column line (peer side dpi) still parses the side.
+        let legacy = format!("{} Right 1.50\n", "ab".repeat(32));
+        assert_eq!(
+            parse_prefs(&legacy).get(&[0xAB; 32]).copied(),
+            Some(LayoutPreference {
+                side: VirtualDisplaySide::Right
             })
         );
         // Hint wins; otherwise persisted side; otherwise default.
@@ -466,6 +567,70 @@ mod tests {
             reloaded.resolve_side(&[3u8; 32], None, VirtualDisplaySide::Above),
             VirtualDisplaySide::Above
         );
+        assert!(!dir.join("vdd-layout.tmp").exists(), "atomic tmp cleaned up");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_concurrent_virtual_display_matches_exact_target_id_and_rejects_primary() {
+        let paths = [
+            ActivePathGeometry {
+                adapter_luid: 0x100,
+                target_id: 7,
+                position: (0, 0),
+                width: 1920,
+                height: 1080,
+            },
+            ActivePathGeometry {
+                adapter_luid: 0xAAA,
+                target_id: 1,
+                position: (1920, 0),
+                width: 2400,
+                height: 1080,
+            },
+            ActivePathGeometry {
+                adapter_luid: 0xAAA,
+                target_id: 2,
+                position: (1920, 1080),
+                width: 2400,
+                height: 1080,
+            },
+        ];
+        assert_eq!(select_virtual_path_index(&paths, 0xAAA, 1).unwrap(), 1);
+        assert_eq!(select_virtual_path_index(&paths, 0xAAA, 2).unwrap(), 2);
+        assert!(
+            select_virtual_path_index(&paths, 0xAAA, 3).is_err(),
+            "must not fall back to another monitor on the same adapter"
+        );
+        // A luid/target that resolves to the source at (0,0) must never be moved.
+        assert!(select_virtual_path_index(&paths, 0x100, 7).is_err());
+    }
+
+    #[test]
+    fn overlap_guard_shifts_second_virtual_monitor_away_from_existing() {
+        let primary = rect(0, 0, 1920, 1080);
+        let first = rect(1920, 0, 1920, 1080);
+        assert!(rects_overlap(first, rect(1920, 0, 1920, 1080)));
+        let placed = choose_non_overlapping_rect(
+            primary,
+            (1920, 1080),
+            VirtualDisplaySide::Right,
+            &[primary, first],
+        )
+        .expect("second slot exists");
+        assert_eq!(placed, rect(1920, 1080, 1920, 1080));
+        assert!(!rects_overlap(placed, primary));
+        assert!(!rects_overlap(placed, first));
+    }
+
+    #[test]
+    fn query_active_uses_buffer_sizes_and_validates_source_modes() {
+        let (paths, modes) = query_active().expect("active display config");
+        assert!(!paths.is_empty(), "test host must have an active display");
+        for path in &paths {
+            let idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            assert!(idx < modes.len(), "source mode index in range");
+            assert_eq!(modes[idx].infoType, DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE);
+        }
     }
 }

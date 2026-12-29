@@ -43,8 +43,8 @@ pub use pipeline::{
 };
 pub use secret_store::{DATA_DIR_NAME, DpapiSecretStore, default_data_dir};
 pub use vdd::{
-    ActiveVirtualDisplay, HEARTBEAT_INTERVAL, LayoutPreference, LayoutStore, SudoVdaBackend,
-    WATCHDOG_TIMEOUT, VirtualDisplayManager, VirtualDisplaySide, WatchdogClock,
+    HEARTBEAT_INTERVAL, LayoutPreference, LayoutStore, SudoVdaBackend, WATCHDOG_TIMEOUT,
+    VirtualDisplayManager, VirtualDisplaySide, WatchdogClock,
 };
 
 use std::sync::LazyLock;

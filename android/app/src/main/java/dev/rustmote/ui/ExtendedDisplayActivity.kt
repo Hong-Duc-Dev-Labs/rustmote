@@ -29,7 +29,6 @@ import dev.rustmote.bridge.TouchPhase
 import dev.rustmote.media.DecoderConfig
 import dev.rustmote.media.RemoteViewportSurface
 import kotlin.math.abs
-import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
@@ -64,6 +63,10 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     private lateinit var disconnectButton: Button
 
     private var streamMonitorId = 0
+    private var latestTopology: BridgeEvent.Topology? = null
+    private var disconnectHandled = false
+    private var videoAspectW = 0
+    private var videoAspectH = 0
     private val pendingFlush = Runnable { flushDebouncedRequest() }
     private val autoHideTick = object : Runnable {
         override fun run() {
@@ -81,7 +84,6 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
     private var downTime = 0L
     private var directDown = false
     private var twoFinger = false
-    private var twoStartDistance = 0f
     private var twoLastAvgX = 0f
     private var twoLastAvgY = 0f
     private val trackpad = ViewerTouchMapper.TrackpadCursor()
@@ -101,15 +103,28 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
                 WindowManager.LayoutParams.FLAG_FULLSCREEN,
         )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
         hideSystemBars()
         buildUi()
-        machine.onMetrics(metricsWidth(), metricsHeight(), metricsRefreshMhz(), metricsDensityDpi())
+        val width = metricsWidth()
+        val height = metricsHeight()
+        machine.onMetrics(width, height, metricsRefreshMhz(), metricsDensityDpi())
+        machine.initializeOrientation(width, height)
         machine.beginConnect()
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            layoutViewportAspect()
+        }
         RustmoteBridge.addListener(this)
         RustmoteBridge.videoConfigConsumer = { config ->
             viewport.onVideoConfig(config.width, config.height, config.streamGen)
             runOnUiThread {
                 if (config.width > 0) {
+                    updateVideoAspect(config.width, config.height)
                     showStatus("Stream gen ${config.streamGen} · ${config.width}x${config.height}")
                 }
             }
@@ -212,15 +227,6 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         }
         root.addView(pillButton, FrameLayout.LayoutParams(WRAP, WRAP, Gravity.TOP or Gravity.END))
 
-        // Edge-swipe hot zone: tap the left edge to reveal the floating pill/toolbar.
-        val edge = View(this).apply {
-            setOnClickListener { revealToolbar(showTools = true) }
-        }
-        root.addView(
-            edge,
-            FrameLayout.LayoutParams(dp(24), MATCH, Gravity.START or Gravity.CENTER_VERTICAL),
-        )
-
         setContentView(root)
         refreshToolbarLabels()
         revealToolbar(showTools = false)
@@ -298,6 +304,28 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         statusText.text = message
     }
 
+    private fun updateVideoAspect(width: Int, height: Int) {
+        if (width <= 0 || height <= 0) return
+        videoAspectW = width
+        videoAspectH = height
+        layoutViewportAspect()
+    }
+
+    /** Letterbox/pillarbox the video surface (and cursor overlay) instead of
+     * stretching it to the full panel. Touch normalization uses the same surface. */
+    private fun layoutViewportAspect() {
+        if (!::root.isInitialized || root.width <= 0 || root.height <= 0) return
+        if (videoAspectW <= 0 || videoAspectH <= 0) return
+        val (fittedW, fittedH) = ExtendedDisplayPresets.fitAspect(
+            root.width,
+            root.height,
+            videoAspectW,
+            videoAspectH,
+        )
+        viewport.layoutParams = FrameLayout.LayoutParams(fittedW, fittedH, Gravity.CENTER)
+        cursorOverlay.layoutParams = FrameLayout.LayoutParams(fittedW, fittedH, Gravity.CENTER)
+    }
+
     private fun sendSpec(spec: VirtualDisplayRequestSpec) {
         val sent = RustmoteBridge.sendVirtualDisplayRequest(
             spec.width,
@@ -370,47 +398,28 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
                     event.error,
                 )
                 if (event.error != null) {
+                    streamMonitorId = 0
                     showStatus("Virtual display rejected: ${event.error}")
                 } else {
+                    updateVideoAspect(event.actualWidth, event.actualHeight)
                     showStatus(
                         "Virtual display ready: ${event.actualWidth}x${event.actualHeight} " +
                             "@ ${event.actualRefreshMhz / 1000} Hz",
                     )
+                    maybeSelectVirtualMonitor()
                 }
                 refreshToolbarLabels()
             }
             is BridgeEvent.Topology -> {
-                val preferred = if (machine.monitorId != 0) {
-                    event.monitors.firstOrNull { it.monitorId == machine.monitorId }
-                } else {
-                    null
-                }
-                val virtual = preferred?.takeIf { it.isVirtual }
-                    ?: event.monitors.firstOrNull { it.isVirtual }
-                    ?: preferred
-                if (virtual != null) {
-                    streamMonitorId = virtual.monitorId
-                    val fps = ((machine.currentSpec().refreshMhz / 1000).coerceIn(30, 120))
-                    RustmoteBridge.sendSelectMonitor(
-                        virtual.monitorId,
-                        virtual.width,
-                        virtual.height,
-                        fps,
-                    )
-                    showStatus(
-                        "Extended monitor ${virtual.monitorId}: ${virtual.width}x${virtual.height}",
-                    )
-                } else if (event.monitors.isNotEmpty()) {
-                    val first = event.monitors.first()
-                    streamMonitorId = first.monitorId
-                    RustmoteBridge.sendSelectMonitor(first.monitorId, first.width, first.height, 60)
-                }
+                latestTopology = event
+                maybeSelectVirtualMonitor()
             }
             is BridgeEvent.Session -> {
                 if (event.kind == SessionKind.CONNECTED) {
                     // HostCapabilities arrives right after the handshake.
                 } else {
                     streamMonitorId = 0
+                    latestTopology = null
                     machine.onDisconnected()
                     showStatus("Disconnected from PC host")
                     cursorOverlay.hideCursor()
@@ -436,6 +445,28 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
         }
     }
 
+    /** Only subscribe to the virtual monitor acknowledged for this client.
+     * Never fall back to capturing the PC's physical primary display. */
+    private fun maybeSelectVirtualMonitor() {
+        val topology = latestTopology ?: return
+        val targetId = machine.monitorId
+        if (targetId == 0) return
+        val virtual = topology.monitors.firstOrNull { it.monitorId == targetId && it.isVirtual }
+            ?: return
+        streamMonitorId = virtual.monitorId
+        val fps = (machine.currentSpec().refreshMhz / 1000).coerceIn(30, 120)
+        RustmoteBridge.sendSelectMonitor(
+            virtual.monitorId,
+            virtual.width,
+            virtual.height,
+            fps,
+        )
+        updateVideoAspect(virtual.width, virtual.height)
+        showStatus(
+            "Extended monitor ${virtual.monitorId}: ${virtual.width}x${virtual.height}",
+        )
+    }
+
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
         val width = metricsWidth()
@@ -453,13 +484,15 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
             scheduleDebouncedFlush()
         }
         refreshToolbarLabels()
+        layoutViewportAspect()
     }
 
     private fun gracefulDisconnect() {
+        if (disconnectHandled) return
+        disconnectHandled = true
         handler.removeCallbacks(pendingFlush)
         handler.removeCallbacks(autoHideTick)
-        RustmoteBridge.sendVirtualDisplayStop()
-        RustmoteBridge.disconnect()
+        RustmoteBridge.disconnectGracefully()
     }
 
     override fun onDestroy() {
@@ -531,10 +564,6 @@ class ExtendedDisplayActivity : Activity(), RustmoteBridge.Listener {
                     twoFinger = true
                     twoLastAvgX = (event.getX(0) + event.getX(1)) / 2f
                     twoLastAvgY = (event.getY(0) + event.getY(1)) / 2f
-                    twoStartDistance = hypot(
-                        event.getX(0) - event.getX(1),
-                        event.getY(0) - event.getY(1),
-                    )
                 }
             }
             MotionEvent.ACTION_MOVE -> {

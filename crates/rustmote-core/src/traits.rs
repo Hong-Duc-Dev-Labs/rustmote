@@ -441,6 +441,8 @@ impl VirtualDisplaySpec {
     pub const MAX_WIDTH: u32 = 3840;
     pub const MIN_HEIGHT: u32 = 480;
     pub const MAX_HEIGHT: u32 = 2160;
+    pub const MAX_LONG_EDGE: u32 = 3840;
+    pub const MAX_SHORT_EDGE: u32 = 2160;
     pub const MIN_REFRESH_MHZ: u32 = 30_000;
     pub const MAX_REFRESH_MHZ: u32 = 240_000;
 
@@ -461,8 +463,15 @@ impl VirtualDisplaySpec {
     /// finite, reasonable DPI scale.
     #[must_use]
     pub fn clamped(mut self) -> Self {
-        self.width = even_in_range(self.width, Self::MIN_WIDTH, Self::MAX_WIDTH);
-        self.height = even_in_range(self.height, Self::MIN_HEIGHT, Self::MAX_HEIGHT);
+        // Bound the long edge and short edge independently so portrait 20:9
+        // requests (1080x2400) survive without being squashed to 16:9.
+        if self.width >= self.height {
+            self.width = even_in_range(self.width, Self::MIN_WIDTH, Self::MAX_LONG_EDGE);
+            self.height = even_in_range(self.height, Self::MIN_HEIGHT, Self::MAX_SHORT_EDGE);
+        } else {
+            self.width = even_in_range(self.width, Self::MIN_HEIGHT, Self::MAX_SHORT_EDGE);
+            self.height = even_in_range(self.height, Self::MIN_WIDTH, Self::MAX_LONG_EDGE);
+        }
         if self.refresh_mhz == 0 {
             self.refresh_mhz = 60_000;
         }
@@ -501,6 +510,19 @@ impl DriverStatus {
     }
 }
 
+/// Result of changing an existing virtual display's mode.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ModeUpdateResult {
+    /// New mode applied; the handle may carry a new `target_id` after re-attach.
+    Applied(VirtualMonitorHandle),
+    /// New mode failed, but the previous mode was restored; the monitor is
+    /// still attached with the (possibly updated) handle.
+    RolledBack {
+        handle: VirtualMonitorHandle,
+        error: String,
+    },
+}
+
 /// Opaque handle to one attached virtual display.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VirtualMonitorHandle {
@@ -520,7 +542,7 @@ pub trait VirtualDisplayBackend: Send + Sync {
         &self,
         handle: &VirtualMonitorHandle,
         spec: VirtualDisplaySpec,
-    ) -> Result<(), CoreError>;
+    ) -> Result<ModeUpdateResult, CoreError>;
 
     /// Driver watchdog keepalive; must be sent at least once per 3 s.
     fn ping(&self, handle: &VirtualMonitorHandle) -> Result<(), CoreError>;
@@ -780,9 +802,11 @@ mod tests {
         // 20:9 mobile and 19.5:9 mobile stay crisp and even.
         assert_eq!(clamp(2400, 1080, 60_000, 2.0), (2400, 1080, 60_000, 2.0));
         assert_eq!(clamp(2340, 1080, 90_000, 1.5), (2340, 1080, 90_000, 1.5));
-        // 16:10 tablet and portrait phone.
+        // 16:10 tablet and portrait phone: portrait keeps 20:9 without
+        // squashing height to 2160 (long edge <= 3840, short edge <= 2160).
         assert_eq!(clamp(2560, 1600, 120_000, 2.0), (2560, 1600, 120_000, 2.0));
-        assert_eq!(clamp(1080, 2400, 60_000, 2.0), (1080, 2160, 60_000, 2.0));
+        assert_eq!(clamp(1080, 2400, 60_000, 2.0), (1080, 2400, 60_000, 2.0));
+        assert_eq!(clamp(2400, 1080, 60_000, 2.0), (2400, 1080, 60_000, 2.0));
         // Odd pixels round down to even; tiny/big clamp to host bounds.
         assert_eq!(clamp(1919, 1079, 60_000, 1.0), (1918, 1078, 60_000, 1.0));
         assert_eq!(clamp(100, 100, 10, f32::NAN), (640, 480, 30_000, 1.0));

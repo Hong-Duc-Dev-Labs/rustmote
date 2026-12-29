@@ -287,6 +287,19 @@ pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeDisconnect(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeDisconnectGracefully(
+    _env: JNIEnv,
+    _class: JClass,
+) {
+    jni_try!((), {
+        if let Ok(bridge) = get_bridge() {
+            bridge.disconnect_gracefully();
+        }
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeRevokePeer(
     mut env: JNIEnv,
     _class: JClass,

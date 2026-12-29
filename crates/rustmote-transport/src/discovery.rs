@@ -48,12 +48,20 @@ pub fn detect_ipv4_via_route(probe: Ipv4Addr) -> Option<Ipv4Addr> {
 }
 
 /// Detect the local IPv4 address on any USB tethering / RNDIS subnet.
+fn select_rndis_ipv4(
+    probes: impl IntoIterator<Item = Ipv4Addr>,
+    mut detect: impl FnMut(Ipv4Addr) -> Option<Ipv4Addr>,
+) -> Option<Ipv4Addr> {
+    probes
+        .into_iter()
+        .filter_map(&mut detect)
+        .find(|ip| is_usb_rndis_ipv4(*ip))
+}
+
+/// Detect the local IPv4 address on any USB tethering / RNDIS subnet.
 #[must_use]
 pub fn detect_usb_rndis_ipv4() -> Option<Ipv4Addr> {
-    RNDIS_PROBE_TARGETS
-        .into_iter()
-        .find_map(detect_ipv4_via_route)
-        .filter(|ip| is_usb_rndis_ipv4(*ip))
+    select_rndis_ipv4(RNDIS_PROBE_TARGETS, detect_ipv4_via_route)
 }
 
 /// Build prioritized direct socket candidates for a bound endpoint port:
@@ -98,6 +106,31 @@ mod tests {
         let candidates = local_direct_candidates(4242, Some(Ipv4Addr::new(192, 168, 1, 50)));
         assert!(candidates.len() <= 2);
         assert!(candidates.iter().all(|addr| addr.port() == 4242));
+    }
+
+    #[test]
+    fn rndis_detection_never_short_circuits_on_default_route_wifi_address() {
+        // Simulates a laptop with Wi-Fi default route: probing the first
+        // RNDIS target returns the Wi-Fi IP via default route, while only a
+        // later probe (Windows ICS 192.168.137.1) resolves the real USB subnet.
+        let probes = RNDIS_PROBE_TARGETS;
+        let wifi = Ipv4Addr::new(192, 168, 1, 50);
+        let ics = Ipv4Addr::new(192, 168, 137, 2);
+        let detected = select_rndis_ipv4(probes, |target| {
+            if target == Ipv4Addr::new(192, 168, 42, 129) {
+                Some(wifi)
+            } else if target == Ipv4Addr::new(192, 168, 137, 2) {
+                Some(ics)
+            } else {
+                Some(wifi)
+            }
+        });
+        assert_eq!(detected, Some(ics));
+        assert_eq!(
+            select_rndis_ipv4(probes, |_| Some(wifi)),
+            None,
+            "a Wi-Fi address on every probe must never be reported as RNDIS"
+        );
     }
 }
 

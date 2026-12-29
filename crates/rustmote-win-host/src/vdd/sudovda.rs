@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rustmote_core::{
-    CoreError, DisplayOrientation, DriverStatus, VirtualDisplayBackend, VirtualDisplaySpec,
+    CoreError, DriverStatus, ModeUpdateResult, VirtualDisplayBackend, VirtualDisplaySpec,
     VirtualMonitorHandle,
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
@@ -368,7 +368,7 @@ impl VirtualDisplayBackend for SudoVdaBackend {
         &self,
         handle: &VirtualMonitorHandle,
         spec: VirtualDisplaySpec,
-    ) -> Result<(), CoreError> {
+    ) -> Result<ModeUpdateResult, CoreError> {
         let spec = spec.clamped();
         let guid = guid_from_bytes(handle.monitor_guid);
         let device = SudoVdaDevice::open()?;
@@ -376,14 +376,28 @@ impl VirtualDisplayBackend for SudoVdaBackend {
         match device.ioctl(IOCTL_REMOVE_VIRTUAL_DISPLAY, Some(&remove.to_bytes()), 0) {
             Ok(_) => {}
             Err(err) if is_not_found(&err) => {}
-            Err(err) => return Err(err),
+            Err(err) => {
+                // The previous mode is still active; report failure without losing the handle.
+                return Ok(ModeUpdateResult::RolledBack {
+                    handle: handle.clone(),
+                    error: err.to_string(),
+                });
+            }
         }
         match self.attach_with_guid(&spec, guid) {
-            Ok(_) => Ok(()),
+            Ok(new_handle) => Ok(ModeUpdateResult::Applied(new_handle)),
             Err(err) => {
-                // Best effort: restore the previous mode so the monitor does not stay gone.
-                let _ = self.attach_with_guid(&handle.spec, guid);
-                Err(err)
+                // Restore the previous mode and report the re-attached handle
+                // (SudoVDA may hand out a new target_id on rollback).
+                match self.attach_with_guid(&handle.spec, guid) {
+                    Ok(restored) => Ok(ModeUpdateResult::RolledBack {
+                        handle: restored,
+                        error: err.to_string(),
+                    }),
+                    Err(rollback_err) => Err(CoreError::Backend(format!(
+                        "update failed: {err}; rollback failed: {rollback_err}"
+                    ))),
+                }
             }
         }
     }
@@ -412,6 +426,7 @@ impl VirtualDisplayBackend for SudoVdaBackend {
     }
 
     fn sweep_stale(&self) -> Result<usize, CoreError> {
+        let _guard = self.registry_lock.lock().unwrap_or_else(|e| e.into_inner());
         let path = self.registry_path();
         let guids = read_registry(&path);
         if guids.is_empty() {
@@ -421,6 +436,7 @@ impl VirtualDisplayBackend for SudoVdaBackend {
             Ok(device) => device,
             Err(err) => {
                 if driver_files_present() {
+                    // Preserve the journal so the next sweep can retry.
                     return Err(err);
                 }
                 // Driver not installed: no monitor can be alive, drop the journal.
@@ -428,25 +444,53 @@ impl VirtualDisplayBackend for SudoVdaBackend {
                 return Ok(0);
             }
         };
-        let mut removed = 0usize;
-        for guid in &guids {
+        let (removed, _retained) = sweep_registry_guids(&path, &guids, |guid| {
             let remove = VirtualDisplayRemoveParams {
-                monitor_guid: guid_from_bytes(*guid),
+                monitor_guid: guid_from_bytes(guid),
             };
-            match device.ioctl(IOCTL_REMOVE_VIRTUAL_DISPLAY, Some(&remove.to_bytes()), 0) {
-                Ok(_) => removed += 1,
-                Err(err) if is_not_found(&err) => {}
-                Err(err) => tracing::warn!(error = %err, "SudoVDA stale display sweep failed"),
-            }
-        }
-        let _ = write_registry(&path, &[]);
+            device
+                .ioctl(IOCTL_REMOVE_VIRTUAL_DISPLAY, Some(&remove.to_bytes()), 0)
+                .map(|_| ())
+        });
         Ok(removed)
     }
 }
 
+fn sweep_registry_guids(
+    path: &Path,
+    guids: &[[u8; 16]],
+    mut remove: impl FnMut([u8; 16]) -> Result<(), CoreError>,
+) -> (usize, Vec<[u8; 16]>) {
+    let mut removed = 0usize;
+    let mut retained = Vec::new();
+    for guid in guids {
+        match remove(*guid) {
+            Ok(()) => removed += 1,
+            Err(err) if is_not_found(&err) => {}
+            Err(err) => {
+                tracing::warn!(error = %err, "SudoVDA stale display sweep failed");
+                retained.push(*guid);
+            }
+        }
+    }
+    let _ = write_registry(path, &retained);
+    (removed, retained)
+}
+
+/// Windows maps SudoVDA's `STATUS_NOT_FOUND` (`0xC0000225`) to
+/// `ERROR_NOT_FOUND` (1168, HRESULT `0x80070490`).
+#[must_use]
+pub const fn hresult_is_not_found(hresult: u32) -> bool {
+    matches!(hresult, 0x8007_0490 | 0x8007_0002 | 0xC000_0225)
+}
+
 fn is_not_found(err: &CoreError) -> bool {
     let text = err.to_string().to_ascii_lowercase();
-    text.contains("not found") || text.contains("c0000225") || text.contains("0x80070002")
+    text.contains("0x80070490")
+        || text.contains("0x80070002")
+        || text.contains("0xc0000225")
+        || text.contains("c0000225")
+        || text.contains("not found")
 }
 
 fn driver_files_present() -> bool {
@@ -553,7 +597,10 @@ impl SudoVdaDevice {
                 None,
             )
         }
-        .map_err(|e| CoreError::Backend(format!("SudoVDA ioctl {code:#010x}: {e}")))?;
+        .map_err(|e| {
+            let hr = e.code().0 as u32;
+            CoreError::Backend(format!("SudoVDA ioctl {code:#010x}: 0x{hr:08X} {e}"))
+        })?;
         output.truncate(returned as usize);
         Ok(output)
     }
@@ -619,7 +666,9 @@ fn device_interface_path() -> Result<Vec<u16>, CoreError> {
     let end = buffer
         .iter()
         .position(|&unit| unit == 0)
-        .unwrap_or(buffer.len());
+        .ok_or_else(|| {
+            CoreError::Backend("SudoVDA device interface path not NUL-terminated".into())
+        })?;
     if end == 0 {
         return Err(CoreError::Backend(
             "SudoVDA device interface path empty".into(),
@@ -627,13 +676,6 @@ fn device_interface_path() -> Result<Vec<u16>, CoreError> {
     }
     buffer.truncate(end + 1);
     Ok(buffer)
-}
-
-/// Keep the orientation helper referenced so backends mapping wire orientation
-/// share one definition.
-#[must_use]
-pub const fn orientation_is_portrait(orientation: DisplayOrientation) -> bool {
-    orientation.is_portrait()
 }
 
 #[cfg(test)]
@@ -690,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn add_out_and_watchdog_frames_decode_big_endian_layout() {
+    fn add_out_and_watchdog_frames_decode_little_endian_layout() {
         let mut bytes = [0u8; 12];
         bytes[0..4].copy_from_slice(&0xABCD_1234u32.to_le_bytes());
         bytes[4..8].copy_from_slice(&(-2i32).to_le_bytes());
@@ -733,5 +775,75 @@ mod tests {
         assert_eq!(parsed, vec![a, b]);
         // Malformed lines are ignored, not fatal at startup.
         assert_eq!(parse_registry("zz\nshort\n"), Vec::<[u8; 16]>::new());
+    }
+
+    #[test]
+    fn not_found_detection_matches_hrresult_independent_of_windows_locale() {
+        assert!(hresult_is_not_found(0x8007_0490));
+        assert!(hresult_is_not_found(0x8007_0002));
+        assert!(hresult_is_not_found(0xC000_0225));
+        assert!(!hresult_is_not_found(0x8007_0005)); // access denied
+        // Localized message (e.g. Vietnamese "Không tìm thấy") still matches
+        // through the preserved HRESULT code from DeviceIoControl.
+        let localized = CoreError::Backend(
+            "SudoVDA ioctl 0x00222004: 0x80070490 Không tìm thấy tệp.".into(),
+        );
+        assert!(is_not_found(&localized));
+        assert!(!is_not_found(&CoreError::Backend(
+            "SudoVDA ioctl 0x00222004: 0x80070005 Access denied.".into()
+        )));
+    }
+
+    #[test]
+    fn sweep_preserves_journal_entries_whose_removal_failed_transiently() {
+        let dir = std::env::temp_dir().join(format!("rustmote-vdd-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join(ACTIVE_DISPLAYS_FILE);
+        let a = [0x11; 16];
+        let b = [0x22; 16];
+        let c = [0x33; 16];
+        let guids = [a, b, c];
+        let (removed, retained) = sweep_registry_guids(&path, &guids, |guid| {
+            if guid == a {
+                Ok(())
+            } else if guid == b {
+                Err(CoreError::Backend(
+                    "SudoVDA ioctl 0x00222004: 0x80070490 not found".into(),
+                ))
+            } else {
+                Err(CoreError::Backend(
+                    "SudoVDA ioctl 0x00222004: 0x8007000E out of memory".into(),
+                ))
+            }
+        });
+        assert_eq!(removed, 1);
+        assert_eq!(retained, vec![c]);
+        assert_eq!(read_registry(&path), vec![c], "failed GUID preserved on disk");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sweep_stale_acquires_registry_lock_before_touching_journal() {
+        let dir = std::env::temp_dir().join(format!("rustmote-vdd-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let backend = std::sync::Arc::new(SudoVdaBackend::new(dir.clone()));
+        let guard = backend.registry_lock.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = backend.clone();
+        let handle = std::thread::spawn(move || {
+            let result = worker.sweep_stale();
+            let _ = tx.send(result);
+        });
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(80)).is_err(),
+            "sweep_stale must wait for the registry lock"
+        );
+        drop(guard);
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("sweep completes once lock is released");
+        assert!(result.is_ok());
+        handle.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

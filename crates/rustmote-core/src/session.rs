@@ -486,6 +486,14 @@ impl VirtualDisplayGovernor {
         }
     }
 
+    /// Clear every active display slot (emergency removal / host stop) while
+    /// keeping rate-limit timestamps so a reconnecting peer cannot flap modes.
+    pub fn clear_active(&mut self) {
+        self.active_host_wide = 0;
+        for slot in self.peers.values_mut() {
+            slot.active = 0;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

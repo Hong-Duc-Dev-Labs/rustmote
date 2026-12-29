@@ -46,6 +46,9 @@ pub struct MonitorBinding {
     pub hmonitor: isize,
     /// Packed `LUID` (`HighPart << 32 | LowPart`) of the owning DXGI adapter.
     pub adapter_luid: u64,
+    /// `DISPLAYCONFIG_PATH_TARGET_INFO.id` (distinguishes multiple virtual
+    /// monitors exposed by SudoVDA on one adapter LUID).
+    pub target_id: u32,
 }
 
 /// Pack a Win32 `LUID` into a stable `u64`.
@@ -186,6 +189,7 @@ struct DisplayConfigRow {
     refresh_mhz: u32,
     is_virtual: bool,
     adapter_luid: u64,
+    target_id: u32,
 }
 
 fn query_display_config_rows() -> Vec<DisplayConfigRow> {
@@ -263,6 +267,7 @@ fn query_display_config_rows() -> Vec<DisplayConfigRow> {
             ),
             is_virtual,
             adapter_luid: luid_to_u64(path.sourceInfo.adapterId),
+            target_id: path.targetInfo.id,
         });
     }
     rows
@@ -360,6 +365,7 @@ fn enumerate_monitors() -> Result<(Vec<MonitorInfo>, HashMap<MonitorId, MonitorB
             .unwrap_or_else(|| device_name.clone());
         let refresh_mhz = row.map_or(60_000, |r| r.refresh_mhz);
         let adapter_luid = row.map_or(0, |r| r.adapter_luid);
+        let target_id = row.map_or(0, |r| r.target_id);
         let is_virtual = row.is_some_and(|r| r.is_virtual)
             || adapter_descriptions
                 .get(&adapter_luid)
@@ -380,6 +386,7 @@ fn enumerate_monitors() -> Result<(Vec<MonitorInfo>, HashMap<MonitorId, MonitorB
                 device_name,
                 hmonitor: hmonitor.0 as isize,
                 adapter_luid,
+                target_id,
             },
         );
         monitors.push(monitor);

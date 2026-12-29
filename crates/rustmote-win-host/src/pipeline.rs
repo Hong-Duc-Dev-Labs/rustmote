@@ -1323,9 +1323,16 @@ fn build_video_path(
     // may lack an H.264 MFT; prefer the discrete GPU with the most VRAM first.
     if config.allow_cross_adapter {
         let adapters = list_adapters();
-        let ranked: Vec<(u64, bool, u64)> = adapters
+        let ranked: Vec<(u64, bool, u64, bool)> = adapters
             .iter()
-            .map(|a| (a.luid, a.is_software, a.desc.DedicatedVideoMemory as u64))
+            .map(|a| {
+                (
+                    a.luid,
+                    a.is_software,
+                    a.desc.DedicatedVideoMemory as u64,
+                    crate::monitors::is_virtual_adapter_description(&a.description),
+                )
+            })
             .collect();
         for target_luid in encoder_adapter_order(&ranked, luid) {
             let Some(adapter) = adapters.iter().find(|a| a.luid == target_luid) else {
@@ -2300,7 +2307,8 @@ mod tests {
             },
             device_name: format!(r"\\.\DISPLAY{}", monitor.0 + 1),
             hmonitor: 0,
-            adapter_luid: 0x1234,
+            adapter_luid: 0,
+            target_id: 0,
         }
     }
 

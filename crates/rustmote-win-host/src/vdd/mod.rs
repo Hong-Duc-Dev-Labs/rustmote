@@ -7,13 +7,14 @@ pub mod layout;
 pub mod sudovda;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use rustmote_core::{
-    DriverStatus, VirtualDisplayBackend, VirtualDisplaySpec, VirtualMonitorHandle,
+    CoreError, DriverStatus, ModeUpdateResult, VirtualDisplayBackend, VirtualDisplaySpec,
+    VirtualMonitorHandle,
 };
 
 use crate::error::HostError;
@@ -51,6 +52,14 @@ impl WatchdogClock {
         self.last_keepalive
     }
 
+    /// Wall-clock time until the next keepalive should be sent.
+    #[must_use]
+    pub fn time_until_due(&self, now: Instant) -> Duration {
+        self.last_keepalive
+            .checked_add(HEARTBEAT_INTERVAL)
+            .map_or(Duration::ZERO, |due| due.saturating_duration_since(now))
+    }
+
     #[must_use]
     pub fn is_due(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.last_keepalive) >= HEARTBEAT_INTERVAL
@@ -73,19 +82,17 @@ pub const fn should_drop_entry(failed_pings: u32) -> bool {
 struct Entry {
     handle: VirtualMonitorHandle,
     failed_pings: u32,
+    /// Connection that currently owns this display (stable connection id).
+    owner_connection: u64,
 }
 
-/// Snapshot of one active virtual display for UI/telemetry.
-#[derive(Debug, Clone)]
-pub struct ActiveVirtualDisplay {
-    pub peer: [u8; 32],
-    pub handle: VirtualMonitorHandle,
-}
+type ReleaseHook = Arc<dyn Fn(&[u8; 32]) + Send + Sync>;
 
 struct ManagerInner {
     backend: Arc<dyn VirtualDisplayBackend>,
     entries: Mutex<HashMap<[u8; 32], Entry>>,
     last_error: Mutex<Option<String>>,
+    release_hook: Mutex<Option<ReleaseHook>>,
 }
 
 impl ManagerInner {
@@ -93,43 +100,74 @@ impl ManagerInner {
         *self.last_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(message.into());
     }
 
-    fn heartbeat_tick(&self, _now: Instant) -> usize {
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let mut stale = Vec::new();
-        for (peer, entry) in guard.iter_mut() {
-            match self.backend.ping(&entry.handle) {
-                Ok(()) => entry.failed_pings = 0,
-                Err(err) => {
-                    entry.failed_pings = entry.failed_pings.saturating_add(1);
-                    self.set_error(format!("watchdog ping failed: {err}"));
-                    if should_drop_entry(entry.failed_pings) {
-                        stale.push(*peer);
-                    }
-                }
-            }
+    fn notify_released(&self, peer: &[u8; 32]) {
+        let hook = self
+            .release_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(peer);
         }
-        let mut dropped = 0usize;
-        for peer in stale {
-            if let Some(entry) = guard.remove(&peer) {
-                if let Err(err) = self.backend.detach_display(&entry.handle) {
-                    self.set_error(format!("stale display detach failed: {err}"));
+    }
+
+    fn heartbeat_tick(&self, _now: Instant) -> usize {
+        // SudoVDA's watchdog is driver-global: ping once per tick outside the
+        // entries lock so UI snapshot access is never blocked by DeviceIoControl.
+        let first_handle = {
+            let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            guard.values().next().map(|entry| entry.handle.clone())
+        };
+        let Some(handle) = first_handle else {
+            return 0;
+        };
+        let ping_result = self.backend.ping(&handle);
+        let stale: Vec<([u8; 32], Entry)> = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            match ping_result {
+                Ok(()) => {
+                    for entry in guard.values_mut() {
+                        entry.failed_pings = 0;
+                    }
+                    return 0;
                 }
-                dropped += 1;
+                Err(err) => {
+                    self.set_error(format!("watchdog ping failed: {err}"));
+                    let mut drop_peers = Vec::new();
+                    for (peer, entry) in guard.iter_mut() {
+                        entry.failed_pings = entry.failed_pings.saturating_add(1);
+                        if should_drop_entry(entry.failed_pings) {
+                            drop_peers.push(*peer);
+                        }
+                    }
+                    drop_peers
+                        .into_iter()
+                        .filter_map(|peer| guard.remove(&peer).map(|entry| (peer, entry)))
+                        .collect()
+                }
             }
+        };
+        let dropped = stale.len();
+        for (peer, entry) in stale {
+            if let Err(err) = self.backend.detach_display(&entry.handle) {
+                self.set_error(format!("stale display detach failed: {err}"));
+            }
+            self.notify_released(&peer);
         }
         dropped
     }
 
     fn detach_all(&self) -> usize {
-        let entries: Vec<Entry> = {
+        let entries: Vec<([u8; 32], Entry)> = {
             let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            guard.drain().map(|(_, entry)| entry).collect()
+            guard.drain().collect()
         };
         let mut detached = 0usize;
-        for entry in entries {
+        for (peer, entry) in entries {
             if let Err(err) = self.backend.detach_display(&entry.handle) {
                 self.set_error(format!("teardown detach failed: {err}"));
             }
+            self.notify_released(&peer);
             detached += 1;
         }
         detached
@@ -140,7 +178,7 @@ impl ManagerInner {
 /// enforced by `VirtualDisplayGovernor` in the session layer).
 pub struct VirtualDisplayManager {
     inner: Arc<ManagerInner>,
-    stop: Arc<AtomicBool>,
+    stop_tx: Mutex<Option<Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -153,34 +191,34 @@ impl VirtualDisplayManager {
             backend: backend.clone(),
             entries: Mutex::new(HashMap::new()),
             last_error: Mutex::new(None),
+            release_hook: Mutex::new(None),
         });
         if backend.is_installed().is_ready()
             && let Err(err) = backend.sweep_stale()
         {
             inner.set_error(format!("startup orphan sweep failed: {err}"));
         }
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = stop.clone();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let weak: Weak<ManagerInner> = Arc::downgrade(&inner);
         let thread = thread::Builder::new()
             .name("rustmote-vdd-wd".into())
             .spawn(move || {
-                let mut remaining = HEARTBEAT_INTERVAL;
-                while !stop_thread.load(Ordering::Relaxed) {
-                    let slice = remaining.min(Duration::from_millis(20));
-                    thread::sleep(slice);
-                    remaining = remaining.saturating_sub(slice);
-                    if !remaining.is_zero() {
-                        continue;
+                let mut clock = WatchdogClock::new(Instant::now());
+                loop {
+                    let wait = clock.time_until_due(Instant::now());
+                    match stop_rx.recv_timeout(wait) {
+                        Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) => {}
                     }
-                    remaining = HEARTBEAT_INTERVAL;
-                    if stop_thread.load(Ordering::Relaxed) {
-                        break;
+                    let now = Instant::now();
+                    if !clock.is_due(now) {
+                        continue;
                     }
                     let Some(inner) = weak.upgrade() else {
                         break;
                     };
-                    inner.heartbeat_tick(Instant::now());
+                    inner.heartbeat_tick(now);
+                    clock.record(Instant::now());
                 }
             })
             .ok();
@@ -189,14 +227,9 @@ impl VirtualDisplayManager {
         }
         Self {
             inner,
-            stop,
+            stop_tx: Mutex::new(Some(stop_tx)),
             thread: Mutex::new(thread),
         }
-    }
-
-    #[must_use]
-    pub fn is_ready(&self) -> bool {
-        self.inner.backend.is_installed().is_ready()
     }
 
     #[must_use]
@@ -204,38 +237,80 @@ impl VirtualDisplayManager {
         self.inner.backend.is_installed()
     }
 
+    /// Register a callback invoked whenever a peer's display is removed for
+    /// any reason (disconnect, update failure, watchdog drop, emergency detach).
+    pub fn set_release_hook(&self, hook: impl Fn(&[u8; 32]) + Send + Sync + 'static) {
+        *self
+            .inner
+            .release_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+    }
+
     /// Attach a new virtual display for `peer` or update the existing one.
+    /// `owner_connection` identifies the accepted connection that owns it.
     pub fn attach_or_update(
         &self,
         peer: [u8; 32],
+        owner_connection: u64,
         spec: VirtualDisplaySpec,
     ) -> Result<VirtualMonitorHandle, HostError> {
         let spec = spec.clamped();
-        let mut guard = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get_mut(&peer) {
-            self.inner
-                .backend
-                .update_mode(&entry.handle, spec)
-                .map_err(|err| {
-                    self.inner.set_error(format!("mode update failed: {err}"));
-                    HostError::Core(err)
-                })?;
-            entry.handle.spec = spec;
-            entry.failed_pings = 0;
-            return Ok(entry.handle.clone());
+        enum UpdateAction {
+            Return(Result<VirtualMonitorHandle, HostError>),
+            RemovedRelease(CoreError),
         }
-        let handle = self.inner.backend.attach_display(spec).map_err(|err| {
-            self.inner.set_error(format!("attach failed: {err}"));
-            HostError::Core(err)
-        })?;
-        guard.insert(
-            peer,
-            Entry {
-                handle: handle.clone(),
-                failed_pings: 0,
-            },
-        );
-        Ok(handle)
+        let action = {
+            let mut guard = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&peer) {
+                match self.inner.backend.update_mode(&entry.handle, spec) {
+                    Ok(ModeUpdateResult::Applied(handle)) => {
+                        entry.handle = handle.clone();
+                        entry.failed_pings = 0;
+                        entry.owner_connection = owner_connection;
+                        UpdateAction::Return(Ok(handle))
+                    }
+                    Ok(ModeUpdateResult::RolledBack { handle, error }) => {
+                        entry.handle = handle;
+                        entry.failed_pings = 0;
+                        entry.owner_connection = owner_connection;
+                        self.inner.set_error(format!("mode update rolled back: {error}"));
+                        UpdateAction::Return(Err(HostError::Core(CoreError::Backend(error))))
+                    }
+                    Err(err) => {
+                        guard.remove(&peer);
+                        self.inner.set_error(format!("mode update failed: {err}"));
+                        UpdateAction::RemovedRelease(err)
+                    }
+                }
+            } else {
+                match self.inner.backend.attach_display(spec) {
+                    Ok(handle) => {
+                        guard.insert(
+                            peer,
+                            Entry {
+                                handle: handle.clone(),
+                                failed_pings: 0,
+                                owner_connection,
+                            },
+                        );
+                        UpdateAction::Return(Ok(handle))
+                    }
+                    Err(err) => {
+                        self.inner.set_error(format!("attach failed: {err}"));
+                        // Governor authorized this request before attach; release it.
+                        UpdateAction::RemovedRelease(err)
+                    }
+                }
+            }
+        };
+        match action {
+            UpdateAction::Return(result) => result,
+            UpdateAction::RemovedRelease(err) => {
+                self.inner.notify_released(&peer);
+                Err(HostError::Core(err))
+            }
+        }
     }
 
     /// Detach the virtual display owned by `peer`, if any.
@@ -248,10 +323,42 @@ impl VirtualDisplayManager {
             if let Err(err) = self.inner.backend.detach_display(&entry.handle) {
                 self.inner.set_error(format!("detach failed: {err}"));
             }
+            self.inner.notify_released(peer);
             true
         } else {
             false
         }
+    }
+
+    /// Detach `peer` only if `owner_connection` still owns the display; a
+    /// reconnect that replaced the previous connection cannot be torn down by
+    /// the older connection's teardown.
+    pub fn detach_if_owner(&self, peer: &[u8; 32], owner_connection: u64) -> bool {
+        let entry = {
+            let mut guard = self.inner.entries.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.get(peer) {
+                Some(entry) if entry.owner_connection == owner_connection => guard.remove(peer),
+                _ => None,
+            }
+        };
+        if let Some(entry) = entry {
+            if let Err(err) = self.inner.backend.detach_display(&entry.handle) {
+                self.inner.set_error(format!("detach failed: {err}"));
+            }
+            self.inner.notify_released(peer);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[must_use]
+    pub fn has_peer(&self, peer: &[u8; 32]) -> bool {
+        self.inner
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(peer)
     }
 
     /// Detach every active virtual display (emergency button / host stop).
@@ -259,26 +366,9 @@ impl VirtualDisplayManager {
         self.inner.detach_all()
     }
 
-    /// Remove stale monitors recorded in the backend journal even if no
-    /// manager is currently hosting.
+    /// Remove stale monitors recorded in the backend journal.
     pub fn sweep_stale(&self) -> Result<usize, HostError> {
-        self.inner
-            .inner_sweep()
-            .map_err(HostError::Core)
-    }
-
-    #[must_use]
-    pub fn active_displays(&self) -> Vec<ActiveVirtualDisplay> {
-        self.inner
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .map(|(peer, entry)| ActiveVirtualDisplay {
-                peer: *peer,
-                handle: entry.handle.clone(),
-            })
-            .collect()
+        self.inner.backend.sweep_stale().map_err(HostError::Core)
     }
 
     #[must_use]
@@ -290,15 +380,6 @@ impl VirtualDisplayManager {
             .len()
     }
 
-    #[must_use]
-    pub fn last_error(&self) -> Option<String> {
-        self.inner
-            .last_error
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
     /// Deterministic heartbeat step used by tests (and the watchdog thread).
     pub fn heartbeat_tick(&self, now: Instant) -> usize {
         self.inner.heartbeat_tick(now)
@@ -306,17 +387,18 @@ impl VirtualDisplayManager {
 
     /// Stop the heartbeat thread first, then detach every entry.
     pub fn shutdown(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+        if let Some(tx) = self
+            .stop_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = tx.send(());
+        }
         if let Some(handle) = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = handle.join();
         }
         self.inner.detach_all();
-    }
-}
-
-impl ManagerInner {
-    fn inner_sweep(&self) -> Result<usize, rustmote_core::CoreError> {
-        self.backend.sweep_stale()
     }
 }
 
@@ -350,8 +432,12 @@ mod tests {
         ping: usize,
         detach: usize,
         sweep: usize,
+        next_target: u32,
         fail_ping: bool,
+        fail_attach: bool,
         fail_update: bool,
+        fail_update_restored: bool,
+        fail_update_gone: bool,
     }
 
     #[derive(Default)]
@@ -376,11 +462,17 @@ mod tests {
             &self,
             spec: VirtualDisplaySpec,
         ) -> Result<VirtualMonitorHandle, CoreError> {
-            self.state.lock().unwrap().attach += 1;
+            let mut state = self.state.lock().unwrap();
+            if state.fail_attach {
+                return Err(CoreError::Backend("attach failed".into()));
+            }
+            state.attach += 1;
+            state.next_target += 1;
+            let target_id = state.next_target;
             Ok(VirtualMonitorHandle {
                 monitor_guid: [spec.display_key as u8; 16],
                 adapter_luid: 0x1234,
-                target_id: 1,
+                target_id,
                 spec,
             })
         }
@@ -389,14 +481,27 @@ mod tests {
             &self,
             handle: &VirtualMonitorHandle,
             spec: VirtualDisplaySpec,
-        ) -> Result<(), CoreError> {
+        ) -> Result<ModeUpdateResult, CoreError> {
             let mut state = self.state.lock().unwrap();
+            state.update += 1;
+            if state.fail_update_gone {
+                return Err(CoreError::Backend("update failed".into()));
+            }
+            if state.fail_update_restored {
+                let mut restored = handle.clone();
+                restored.target_id += 10;
+                return Ok(ModeUpdateResult::RolledBack {
+                    handle: restored,
+                    error: "update failed".into(),
+                });
+            }
             if state.fail_update {
                 return Err(CoreError::Backend("update failed".into()));
             }
-            state.update += 1;
-            let _ = (handle, spec);
-            Ok(())
+            let mut updated = handle.clone();
+            updated.spec = spec;
+            updated.target_id += 1;
+            Ok(ModeUpdateResult::Applied(updated))
         }
 
         fn ping(&self, _handle: &VirtualMonitorHandle) -> Result<(), CoreError> {
@@ -440,6 +545,37 @@ mod tests {
         assert!(!should_drop_entry(2));
     }
 
+    fn active_handle(
+        manager: &VirtualDisplayManager,
+        peer: &[u8; 32],
+    ) -> Option<VirtualMonitorHandle> {
+        manager
+            .inner
+            .entries
+            .lock()
+            .unwrap()
+            .get(peer)
+            .map(|entry| entry.handle.clone())
+    }
+
+    #[test]
+    fn heartbeat_scheduler_tracks_wall_clock_instant_instead_of_sleep_slices() {
+        let t0 = Instant::now();
+        let mut clock = WatchdogClock::new(t0);
+        assert_eq!(
+            clock.time_until_due(t0 + Duration::from_millis(500)),
+            Duration::from_millis(500)
+        );
+        // Drifted wake-up (e.g. Windows 15.6 ms tick after many 20 ms sleeps)
+        // is already due instead of accumulating requested slice durations.
+        assert_eq!(clock.time_until_due(t0 + Duration::from_millis(1500)), Duration::ZERO);
+        clock.record(t0 + Duration::from_millis(1500));
+        assert_eq!(
+            clock.time_until_due(t0 + Duration::from_millis(1600)),
+            Duration::from_millis(900)
+        );
+    }
+
     #[test]
     fn manager_attaches_updates_detaches_and_drops_without_leaks() {
         let backend = Arc::new(FakeBackend {
@@ -449,16 +585,20 @@ mod tests {
         let manager = VirtualDisplayManager::new(backend.clone());
         assert_eq!(backend.state.lock().unwrap().sweep, 1, "startup orphan sweep ran");
         let peer = [7u8; 32];
-        let first = manager.attach_or_update(peer, spec(42)).unwrap();
+        let first = manager.attach_or_update(peer, 1, spec(42)).unwrap();
         assert_eq!(first.spec.width, 2400);
+        assert_eq!(first.target_id, 1);
         assert_eq!(manager.active_count(), 1);
 
         // Odd 19.5:9 portrait request is clamped before it reaches the backend.
         let mut portrait = VirtualDisplaySpec::new(1081, 2401, 90_000, 1.5);
         portrait.orientation = rustmote_core::DisplayOrientation::Portrait;
-        manager.attach_or_update(peer, portrait).unwrap();
+        let updated = manager.attach_or_update(peer, 1, portrait).unwrap();
         assert_eq!(backend.state.lock().unwrap().update, 1);
-        assert_eq!(manager.active_displays()[0].handle.spec.height, 2160);
+        assert_eq!(updated.spec.width, 1080);
+        assert_eq!(updated.spec.height, 2400);
+        assert_eq!(updated.target_id, 2, "re-attach target_id propagated back");
+        assert_eq!(active_handle(&manager, &peer).unwrap().target_id, 2);
         assert_eq!(backend.state.lock().unwrap().attach, 1);
 
         assert!(manager.detach(&peer));
@@ -466,7 +606,7 @@ mod tests {
         assert_eq!(backend.state.lock().unwrap().detach, 1);
         assert_eq!(manager.active_count(), 0);
 
-        manager.attach_or_update([8u8; 32], spec(43)).unwrap();
+        manager.attach_or_update([8u8; 32], 1, spec(43)).unwrap();
         drop(manager);
         assert_eq!(
             backend.state.lock().unwrap().detach,
@@ -484,27 +624,37 @@ mod tests {
         let manager = VirtualDisplayManager::new(backend.clone());
         let healthy = [1u8; 32];
         let failing = [2u8; 32];
-        manager.attach_or_update(healthy, spec(1)).unwrap();
-        manager.attach_or_update(failing, spec(2)).unwrap();
+        manager.attach_or_update(healthy, 1, spec(1)).unwrap();
+        manager.attach_or_update(failing, 2, spec(2)).unwrap();
         let now = Instant::now();
-        // Healthy ping succeeds; failure injection applies to all entries, so
+        // Healthy ping succeeds; failure injection applies globally, so
         // first verify 2 failures do not drop anything.
         backend.state.lock().unwrap().fail_ping = true;
         assert_eq!(manager.heartbeat_tick(now), 0);
         assert_eq!(manager.heartbeat_tick(now), 0);
         assert_eq!(manager.active_count(), 2);
+        assert_eq!(
+            backend.state.lock().unwrap().ping,
+            2,
+            "one driver-global ping per tick, not one per display"
+        );
         // Recovery resets the failure counter.
         backend.state.lock().unwrap().fail_ping = false;
         assert_eq!(manager.heartbeat_tick(now), 0);
         backend.state.lock().unwrap().fail_ping = true;
         assert_eq!(manager.heartbeat_tick(now), 0);
         assert_eq!(manager.heartbeat_tick(now), 0);
+        assert_eq!(
+            backend.state.lock().unwrap().ping,
+            5,
+            "5 ticks total with entries attached"
+        );
         // Third consecutive failure drops both stale entries and asks the
         // backend to detach them.
         assert_eq!(manager.heartbeat_tick(now), 2);
         assert_eq!(manager.active_count(), 0);
         assert!(backend.state.lock().unwrap().detach >= 2);
-        assert!(manager.last_error().is_some());
+        assert!(manager.inner.last_error.lock().unwrap().is_some());
     }
 
     #[test]
@@ -526,7 +676,7 @@ mod tests {
         assert_eq!(manager.active_count(), 0);
 
         governor.authorize_request(peer_a, with_ext, t0).unwrap();
-        manager.attach_or_update(peer_a, spec(1)).unwrap();
+        manager.attach_or_update(peer_a, 1, spec(1)).unwrap();
         assert_eq!(backend.state.lock().unwrap().attach, 1);
 
         // Mode flapping within 500 ms is rejected before touching the driver.
@@ -543,14 +693,15 @@ mod tests {
         rotated.width = 1080;
         rotated.height = 2400;
         rotated.position_hint = Some(DisplayPositionHint { x: -1, y: 0 });
-        manager.attach_or_update(peer_a, rotated).unwrap();
+        let rotated_handle = manager.attach_or_update(peer_a, 1, rotated).unwrap();
+        assert_eq!(rotated_handle.spec.height, 2400);
         assert_eq!(backend.state.lock().unwrap().update, 1);
 
         // Host-wide cap (2) blocks the third peer.
         assert!(governor
             .authorize_request(peer_b, with_ext, t0 + Duration::from_millis(600))
             .is_ok());
-        manager.attach_or_update(peer_b, spec(2)).unwrap();
+        manager.attach_or_update(peer_b, 2, spec(2)).unwrap();
         assert!(governor
             .authorize_request(peer_c, with_ext, t0 + Duration::from_millis(700))
             .is_err());
@@ -562,5 +713,95 @@ mod tests {
         assert!(governor
             .authorize_request(peer_c, with_ext, t0 + Duration::from_millis(800))
             .is_ok());
+    }
+
+    #[test]
+    fn governor_stays_in_sync_across_update_errors_watchdog_emergency_and_reconnect() {
+        let backend = Arc::new(FakeBackend {
+            installed: true,
+            ..Default::default()
+        });
+        let manager = VirtualDisplayManager::new(backend.clone());
+        let governor = Arc::new(Mutex::new(VirtualDisplayGovernor::new()));
+        {
+            let governor = governor.clone();
+            manager.set_release_hook(move |peer| {
+                governor
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .release_peer(peer);
+            });
+        }
+        let t0 = Instant::now();
+        let peer = [20u8; 32];
+        let govern = |peer, ms| {
+            governor
+                .lock()
+                .unwrap()
+                .authorize_request(
+                    peer,
+                    PeerPermissions::VIEW_SCREEN | PeerPermissions::EXTENDED_DISPLAY,
+                    t0 + Duration::from_millis(ms),
+                )
+                .unwrap();
+        };
+
+        // attach failure releases the slot the governor just authorized.
+        backend.state.lock().unwrap().fail_attach = true;
+        govern(peer, 0);
+        assert!(manager.attach_or_update(peer, 1, spec(1)).is_err());
+        assert_eq!(governor.lock().unwrap().active_host_wide(), 0);
+        backend.state.lock().unwrap().fail_attach = false;
+
+        govern(peer, 500);
+        manager.attach_or_update(peer, 1, spec(1)).unwrap();
+        assert_eq!(governor.lock().unwrap().active_host_wide(), 1);
+
+        // Rolled back update keeps display attached and governor active.
+        backend.state.lock().unwrap().fail_update_restored = true;
+        govern(peer, 1000);
+        assert!(manager.attach_or_update(peer, 1, spec(2)).is_err());
+        assert!(manager.has_peer(&peer));
+        assert_eq!(governor.lock().unwrap().active_host_wide(), 1);
+        assert_eq!(active_handle(&manager, &peer).unwrap().target_id, 11);
+        backend.state.lock().unwrap().fail_update_restored = false;
+
+        // Unrecoverable update removes entry and releases governor.
+        backend.state.lock().unwrap().fail_update_gone = true;
+        govern(peer, 1500);
+        assert!(manager.attach_or_update(peer, 1, spec(2)).is_err());
+        assert!(!manager.has_peer(&peer));
+        assert_eq!(governor.lock().unwrap().active_host_wide(), 0);
+        backend.state.lock().unwrap().fail_update_gone = false;
+
+        // Watchdog drop releases governor.
+        govern(peer, 2000);
+        manager.attach_or_update(peer, 1, spec(1)).unwrap();
+        backend.state.lock().unwrap().fail_ping = true;
+        let now = Instant::now();
+        for _ in 0..3 {
+            manager.heartbeat_tick(now);
+        }
+        assert_eq!(manager.active_count(), 0);
+        assert_eq!(governor.lock().unwrap().active_host_wide(), 0);
+        backend.state.lock().unwrap().fail_ping = false;
+
+        // Emergency detach_all releases governor.
+        govern(peer, 2500);
+        manager.attach_or_update(peer, 1, spec(1)).unwrap();
+        assert_eq!(governor.lock().unwrap().active_host_wide(), 1);
+        assert_eq!(manager.detach_all(), 1);
+        assert_eq!(governor.lock().unwrap().active_host_wide(), 0);
+
+        // Reconnect: old connection teardown cannot detach the new owner.
+        govern(peer, 3000);
+        manager.attach_or_update(peer, 7, spec(1)).unwrap();
+        govern(peer, 3500); // same peer update on new connection
+        manager.attach_or_update(peer, 8, spec(2)).unwrap();
+        assert!(!manager.detach_if_owner(&peer, 7));
+        assert!(manager.has_peer(&peer));
+        assert_eq!(governor.lock().unwrap().active_host_wide(), 1);
+        assert!(manager.detach_if_owner(&peer, 8));
+        assert_eq!(governor.lock().unwrap().active_host_wide(), 0);
     }
 }

@@ -29,6 +29,7 @@ object RustmoteNative {
     @JvmStatic external fun nativeStartPairingQr(qrJson: String, deviceName: String): Int
     @JvmStatic external fun nativeConnect(peerEndpointId: String, deviceName: String): Int
     @JvmStatic external fun nativeDisconnect()
+    @JvmStatic external fun nativeDisconnectGracefully()
 
     @JvmStatic external fun nativePollEvents(buffer: ByteBuffer, maxBytes: Int): Int
 

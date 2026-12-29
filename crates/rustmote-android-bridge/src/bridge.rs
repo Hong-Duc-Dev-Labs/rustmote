@@ -42,6 +42,7 @@ pub const ANDROID_HOST_MONITOR_ID: u8 = 1;
 pub const PAIR_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SESSION_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 pub const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(5);
+const HINTS_SECRET_NAME: &str = "rustmote-viewer-direct-hints";
 
 // ---------------------------------------------------------------------------
 // Event queue
@@ -164,8 +165,10 @@ pub struct Shared {
     /// keyed by session id and applied by the host session before the next IDR.
     pending_csd: Mutex<Option<(u64, EncodedFrame)>>,
     host_display: Mutex<Option<HostDisplay>>,
-    /// Direct socket hints learned from a QR pairing ticket (USB RNDIS first).
-    viewer_hints: Mutex<Option<(EndpointId, Vec<SocketAddr>)>>,
+    /// Direct socket hints learned from QR pairing or observed direct paths.
+    viewer_hints: Mutex<HashMap<EndpointId, Vec<SocketAddr>>>,
+    hint_store: Mutex<Option<Arc<dyn SecretStore>>>,
+    stop_ack: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
     pub approvals: Mutex<HashMap<u64, oneshot::Sender<Option<PeerPermissions>>>>,
     next_request_id: AtomicU64,
     next_session_id: AtomicU64,
@@ -182,7 +185,9 @@ impl Shared {
             outgoing: Mutex::new(None),
             pending_csd: Mutex::new(None),
             host_display: Mutex::new(None),
-            viewer_hints: Mutex::new(None),
+            viewer_hints: Mutex::new(HashMap::new()),
+            hint_store: Mutex::new(None),
+            stop_ack: Mutex::new(None),
             approvals: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(0),
             next_session_id: AtomicU64::new(0),
@@ -195,19 +200,99 @@ impl Shared {
         self.events.push(&event);
     }
 
+    /// Attach the Keystore/SharedPreferences store used to persist direct
+    /// socket hints across Android process restarts.
+    pub fn attach_hint_store(self: &Arc<Self>, store: Arc<dyn SecretStore>) {
+        let loaded = store
+            .load(HINTS_SECRET_NAME)
+            .ok()
+            .flatten()
+            .map(|bytes| parse_hints(&String::from_utf8_lossy(&bytes)))
+            .unwrap_or_default();
+        {
+            let mut guard = self.viewer_hints.lock().unwrap_or_else(|p| p.into_inner());
+            for (peer, addrs) in loaded {
+                guard.entry(peer).or_default().extend(addrs);
+            }
+        }
+        *self.hint_store.lock().unwrap_or_else(|p| p.into_inner()) = Some(store);
+    }
+
+    /// Replace hints for `peer` (merged with existing, RNDIS-prioritized,
+    /// deduplicated and persisted).
     pub fn set_viewer_hints(&self, peer: EndpointId, addrs: Vec<SocketAddr>) {
-        let mut guard = self.viewer_hints.lock().unwrap_or_else(|p| p.into_inner());
-        *guard = (!addrs.is_empty()).then_some((peer, addrs));
+        let mut merged = {
+            let guard = self.viewer_hints.lock().unwrap_or_else(|p| p.into_inner());
+            guard.get(&peer).cloned().unwrap_or_default()
+        };
+        for addr in addrs {
+            if !merged.contains(&addr) {
+                merged.push(addr);
+            }
+        }
+        rustmote_transport::discovery::prioritize_direct_addrs(&mut merged);
+        merged.dedup();
+        if merged.is_empty() {
+            return;
+        }
+        let snapshot = {
+            let mut guard = self.viewer_hints.lock().unwrap_or_else(|p| p.into_inner());
+            guard.insert(peer, merged);
+            guard.clone()
+        };
+        let store = self
+            .hint_store
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(store) = store {
+            let _ = store.store(HINTS_SECRET_NAME, format_hints(&snapshot).as_bytes());
+        }
+    }
+
+    /// Add any currently reachable USB RNDIS direct candidates (e.g. USB
+    /// tethering plugged in after pairing) using the known host port.
+    pub fn refresh_rndis_hints(&self, peer: &EndpointId) {
+        let existing = self.viewer_hints(peer);
+        let local = rustmote_transport::discovery::detect_usb_rndis_ipv4();
+        let refreshed = refresh_rndis_candidates(&existing, local);
+        if refreshed != existing {
+            self.set_viewer_hints(*peer, refreshed);
+        }
     }
 
     pub fn viewer_hints(&self, peer: &EndpointId) -> Vec<SocketAddr> {
         self.viewer_hints
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .filter(|(id, _)| id == peer)
-            .map(|(_, addrs)| addrs.clone())
+            .get(peer)
+            .cloned()
             .unwrap_or_default()
+    }
+
+    /// Gracefully send `VirtualDisplayStop`, waiting for the session loop to
+    /// flush it to the QUIC stream (bounded by `timeout`).
+    pub fn send_virtual_display_stop_flushed(&self, timeout: Duration) -> bool {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        *self.stop_ack.lock().unwrap_or_else(|p| p.into_inner()) = Some(ack_tx);
+        if !self.send_control(ControlMsg::VirtualDisplayStop) {
+            self.stop_ack.lock().unwrap_or_else(|p| p.into_inner()).take();
+            return false;
+        }
+        let flushed = ack_rx.recv_timeout(timeout).is_ok();
+        self.stop_ack.lock().unwrap_or_else(|p| p.into_inner()).take();
+        flushed
+    }
+
+    pub fn ack_virtual_display_stop(&self) {
+        if let Some(ack) = self
+            .stop_ack
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = ack.send(());
+        }
     }
 
     pub fn send_control(&self, msg: ControlMsg) -> bool {
@@ -499,9 +584,10 @@ impl AppBridge {
             .map_err(|e| format!("tokio runtime: {e}"))?;
         let secret = load_or_create_device_secret(store.as_ref())
             .map_err(|e| format!("load device key: {e}"))?;
-        let acl = AclStore::with_secret_store(store, ACL_SECRET_NAME)
+        let acl = AclStore::with_secret_store(store.clone(), ACL_SECRET_NAME)
             .map_err(|e| format!("load ACL: {e}"))?;
         let shared = Arc::new(Shared::new(Arc::new(RwLock::new(acl))));
+        shared.attach_hint_store(store);
         Ok(Self {
             runtime,
             shared,
@@ -755,6 +841,17 @@ impl AppBridge {
                 )
                 .await
                 .map_err(|e| format!("pairing failed: {e}"))?;
+                let observed: Vec<SocketAddr> = conn
+                    .paths()
+                    .iter()
+                    .filter_map(|path| match path.remote_addr() {
+                        TransportAddr::Ip(addr) if addr.is_ipv4() => Some(*addr),
+                        _ => None,
+                    })
+                    .collect();
+                if !observed.is_empty() {
+                    shared.set_viewer_hints(host_id, observed);
+                }
                 Ok::<_, String>((outcome, host_id))
             }
             .await;
@@ -829,6 +926,9 @@ impl AppBridge {
             .trim()
             .parse()
             .map_err(|_| "invalid peer endpoint id".to_string())?;
+        // USB tethering may have been plugged in after pairing; enrich hints
+        // with RNDIS-subnet candidates using the known host port.
+        self.shared.refresh_rndis_hints(&peer_id);
         let paired = {
             let acl = self.shared.acl.read().unwrap_or_else(|p| p.into_inner());
             acl.contains(&peer_id)
@@ -874,6 +974,15 @@ impl AppBridge {
             state: STATE_DISCONNECTED,
             detail: "disconnect".to_string(),
         });
+    }
+
+    /// Graceful ExtendStop path: flush `VirtualDisplayStop` on the QUIC stream
+    /// (bounded 200 ms) before aborting the session task.
+    pub fn disconnect_gracefully(&self) {
+        let _ = self
+            .shared
+            .send_virtual_display_stop_flushed(Duration::from_millis(200));
+        self.disconnect();
     }
 
     /// Revoke a paired peer from the persisted ACL and drop any active session.
@@ -1099,6 +1208,64 @@ fn lan_addrs(endpoint: &RustmoteEndpoint) -> Vec<SocketAddr> {
     out
 }
 
+fn format_hints(map: &HashMap<EndpointId, Vec<SocketAddr>>) -> String {
+    let mut peers: Vec<_> = map.iter().collect();
+    peers.sort_by_key(|(peer, _)| peer.to_string());
+    let mut out = String::new();
+    for (peer, addrs) in peers {
+        out.push_str(&peer.to_string());
+        for addr in addrs {
+            out.push(' ');
+            out.push_str(&addr.to_string());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn parse_hints(text: &str) -> HashMap<EndpointId, Vec<SocketAddr>> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(peer) = parts.next().and_then(|raw| raw.parse::<EndpointId>().ok()) else {
+            continue;
+        };
+        let addrs: Vec<SocketAddr> = parts.filter_map(|raw| raw.parse().ok()).collect();
+        if !addrs.is_empty() {
+            map.insert(peer, addrs);
+        }
+    }
+    map
+}
+
+fn refresh_rndis_candidates(
+    existing: &[SocketAddr],
+    local_rndis: Option<Ipv4Addr>,
+) -> Vec<SocketAddr> {
+    let Some(local) = local_rndis else {
+        return existing.to_vec();
+    };
+    let o = local.octets();
+    if !(o[0] == 192 && o[1] == 168 && matches!(o[2], 42 | 44 | 137)) {
+        return existing.to_vec();
+    }
+    let Some(port) = existing.iter().find_map(|addr| match addr {
+        SocketAddr::V4(v4) => Some(v4.port()),
+        _ => None,
+    }) else {
+        return existing.to_vec();
+    };
+    let mut out = existing.to_vec();
+    for host in [1u8, 2u8, 129u8] {
+        let candidate = SocketAddr::from(([192, 168, o[2], host], port));
+        if !out.contains(&candidate) {
+            out.push(candidate);
+        }
+    }
+    rustmote_transport::discovery::prioritize_direct_addrs(&mut out);
+    out
+}
+
 fn detect_local_ipv4() -> Option<Ipv4Addr> {
     let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
     socket.connect("8.8.8.8:80").ok()?;
@@ -1264,8 +1431,15 @@ async fn run_host_session(shared: Arc<Shared>, session: AcceptedSession) {
             biased;
             _ = close_rx.changed() => break,
             Some(msg) = control_rx.recv() => {
+                let is_stop = matches!(msg, ControlMsg::VirtualDisplayStop);
                 if tx.send_control(&msg).await.is_err() {
+                    if is_stop {
+                        shared.ack_virtual_display_stop();
+                    }
                     break;
+                }
+                if is_stop {
+                    shared.ack_virtual_display_stop();
                 }
             }
             ctrl = rx.recv_control() => {
@@ -1566,8 +1740,15 @@ async fn run_viewer_session(
             biased;
             _ = close_rx.changed() => break,
             Some(msg) = control_rx.recv() => {
+                let is_stop = matches!(msg, ControlMsg::VirtualDisplayStop);
                 if tx.send_control(&msg).await.is_err() {
+                    if is_stop {
+                        shared.ack_virtual_display_stop();
+                    }
                     break;
+                }
+                if is_stop {
+                    shared.ack_virtual_display_stop();
                 }
             }
             ctrl = rx.recv_control() => {
@@ -2257,5 +2438,126 @@ mod tests {
             rotation_deg: 0,
         });
         assert!(bad.validate().is_ok());
+    }
+
+    #[test]
+    fn graceful_stop_waits_for_stream_flush_and_times_out_when_stalled() {
+        let (shared, peer) = test_shared_with_peer(PeerPermissions::ALL);
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let (close_tx, _close_rx) = watch::channel(false);
+        shared.set_outgoing(Outgoing {
+            id: 77,
+            peer_id: Some(peer),
+            control_tx,
+            frame_tx: None,
+            close_tx,
+            conn: None,
+        });
+        let ack_shared = shared.clone();
+        let writer = std::thread::spawn(move || {
+            if let Some(ControlMsg::VirtualDisplayStop) = control_rx.blocking_recv() {
+                ack_shared.ack_virtual_display_stop();
+            }
+        });
+        let started = Instant::now();
+        assert!(shared.send_virtual_display_stop_flushed(Duration::from_millis(500)));
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "flush returns as soon as the session task confirms stream write"
+        );
+        writer.join().unwrap();
+
+        // No ack (stalled task): bounded timeout instead of hanging disconnect.
+        let (control_tx, _control_rx) = mpsc::unbounded_channel();
+        let (close_tx, _close_rx) = watch::channel(false);
+        shared.set_outgoing(Outgoing {
+            id: 78,
+            peer_id: Some(peer),
+            control_tx,
+            frame_tx: None,
+            close_tx,
+            conn: None,
+        });
+        let started = Instant::now();
+        assert!(!shared.send_virtual_display_stop_flushed(Duration::from_millis(30)));
+        assert!(started.elapsed() < Duration::from_millis(300));
+
+        shared.clear_outgoing(78);
+        assert!(!shared.send_virtual_display_stop_flushed(Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn disconnect_gracefully_flushes_virtual_display_stop_before_closing_session() {
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let bridge = AppBridge::new("SM-G977N".into(), store).unwrap();
+        let peer = SecretKey::generate().public();
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let (close_tx, close_rx) = watch::channel(false);
+        bridge.shared().set_outgoing(Outgoing {
+            id: 91,
+            peer_id: Some(peer),
+            control_tx,
+            frame_tx: None,
+            close_tx,
+            conn: None,
+        });
+        let shared = bridge.shared().clone();
+        let writer = std::thread::spawn(move || {
+            if let Some(ControlMsg::VirtualDisplayStop) = control_rx.blocking_recv() {
+                shared.ack_virtual_display_stop();
+            }
+        });
+        let started = Instant::now();
+        bridge.disconnect_gracefully();
+        assert!(
+            started.elapsed() < Duration::from_millis(400),
+            "bounded flush must not hang disconnect"
+        );
+        writer.join().unwrap();
+        assert!(*close_rx.borrow(), "close signal sent");
+        // Outgoing was cleared only after the stop flush completed.
+        assert!(bridge.shared().outgoing.lock().unwrap().is_none());
+        drop(drain_events(bridge.shared()));
+    }
+
+    #[test]
+    fn direct_hints_merge_prioritize_persist_and_refresh_rndis_subnet() {
+        let acl = AclStore::in_memory();
+        let store: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let shared = Arc::new(Shared::new(Arc::new(RwLock::new(acl))));
+        shared.attach_hint_store(store.clone());
+        let peer = SecretKey::generate().public();
+        let wifi: SocketAddr = "192.168.1.20:4433".parse().unwrap();
+        let rndis: SocketAddr = "192.168.137.2:4433".parse().unwrap();
+        shared.set_viewer_hints(peer, vec![wifi, rndis]);
+        shared.set_viewer_hints(peer, vec![rndis]);
+        let hints = shared.viewer_hints(&peer);
+        assert_eq!(hints, vec![rndis, wifi], "RNDIS first, merged without duplicates");
+
+        // Persisted across process restart.
+        let acl2 = AclStore::in_memory();
+        let reloaded = Arc::new(Shared::new(Arc::new(RwLock::new(acl2))));
+        reloaded.attach_hint_store(store);
+        assert_eq!(reloaded.viewer_hints(&peer), vec![rndis, wifi]);
+
+        // Tethering plugged in after pairing adds gateway candidates for the
+        // same known port when local IP is on an RNDIS subnet.
+        let refreshed = refresh_rndis_candidates(
+            &[SocketAddr::from(([192, 168, 1, 20], 4433))],
+            Some(Ipv4Addr::new(192, 168, 137, 5)),
+        );
+        assert_eq!(
+            refreshed[0],
+            SocketAddr::from(([192, 168, 137, 1], 4433)),
+            "RNDIS candidate prioritized ahead of Wi-Fi"
+        );
+        assert!(refreshed.contains(&SocketAddr::from(([192, 168, 1, 20], 4433))));
+        assert_eq!(
+            refresh_rndis_candidates(
+                &[SocketAddr::from(([192, 168, 1, 20], 4433))],
+                Some(Ipv4Addr::new(10, 0, 0, 5))
+            ),
+            vec![SocketAddr::from(([192, 168, 1, 20], 4433))]
+        );
     }
 }
