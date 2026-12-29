@@ -8,6 +8,7 @@ members = [
     "crates/rustmote-ui-nsh",
     "crates/rustmote-win-host",
     "crates/rustmote-android-bridge",
+    "tools/bench-latency",
 ]
 
 [workspace.package]

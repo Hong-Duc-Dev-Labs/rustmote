@@ -4258,6 +4258,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustmote-bench-latency"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "iroh",
+ "nsh-platform-windows",
+ "rustmote-core",
+ "rustmote-media",
+ "rustmote-proto",
+ "rustmote-transport",
+ "rustmote-ui-nsh",
+ "rustmote-win-host",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows",
+]
+
+[[package]]
 name = "rustmote-core"
 version = "0.1.0"
 

@@ -1,0 +1,148 @@
+{
+  "tool": "rustmote-bench 0.1.0",
+  "generated_at_unix_s": 1798511628,
+  "host": {
+    "os": "windows x86_64",
+    "gpu_adapters": [
+      "NVIDIA GeForce RTX 2050 (luid=0x10c7a, software=false)",
+      "Intel(R) UHD Graphics (luid=0x10884, software=false)",
+      "Microsoft Basic Render Driver (luid=0x10c1c, software=true)"
+    ],
+    "primary_monitor": "MonitorId(4) 'DELL S2421H' 1920x1080@(0,0) dpi=1 refresh_mhz=74973",
+    "sudovda_status": "NotInstalled",
+    "encoder": "NVIDIA H.264 Encoder MFT (hardware-mft)",
+    "decoder": "Microsoft H264 Video Decoder MFT (MF DXVA HW)"
+  },
+  "config": {
+    "seconds": 10,
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "bitrate_kbps": 8000,
+    "wan_rtt_ms": 40.0
+  },
+  "pipeline": {
+    "state": "Active",
+    "backend": "Dxgi",
+    "encoder_kind": "hardware-mft",
+    "encoder_name": "NVIDIA H.264 Encoder MFT",
+    "width": 1920,
+    "height": 1080,
+    "source_width": 1920,
+    "source_height": 1080,
+    "frames_captured": 1315,
+    "frames_encoded": 1315,
+    "idr_frames": 9,
+    "p_frames": 1306,
+    "frames_skipped_static": 349,
+    "cursor_datagrams": 401,
+    "capture_ms": {
+      "samples": 1315,
+      "p50_ms": 0.4884999990463257,
+      "p95_ms": 0.9752999544143677,
+      "p99_ms": 1.2551000118255615
+    },
+    "encode_ms": {
+      "samples": 1315,
+      "p50_ms": 3.5841000080108643,
+      "p95_ms": 4.389400005340576,
+      "p99_ms": 4.9228997230529785
+    },
+    "last_error": null
+  },
+  "window": {
+    "seconds": 10.0955456,
+    "frames_decoded": 1075,
+    "frames_rendered": 1075,
+    "present_timeouts": 0,
+    "decode_errors": 0,
+    "submit_errors": 0,
+    "empty_decode_calls": 0,
+    "flushes": 0,
+    "video_datagrams": 7701,
+    "cursor_pos_datagrams": 331,
+    "cursor_shape_datagrams": 0,
+    "fps": 106.48260555625642,
+    "reassembly_ms": {
+      "samples": 1075,
+      "mean_ms": 0.007623255813953474,
+      "p50_ms": 0.0058000000000000005,
+      "p95_ms": 0.015400000000000002,
+      "p99_ms": 0.0312,
+      "max_ms": 0.10919999999999999
+    },
+    "decode_ms": {
+      "samples": 1075,
+      "mean_ms": 3.348282976744189,
+      "p50_ms": 3.0619,
+      "p95_ms": 5.2674,
+      "p99_ms": 6.5451,
+      "max_ms": 21.038
+    },
+    "present_gpu_ms": {
+      "samples": 1075,
+      "mean_ms": 0.5565609302325581,
+      "p50_ms": 0.48,
+      "p95_ms": 0.996,
+      "p99_ms": 1.23,
+      "max_ms": 1.692
+    },
+    "quic_one_way_ms": {
+      "samples": 8032,
+      "mean_ms": 0.4840872260956186,
+      "p50_ms": 0.3689,
+      "p95_ms": 1.0813000000000001,
+      "p99_ms": 1.8998000000000002,
+      "max_ms": 2.3456
+    },
+    "quic_rtt_ms": {
+      "samples": 431,
+      "mean_ms": 0.3674937354988398,
+      "p50_ms": 0.3169,
+      "p95_ms": 0.733,
+      "p99_ms": 0.8984000000000001,
+      "max_ms": 1.1585
+    },
+    "quic_half_rtt_ms": {
+      "samples": 431,
+      "mean_ms": 0.1837468677494199,
+      "p50_ms": 0.15845,
+      "p95_ms": 0.3665,
+      "p99_ms": 0.44920000000000004,
+      "max_ms": 0.57925
+    }
+  },
+  "end_to_end": {
+    "internal_composite_p50_ms": 7.778750007057191,
+    "internal_composite_p95_ms": 12.009999959754944,
+    "modeled_wan_p95_ms": 32.00999995975494,
+    "modeled_wan_note": "Local loopback composite p95 + configured 20.0 ms one-way WAN delay; not a live WAN measurement",
+    "forced_idr_ms": 21.881500000000003,
+    "lazy_teardown_ms": 35.124900000000004,
+    "lan_target_p95_ms": 40.0,
+    "wan_target_p95_ms": 100.0
+  },
+  "checks": {
+    "hardware_encode": true,
+    "hardware_decode": true,
+    "zero_copy_nsh_gpu": true,
+    "frames_rendered": true,
+    "quic_loopback": true,
+    "cursor_separated": true,
+    "lan_p95_under_target": true,
+    "modeled_wan_p95_under_target": true,
+    "forced_idr_under_100ms": true,
+    "lazy_teardown_under_100ms": true,
+    "all_pass": true
+  },
+  "android_device": {
+    "adb_status": "no_device_connected",
+    "devices": [],
+    "note": "No ADB device in 'device' state; manual Android QA remains for the owner"
+  },
+  "notes": [
+    "Internal pipeline telemetry only: capture/encode come from the host pipeline; QUIC RTT is measured on a real local iroh loopback; decode/present are measured on the viewer path.",
+    "Composite latency sums per-stage percentiles (capture + encode + RTT/2 + reassembly + decode + GPU present) and excludes camera/display scanout; use a high-speed camera at the pattern window for glass-to-glass.",
+    "send_errors=0 present_timeouts=0 decode_errors=0 submit_errors=0 empty_decode_calls=0 flushes=0"
+  ]
+}
