@@ -28,11 +28,13 @@ function Assert-PlainCargo {
     if (-not [string]::IsNullOrEmpty($env:CARGO_TARGET_DIR)) {
         throw "CARGO_TARGET_DIR is set ('$env:CARGO_TARGET_DIR'). Rustmote builds MUST use plain cargo; clear it before running."
     }
+    if (-not [string]::IsNullOrEmpty($env:CARGO_BUILD_BUILD_DIR)) {
+        throw "CARGO_BUILD_BUILD_DIR is set ('$env:CARGO_BUILD_BUILD_DIR'). Rustmote builds MUST use plain cargo; clear it before running."
+    }
     $cargoConfig = Join-Path $repo '.cargo/config.toml'
-    if (Test-Path $cargoConfig) {
-        if (Select-String -Path $cargoConfig -Pattern 'target-dir' -Quiet) {
-            throw ".cargo/config.toml sets target-dir. Remove it; Rustmote builds MUST use plain cargo."
-        }
+    if ((Test-Path $cargoConfig) -and
+        (Select-String -Path $cargoConfig -Pattern '(?m)^\s*(?:build\.)?(?:target-dir|build-dir)\s*=' -Quiet)) {
+        throw ".cargo/config.toml sets target-dir or build-dir. Remove it; Rustmote builds MUST use plain cargo."
     }
 }
 
@@ -46,6 +48,15 @@ function Invoke-Step {
     if ($LASTEXITCODE -ne 0) {
         throw "$Label failed with exit code $LASTEXITCODE"
     }
+}
+
+function ConvertTo-NdkSortKey {
+    param([string]$Name)
+    $parts = @([regex]::Matches($Name, '\d+') | ForEach-Object { [long]$_.Value })
+    while ($parts.Count -lt 4) {
+        $parts += 0L
+    }
+    return (($parts[0..3] | ForEach-Object { '{0:D12}' -f $_ }) -join '.')
 }
 
 function Resolve-AndroidNdk {
@@ -66,7 +77,9 @@ function Resolve-AndroidNdk {
     if (-not (Test-Path $ndkRoot)) {
         throw "No Android NDK directory found under $ndkRoot"
     }
-    $ndk = Get-ChildItem -Path $ndkRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+    $ndk = Get-ChildItem -Path $ndkRoot -Directory |
+        Sort-Object @{ Expression = { ConvertTo-NdkSortKey -Name $_.Name } } -Descending |
+        Select-Object -First 1
     if (-not $ndk) {
         throw "No Android NDK installed under $ndkRoot"
     }
@@ -106,8 +119,10 @@ try {
 }
 
 if ($Hardware) {
+    # hw_smoke includes live desktop/GPU scenarios; serialize them so no two
+    # tests contend for the same DXGI/MFT resources on this desktop.
     Invoke-Step 'hw_smoke (ignored, release)' {
-        cargo test --release -p rustmote-win-host --test hw_smoke -- --ignored --nocapture
+        cargo test --release -p rustmote-win-host --test hw_smoke -- --ignored --test-threads=1 --nocapture
     }
     Invoke-Step 'hw_render_smoke (ignored, release)' {
         cargo test --release -p rustmote-ui-nsh --test hw_render_smoke -- --ignored --nocapture

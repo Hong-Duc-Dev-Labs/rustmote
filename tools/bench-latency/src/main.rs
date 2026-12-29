@@ -67,6 +67,28 @@ mod win {
     const PATTERN_W: i32 = 880;
     const PATTERN_H: i32 = 300;
 
+    /// Balanced `timeBeginPeriod(1)`/`timeEndPeriod(1)` guard for 1 ms timers.
+    struct HighResTimer;
+
+    impl HighResTimer {
+        fn new() -> Self {
+            // SAFETY: every begin has a matching end in `Drop`.
+            unsafe {
+                timeBeginPeriod(1);
+            }
+            Self
+        }
+    }
+
+    impl Drop for HighResTimer {
+        fn drop(&mut self) {
+            // SAFETY: matches `timeBeginPeriod(1)` in `HighResTimer::new`.
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ CLI
 
     #[derive(Debug, Clone)]
@@ -867,14 +889,9 @@ mod win {
 
     fn run_pattern_window(stop: Arc<AtomicBool>, x: i32, y: i32) {
         let _ = PATTERN_START.elapsed();
-        unsafe {
-            timeBeginPeriod(1);
-        }
+        let _timer = HighResTimer::new();
         let Some(instance) = (unsafe { GetModuleHandleW(None) }).ok() else {
             eprintln!("pattern window: GetModuleHandleW failed");
-            unsafe {
-                timeEndPeriod(1);
-            }
             return;
         };
         let class = WNDCLASSEXW {
@@ -905,9 +922,6 @@ mod win {
             Ok(hwnd) => hwnd,
             Err(err) => {
                 eprintln!("pattern window creation failed: {err}");
-                unsafe {
-                    timeEndPeriod(1);
-                }
                 return;
             }
         };
@@ -934,7 +948,6 @@ mod win {
         unsafe {
             let _ = DestroyWindow(hwnd);
             let _ = UnregisterClassW(PATTERN_CLASS, Some(HINSTANCE(instance.0)));
-            timeEndPeriod(1);
         }
     }
 
@@ -1304,9 +1317,8 @@ mod win {
         let decoder_kind = decoder.kind();
         let mut runner = Runner::new(viewport.clone(), decoder);
 
-        unsafe {
-            timeBeginPeriod(1);
-        }
+        // Drops even on the warmup-timeout early return below.
+        let _timer = HighResTimer::new();
 
         // Warm up until the first decoded + rendered frame (IDR + GPU import).
         let warmup_deadline = Instant::now() + Duration::from_secs(20);
@@ -1387,9 +1399,6 @@ mod win {
         drop(cursor);
         view.stop();
         pump();
-        unsafe {
-            timeEndPeriod(1);
-        }
         rt.block_on(quic.shutdown());
 
         let stats = pipeline_stats

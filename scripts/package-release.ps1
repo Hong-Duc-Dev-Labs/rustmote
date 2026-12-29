@@ -6,18 +6,22 @@
 .DESCRIPTION
     Uses plain cargo (never sets CARGO_TARGET_DIR or --target-dir). Builds only:
     no tests, clippy or other checks are executed here. Artifacts and SHA-256
-    files are written to -OutDir (default: dist/).
+    files are written to -OutDir (default: dist/). On v* tag releases, Android
+    release signing is mandatory; non-tag/manual/local builds may fall back to
+    debug signing for sideload testing.
 
 .EXAMPLE
     pwsh ./scripts/package-release.ps1 -Version 0.1.0
     pwsh ./scripts/package-release.ps1 -SkipAndroid -Version 0.1.0
     pwsh ./scripts/package-release.ps1 -SkipWindows -Version 0.1.0
+    pwsh ./scripts/package-release.ps1 -RequireReleaseSigning -Version 0.1.0
 #>
 [CmdletBinding()]
 param(
     [string]$Version = '',
     [switch]$SkipWindows,
     [switch]$SkipAndroid,
+    [switch]$RequireReleaseSigning,
     [string]$OutDir = 'dist'
 )
 
@@ -32,9 +36,13 @@ function Assert-PlainCargo {
     if (-not [string]::IsNullOrEmpty($env:CARGO_TARGET_DIR)) {
         throw "CARGO_TARGET_DIR is set ('$env:CARGO_TARGET_DIR'). Rustmote release builds MUST use plain cargo."
     }
+    if (-not [string]::IsNullOrEmpty($env:CARGO_BUILD_BUILD_DIR)) {
+        throw "CARGO_BUILD_BUILD_DIR is set ('$env:CARGO_BUILD_BUILD_DIR'). Rustmote release builds MUST use plain cargo."
+    }
     $cargoConfig = Join-Path $repo '.cargo/config.toml'
-    if ((Test-Path $cargoConfig) -and (Select-String -Path $cargoConfig -Pattern 'target-dir' -Quiet)) {
-        throw '.cargo/config.toml sets target-dir. Remove it; Rustmote release builds MUST use plain cargo.'
+    if ((Test-Path $cargoConfig) -and
+        (Select-String -Path $cargoConfig -Pattern '(?m)^\s*(?:build\.)?(?:target-dir|build-dir)\s*=' -Quiet)) {
+        throw '.cargo/config.toml sets target-dir or build-dir. Remove it; Rustmote release builds MUST use plain cargo.'
     }
 }
 
@@ -58,6 +66,15 @@ function Resolve-Version {
     return $value
 }
 
+function ConvertTo-NdkSortKey {
+    param([string]$Name)
+    $parts = @([regex]::Matches($Name, '\d+') | ForEach-Object { [long]$_.Value })
+    while ($parts.Count -lt 4) {
+        $parts += 0L
+    }
+    return (($parts[0..3] | ForEach-Object { '{0:D12}' -f $_ }) -join '.')
+}
+
 function Resolve-AndroidNdk {
     if (-not [string]::IsNullOrEmpty($env:ANDROID_NDK_HOME)) {
         return $env:ANDROID_NDK_HOME
@@ -76,11 +93,46 @@ function Resolve-AndroidNdk {
     if (-not (Test-Path $ndkRoot)) {
         throw "No Android NDK directory found under $ndkRoot"
     }
-    $ndk = Get-ChildItem -Path $ndkRoot -Directory | Sort-Object Name -Descending | Select-Object -First 1
+    $ndk = Get-ChildItem -Path $ndkRoot -Directory |
+        Sort-Object @{ Expression = { ConvertTo-NdkSortKey -Name $_.Name } } -Descending |
+        Select-Object -First 1
     if (-not $ndk) {
         throw "No Android NDK installed under $ndkRoot"
     }
     return $ndk.FullName
+}
+
+function Assert-AndroidSigning {
+    param([bool]$Required)
+    $vars = @(
+        'RUSTMOTE_KEYSTORE_PATH',
+        'RUSTMOTE_KEYSTORE_PASSWORD',
+        'RUSTMOTE_KEY_ALIAS',
+        'RUSTMOTE_KEY_PASSWORD'
+    )
+    $missing = @($vars | Where-Object {
+        [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($_))
+    })
+    if ($Required) {
+        if ($missing.Count -gt 0) {
+            throw ("Release signing is required for tag releases / -RequireReleaseSigning; missing {0}. " +
+                "Refusing to publish a debug-signed APK. Set the RUSTMOTE_KEYSTORE_* " +
+                "signing variables (or repository secrets) and retry.") -f ($missing -join ', ')
+        }
+    } elseif ($missing.Count -eq 0) {
+        # Fully configured release signing: fall through to validation below.
+    } elseif ($missing.Count -eq $vars.Count) {
+        Write-Host 'No Android release keystore configured; non-tag build will use debug signing.'
+        return
+    } else {
+        throw ("Partial Android release signing configuration; missing {0}. " +
+            "Set all RUSTMOTE_KEYSTORE_* variables, or none for a non-tag debug-signed build.") -f (
+                $missing -join ', ')
+    }
+    $keystore = [Environment]::GetEnvironmentVariable('RUSTMOTE_KEYSTORE_PATH')
+    if (-not (Test-Path -LiteralPath $keystore -PathType Leaf)) {
+        throw "RUSTMOTE_KEYSTORE_PATH does not exist: $keystore"
+    }
 }
 
 function Invoke-Step {
@@ -99,7 +151,12 @@ function Write-Checksum {
     param([string]$Path)
     $hash = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLowerInvariant()
     $name = Split-Path -Leaf $Path
-    Set-Content -Path "$Path.sha256" -Value "$hash  $name" -Encoding ascii
+    # LF-only so POSIX `sha256sum -c` accepts the file on every platform.
+    [System.IO.File]::WriteAllText(
+        "$Path.sha256",
+        "$hash  $name`n",
+        [System.Text.UTF8Encoding]::new($false)
+    )
     $sizeMb = (Get-Item $Path).Length / 1MB
     Write-Host ("artifact: {0} ({1:N2} MB) sha256={2}" -f $name, $sizeMb, $hash)
 }
@@ -142,32 +199,50 @@ if (-not $SkipWindows) {
 }
 
 if (-not $SkipAndroid) {
+    $isTagRelease = (
+        [Environment]::GetEnvironmentVariable('GITHUB_REF_TYPE') -eq 'tag' -and
+        [Environment]::GetEnvironmentVariable('GITHUB_REF') -like 'refs/tags/v*'
+    )
+    Assert-AndroidSigning -Required ($RequireReleaseSigning -or $isTagRelease)
+
     $env:ANDROID_NDK_HOME = Resolve-AndroidNdk
-    Invoke-Step 'cargo ndk -t arm64-v8a release (rustmote-android-bridge)' {
-        cargo ndk -t arm64-v8a -o (Join-Path $repo 'android/app/src/main/jniLibs') build --release -p rustmote-android-bridge
-    }
-    $androidDir = Join-Path $repo 'android'
-    Push-Location $androidDir
+    $jniDir = Join-Path $repo 'android/app/src/main/jniLibs'
     try {
-        if ($onWindows) {
-            Invoke-Step 'gradlew assembleRelease' { .\gradlew.bat --no-daemon assembleRelease --console=plain }
-        } else {
-            Invoke-Step 'gradlew assembleRelease' { ./gradlew --no-daemon assembleRelease --console=plain }
+        # Always stage exactly the freshly built arm64-v8a libraries; remove the
+        # generated jniLibs directory afterwards so no build output lingers.
+        if (Test-Path $jniDir) {
+            Remove-Item -Path $jniDir -Recurse -Force
         }
+        Invoke-Step 'cargo ndk -t arm64-v8a release (rustmote-android-bridge)' {
+            cargo ndk -t arm64-v8a -o $jniDir build --release -p rustmote-android-bridge
+        }
+        $androidDir = Join-Path $repo 'android'
+        Push-Location $androidDir
+        try {
+            if ($onWindows) {
+                Invoke-Step 'gradlew assembleRelease' { .\gradlew.bat --no-daemon assembleRelease --console=plain }
+            } else {
+                Invoke-Step 'gradlew assembleRelease' { ./gradlew --no-daemon assembleRelease --console=plain }
+            }
+        } finally {
+            Pop-Location
+        }
+        $apkDir = Join-Path $repo 'android/app/build/outputs/apk/release'
+        $apk = Join-Path $apkDir 'app-release.apk'
+        if (-not (Test-Path $apk)) {
+            $apk = Join-Path $apkDir 'app-release-unsigned.apk'
+        }
+        if (-not (Test-Path $apk)) {
+            throw "Android release APK not found under $apkDir"
+        }
+        $dest = Join-Path $outPath "rustmote-android-arm64-v8a-v$version.apk"
+        Copy-Item -Path $apk -Destination $dest -Force
+        Write-Checksum -Path $dest
     } finally {
-        Pop-Location
+        if (Test-Path $jniDir) {
+            Remove-Item -Path $jniDir -Recurse -Force
+        }
     }
-    $apkDir = Join-Path $repo 'android/app/build/outputs/apk/release'
-    $apk = Join-Path $apkDir 'app-release.apk'
-    if (-not (Test-Path $apk)) {
-        $apk = Join-Path $apkDir 'app-release-unsigned.apk'
-    }
-    if (-not (Test-Path $apk)) {
-        throw "Android release APK not found under $apkDir"
-    }
-    $dest = Join-Path $outPath "rustmote-android-arm64-v8a-v$version.apk"
-    Copy-Item -Path $apk -Destination $dest -Force
-    Write-Checksum -Path $dest
 }
 
 Write-Host 'package-release: done'
