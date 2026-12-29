@@ -16,6 +16,7 @@ pub mod input;
 pub mod monitors;
 pub mod pipeline;
 pub mod secret_store;
+pub mod vdd;
 
 pub use capture::{CaptureBackendKind, CaptureError, CapturedFrame, FrameSource, PointerUpdate};
 pub use clipboard::{ClipboardSync, ClipboardWatcher, EchoGuard, hash_clipboard_text};
@@ -41,6 +42,10 @@ pub use pipeline::{
     PipelineManager, PipelineStatsSnapshot, StreamSelection, SubscriptionTable, ViewerId,
 };
 pub use secret_store::{DATA_DIR_NAME, DpapiSecretStore, default_data_dir};
+pub use vdd::{
+    ActiveVirtualDisplay, HEARTBEAT_INTERVAL, LayoutPreference, LayoutStore, SudoVdaBackend,
+    WATCHDOG_TIMEOUT, VirtualDisplayManager, VirtualDisplaySide, WatchdogClock,
+};
 
 use std::sync::LazyLock;
 use std::time::Instant;

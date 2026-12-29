@@ -141,6 +141,8 @@ pub enum ControlMsg {
         actual_refresh_mhz: u32,
         error: Option<String>,
     },
+    /// Graceful extended-display teardown sent by the viewer (ExtendStop).
+    VirtualDisplayStop,
     InputBatch {
         seq: u64,
         events: Vec<InputEvent>,
@@ -381,7 +383,8 @@ impl ControlMsg {
             Self::PliRequest { .. }
             | Self::Heartbeat { .. }
             | Self::HeartbeatAck { .. }
-            | Self::InputMode { .. } => Ok(()),
+            | Self::InputMode { .. }
+            | Self::VirtualDisplayStop => Ok(()),
             Self::BitrateHint {
                 target_kbps,
                 rtt_us,

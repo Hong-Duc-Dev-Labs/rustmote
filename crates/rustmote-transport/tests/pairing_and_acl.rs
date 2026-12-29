@@ -698,6 +698,7 @@ async fn paired_session_enforces_permissions_control_and_datagram_separation() {
         orientation: rustmote_proto::Orientation::Landscape,
         position_hint: None,
     };
+    let vdd_stop = ControlMsg::VirtualDisplayStop;
     let select_monitor = ControlMsg::SelectMonitor {
         monitor_id: 1,
         max_width: 2560,
@@ -717,6 +718,7 @@ async fn paired_session_enforces_permissions_control_and_datagram_separation() {
     assert!(accepted.check_control_permission(&input).is_err());
     assert!(accepted.check_control_permission(&clipboard).is_err());
     assert!(accepted.check_control_permission(&vdd).is_err());
+    assert!(accepted.check_control_permission(&vdd_stop).is_err());
     // VIEW_SCREEN gates monitor selection, PLI and bitrate hints.
     assert!(accepted.check_control_permission(&select_monitor).is_ok());
     assert!(accepted.check_control_permission(&pli).is_ok());
@@ -746,6 +748,7 @@ async fn paired_session_enforces_permissions_control_and_datagram_separation() {
     assert!(accepted.check_control_permission(&input).is_ok());
     assert!(accepted.check_control_permission(&clipboard).is_ok());
     assert!(accepted.check_control_permission(&vdd).is_ok());
+    assert!(accepted.check_control_permission(&vdd_stop).is_ok());
     assert!(accepted.check_control_permission(&select_monitor).is_ok());
     assert!(accepted.check_control_permission(&pli).is_ok());
     assert!(accepted.check_control_permission(&bitrate).is_ok());

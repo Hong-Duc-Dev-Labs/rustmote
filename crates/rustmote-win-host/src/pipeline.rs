@@ -34,8 +34,8 @@ use crate::encode::{
 };
 use crate::error::HostError;
 use crate::gpu::{
-    BgraReadback, CrossAdapterBridge, GpuDevice, Nv12Converter, list_adapters,
-    scaled_even_dimensions,
+    BgraReadback, CrossAdapterBridge, GpuDevice, Nv12Converter, encoder_adapter_order,
+    list_adapters, scaled_even_dimensions,
 };
 use crate::monitors::{MonitorBinding, WinMonitorProvider, wire_monitor_id};
 
@@ -1319,11 +1319,18 @@ fn build_video_path(
     );
 
     // 2. Cross-adapter: GPU-side shared-texture copy to another adapter's HW MFT.
+    // On Optimus laptops the capture adapter (iGPU / virtual display adapter)
+    // may lack an H.264 MFT; prefer the discrete GPU with the most VRAM first.
     if config.allow_cross_adapter {
-        for adapter in list_adapters() {
-            if adapter.is_software || adapter.luid == luid {
+        let adapters = list_adapters();
+        let ranked: Vec<(u64, bool, u64)> = adapters
+            .iter()
+            .map(|a| (a.luid, a.is_software, a.desc.DedicatedVideoMemory as u64))
+            .collect();
+        for target_luid in encoder_adapter_order(&ranked, luid) {
+            let Some(adapter) = adapters.iter().find(|a| a.luid == target_luid) else {
                 continue;
-            }
+            };
             let other_gpu = match GpuDevice::create_for_adapter(&adapter.adapter) {
                 Ok(gpu) => gpu,
                 Err(err) => {

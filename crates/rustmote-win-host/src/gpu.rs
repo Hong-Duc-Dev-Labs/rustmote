@@ -166,6 +166,31 @@ pub fn list_adapters() -> Vec<AdapterInfo> {
     out
 }
 
+/// Order candidate encoder adapters for cross-adapter Optimus fallback:
+/// exclude software and the capture adapter, prefer the adapter with the most
+/// dedicated video memory (RTX/NVENC before UHD/QSV when capturing on the iGPU).
+#[must_use]
+pub fn encoder_adapter_order(candidates: &[(u64, bool, u64)], capture_luid: u64) -> Vec<u64> {
+    let mut filtered: Vec<(u64, bool, u64)> = candidates
+        .iter()
+        .copied()
+        .filter(|(luid, is_software, _)| !*is_software && *luid != capture_luid)
+        .collect();
+    filtered.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+    filtered.into_iter().map(|(luid, _, _)| luid).collect()
+}
+
+/// Preferred render/encode GPU LUID (largest dedicated VRAM, non-software).
+#[must_use]
+pub fn preferred_render_gpu_luid() -> Option<u64> {
+    let mut adapters: Vec<AdapterInfo> = list_adapters()
+        .into_iter()
+        .filter(|adapter| !adapter.is_software)
+        .collect();
+    adapters.sort_by_key(|adapter| std::cmp::Reverse(adapter.desc.DedicatedVideoMemory));
+    adapters.first().map(|adapter| adapter.luid)
+}
+
 /// Create a 2D texture with a single mip/array slice.
 pub fn create_texture2d(
     device: &ID3D11Device,
@@ -719,6 +744,22 @@ impl BgraReadback {
 
 #[cfg(test)]
 mod tests {
+    use super::encoder_adapter_order;
+
+    #[test]
+    fn optimus_encoder_adapters_prefer_discrete_gpu_and_skip_capture_and_software() {
+        // (luid, is_software, dedicated_video_memory)
+        let candidates = [
+            (0x100, false, 128 * 1024 * 1024), // Intel UHD (capture adapter)
+            (0x200, false, 4 * 1024 * 1024 * 1024), // RTX 2050
+            (0x300, true, 64 * 1024 * 1024 * 1024), // WARP
+            (0x400, false, 512 * 1024 * 1024), // AMD dGPU
+        ];
+        assert_eq!(encoder_adapter_order(&candidates, 0x100), vec![0x200, 0x400]);
+        // Capture adapter is skipped even if it has the most VRAM; remaining
+        // candidates stay ranked by dedicated VRAM.
+        assert_eq!(encoder_adapter_order(&candidates, 0x200), vec![0x400, 0x100]);
+    }
     use super::*;
 
     #[test]

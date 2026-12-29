@@ -380,7 +380,9 @@ impl SessionPermissionGuard {
                 Some(PeerPermissions::CONTROL_INPUT)
             }
             ControlMsg::ClipboardText { .. } => Some(PeerPermissions::CLIPBOARD),
-            ControlMsg::VirtualDisplayRequest { .. } => Some(PeerPermissions::EXTENDED_DISPLAY),
+            ControlMsg::VirtualDisplayRequest { .. } | ControlMsg::VirtualDisplayStop => {
+                Some(PeerPermissions::EXTENDED_DISPLAY)
+            }
             _ => None,
         };
         let Some(required) = required else {

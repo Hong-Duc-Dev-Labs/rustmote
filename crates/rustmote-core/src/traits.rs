@@ -395,6 +395,144 @@ pub trait InputSource: Send {
     fn poll_event(&mut self) -> Option<InputEvent>;
 }
 
+/// Orientation of a virtual display's active pixel surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DisplayOrientation {
+    #[default]
+    Landscape,
+    Portrait,
+    LandscapeFlipped,
+    PortraitFlipped,
+}
+
+impl DisplayOrientation {
+    /// True when width and height are swapped relative to landscape.
+    #[must_use]
+    pub const fn is_portrait(self) -> bool {
+        matches!(self, Self::Portrait | Self::PortraitFlipped)
+    }
+}
+
+/// Requested placement relative to the primary display.
+///
+/// Mirrors the wire `PositionHint`: negative `x` places the display left,
+/// positive `x` right, negative `y` above and positive `y` below.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DisplayPositionHint {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Normalized request to attach or resize a virtual display.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VirtualDisplaySpec {
+    pub width: u32,
+    pub height: u32,
+    pub refresh_mhz: u32,
+    pub dpi_scale: f32,
+    pub orientation: DisplayOrientation,
+    pub position_hint: Option<DisplayPositionHint>,
+    /// Stable caller key (e.g. peer identity); backends derive the monitor GUID from it.
+    pub display_key: u64,
+}
+
+impl VirtualDisplaySpec {
+    pub const MIN_WIDTH: u32 = 640;
+    pub const MAX_WIDTH: u32 = 3840;
+    pub const MIN_HEIGHT: u32 = 480;
+    pub const MAX_HEIGHT: u32 = 2160;
+    pub const MIN_REFRESH_MHZ: u32 = 30_000;
+    pub const MAX_REFRESH_MHZ: u32 = 240_000;
+
+    #[must_use]
+    pub fn new(width: u32, height: u32, refresh_mhz: u32, dpi_scale: f32) -> Self {
+        Self {
+            width,
+            height,
+            refresh_mhz,
+            dpi_scale,
+            orientation: DisplayOrientation::Landscape,
+            position_hint: None,
+            display_key: 0,
+        }
+    }
+
+    /// Clamp to even dimensions within the encoder-safe host bounds and a
+    /// finite, reasonable DPI scale.
+    #[must_use]
+    pub fn clamped(mut self) -> Self {
+        self.width = even_in_range(self.width, Self::MIN_WIDTH, Self::MAX_WIDTH);
+        self.height = even_in_range(self.height, Self::MIN_HEIGHT, Self::MAX_HEIGHT);
+        if self.refresh_mhz == 0 {
+            self.refresh_mhz = 60_000;
+        }
+        self.refresh_mhz = self
+            .refresh_mhz
+            .clamp(Self::MIN_REFRESH_MHZ, Self::MAX_REFRESH_MHZ);
+        self.dpi_scale = if self.dpi_scale.is_finite() {
+            self.dpi_scale.clamp(0.5, 4.0)
+        } else {
+            1.0
+        };
+        self
+    }
+}
+
+fn even_in_range(value: u32, min: u32, max: u32) -> u32 {
+    let clamped = value.clamp(min, max);
+    (clamped & !1).max(min)
+}
+
+/// Availability of the host's optional virtual display driver.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriverStatus {
+    NotInstalled,
+    Ready {
+        version: String,
+        watchdog_timeout_secs: u32,
+    },
+    Unavailable(String),
+}
+
+impl DriverStatus {
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+}
+
+/// Opaque handle to one attached virtual display.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VirtualMonitorHandle {
+    pub monitor_guid: [u8; 16],
+    pub adapter_luid: u64,
+    pub target_id: u32,
+    pub spec: VirtualDisplaySpec,
+}
+
+/// Optional Indirect Display Driver backend (v1: SudoVDA).
+pub trait VirtualDisplayBackend: Send + Sync {
+    fn is_installed(&self) -> DriverStatus;
+
+    fn attach_display(&self, spec: VirtualDisplaySpec) -> Result<VirtualMonitorHandle, CoreError>;
+
+    fn update_mode(
+        &self,
+        handle: &VirtualMonitorHandle,
+        spec: VirtualDisplaySpec,
+    ) -> Result<(), CoreError>;
+
+    /// Driver watchdog keepalive; must be sent at least once per 3 s.
+    fn ping(&self, handle: &VirtualMonitorHandle) -> Result<(), CoreError>;
+
+    fn detach_display(&self, handle: &VirtualMonitorHandle) -> Result<(), CoreError>;
+
+    /// Remove stale displays recorded by a previous process at startup.
+    fn sweep_stale(&self) -> Result<usize, CoreError> {
+        Ok(0)
+    }
+}
+
 /// Pure UTF-8 text buffer state machine modeling both IMM32/TSF preedit+commit
 /// and hook-based Vietnamese IMEs (EVKey/UniKey `DeleteBackward` + `Commit`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -631,6 +769,24 @@ mod tests {
         // Delete beyond committed length is safe (no panic)
         state.apply(&ImeEvent::DeleteBackward { count: 100 });
         assert_eq!(state.committed(), "");
+    }
+
+    #[test]
+    fn virtual_display_spec_clamps_odd_and_out_of_range_dimensions() {
+        let clamp = |w, h, refresh, dpi| {
+            let spec = VirtualDisplaySpec::new(w, h, refresh, dpi).clamped();
+            (spec.width, spec.height, spec.refresh_mhz, spec.dpi_scale)
+        };
+        // 20:9 mobile and 19.5:9 mobile stay crisp and even.
+        assert_eq!(clamp(2400, 1080, 60_000, 2.0), (2400, 1080, 60_000, 2.0));
+        assert_eq!(clamp(2340, 1080, 90_000, 1.5), (2340, 1080, 90_000, 1.5));
+        // 16:10 tablet and portrait phone.
+        assert_eq!(clamp(2560, 1600, 120_000, 2.0), (2560, 1600, 120_000, 2.0));
+        assert_eq!(clamp(1080, 2400, 60_000, 2.0), (1080, 2160, 60_000, 2.0));
+        // Odd pixels round down to even; tiny/big clamp to host bounds.
+        assert_eq!(clamp(1919, 1079, 60_000, 1.0), (1918, 1078, 60_000, 1.0));
+        assert_eq!(clamp(100, 100, 10, f32::NAN), (640, 480, 30_000, 1.0));
+        assert_eq!(clamp(5000, 4000, 999_999, 99.0), (3840, 2160, 240_000, 4.0));
     }
 
     #[test]

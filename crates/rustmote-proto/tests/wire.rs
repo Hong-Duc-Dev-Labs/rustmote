@@ -77,6 +77,7 @@ fn sample_messages() -> Vec<ControlMsg> {
             actual_refresh_mhz: 0,
             error: Some("driver rejected mode".to_string()),
         },
+        ControlMsg::VirtualDisplayStop,
         ControlMsg::InputBatch {
             seq: 42,
             events: vec![
