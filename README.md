@@ -10,9 +10,10 @@ touch/navigation and an `InputMethodService` virtual Vietnamese IME.
 
 **Status:** v1 implementation complete (Phases 1–8). Automated local
 verification is green: 292 Rust workspace tests, 63 Android JVM unit tests,
-release Windows/Android builds and a 10 s 1080p hardware pipeline benchmark
-(internal p95 **12.0 ms**). Three interactive checks remain for the owner by
-design — see [docs/manual-qa-checklist.md](docs/manual-qa-checklist.md).
+release Windows/Android builds, serialized `hw_smoke` (3/3 passing) and a 10 s
+1080p hardware pipeline benchmark (internal p95 **13.2 ms**). Three interactive
+checks remain for the owner by design — see
+[docs/manual-qa-checklist.md](docs/manual-qa-checklist.md).
 
 ## Features
 
@@ -90,23 +91,23 @@ pwsh ./scripts/verify-local.ps1 -Hardware # + ignored HW smoke tests and benchma
 cargo run --release -p rustmote-bench-latency -- --seconds 10 --report docs/bench-latency-v1.json
 ```
 
-Measured on the dev machine (10.10 s window, 1920×1080, 1075 frames decoded and
+Measured on the dev machine (10.03 s window, 1920×1080, 1069 frames decoded and
 rendered, NVIDIA H.264 MFT encode + Microsoft H264 DXVA decode, zero-copy
 `nsh-gpu` import true):
 
 | Stage | p50 | p95 |
 |---|---|---|
-| Capture (`capture_ms`) | 0.488 ms | 0.975 ms |
-| Hardware encode (`encode_ms`) | 3.584 ms | 4.389 ms |
-| QUIC loopback RTT / 2 | 0.158 ms | 0.366 ms |
-| Reassembly CPU | 0.006 ms | 0.015 ms |
-| Hardware decode | 3.062 ms | 5.267 ms |
-| GPU present | 0.480 ms | 0.996 ms |
-| **Composite internal estimate** | **7.78 ms** | **12.01 ms** |
+| Capture (`capture_ms`) | 0.573 ms | 1.092 ms |
+| Hardware encode (`encode_ms`) | 3.681 ms | 4.446 ms |
+| QUIC loopback RTT / 2 | 0.190 ms | 0.396 ms |
+| Reassembly CPU | 0.007 ms | 0.018 ms |
+| Hardware decode | 3.379 ms | 6.269 ms |
+| GPU present | 0.515 ms | 0.979 ms |
+| **Composite internal estimate** | **8.34 ms** | **13.20 ms** |
 
-Forced IDR 21.9 ms, lazy pipeline teardown 35.1 ms, LAN target (< 40 ms p95)
-and modeled WAN target (< 100 ms p95, loopback + 40 ms RTT) both pass. See
-[v1-verification-report.md](docs/v1-verification-report.md) for the full
+Forced IDR 36.8 ms, lazy pipeline teardown 37.5 ms, LAN target (< 40 ms p95)
+and modeled WAN target (< 100 ms p95, loopback + 40 ms RTT: 33.2 ms) both pass.
+See [v1-verification-report.md](docs/v1-verification-report.md) for the full
 test/benchmark/build evidence, including the manual glass-to-glass camera
 procedure and live WAN checks that cannot run automatically.
 
@@ -117,17 +118,27 @@ pwsh ./scripts/package-release.ps1 -Version 0.1.0
 ```
 
 Produces in `dist/`: `rustmote-windows-x64-v0.1.0.zip` (`rustmote.exe` +
-`README.md`) and `rustmote-android-arm64-v8a-v0.1.0.apk`, each with a `.sha256`
-file. Android release signing uses `RUSTMOTE_KEYSTORE_PATH`,
-`RUSTMOTE_KEYSTORE_PASSWORD`, `RUSTMOTE_KEY_ALIAS`, `RUSTMOTE_KEY_PASSWORD`
-when set; otherwise the APK is signed with the debug key (installable for
-sideload testing).
+`README.md`) and `rustmote-android-arm64-v8a-v0.1.0.apk`, each with an LF-only
+`.sha256` file (`sha256sum -c` compatible). Android release signing uses
+`RUSTMOTE_KEYSTORE_PATH`, `RUSTMOTE_KEYSTORE_PASSWORD`, `RUSTMOTE_KEY_ALIAS`,
+`RUSTMOTE_KEY_PASSWORD` when set. **`v*` tag releases require all four signing
+variables (or the matching `RUSTMOTE_ANDROID_KEYSTORE_*` repository secrets) and
+fail clearly if they are missing**; only manual/local non-tag builds fall back
+to the debug key for sideload testing. The generated `jniLibs` staging
+directory is removed after packaging.
 
 `.github/workflows/release.yml` runs on `v*` tags or manual `workflow_dispatch`:
 it builds the Windows zip on `windows-latest`, the Android arm64-v8a APK on
-`windows-latest` (JDK 17 + SDK/NDK + cargo-ndk), uploads both as artifacts, and
-on tags publishes a GitHub Release. It contains **no test, clippy or other
-verification steps** — all checks are local.
+`windows-latest` (JDK 17 + SDK/NDK 28.2.13676358 + pinned cargo-ndk 4.1.2),
+uploads both as artifacts, and on tags publishes a GitHub Release. Workflow
+permissions default to `contents: read`, with `contents: write` granted only to
+the publish job; third-party actions are pinned to full commit SHAs. It
+contains **no test, clippy or other verification steps** — all checks are
+local. Tag builds require the repository secrets
+`RUSTMOTE_ANDROID_KEYSTORE_BASE64`, `RUSTMOTE_ANDROID_KEYSTORE_PASSWORD`,
+`RUSTMOTE_ANDROID_KEY_ALIAS`, `RUSTMOTE_ANDROID_KEY_PASSWORD`; the decoded
+keystore is scoped to the single package step and removed in an `if: always()`
+cleanup step.
 
 ## Manual QA pending for the owner
 
@@ -149,6 +160,6 @@ verification. Follow [docs/manual-qa-checklist.md](docs/manual-qa-checklist.md):
 - System audio is deferred to v1.1 (wire kind `5` reserved).
 - SudoVDA is community-signed and opt-in; standard-user Windows sessions only
   (no elevated UI automation in v1).
-- `hw_smoke` / `live_input` are legacy `#[ignore]` live-desktop tests; see the
-  verification report for their current local status on this 3-monitor
-  background session.
+- `hw_smoke` is an `#[ignore]` live-desktop/GPU test and must run serialized
+  (`--test-threads=1`); `live_input` requires an interactive foreground desktop
+  (it cannot focus its test window in a background worker session).

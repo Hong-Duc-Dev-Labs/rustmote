@@ -51,13 +51,20 @@ test-owned `EDIT` window.
      typing/clicking normally); host releases held keys on disconnect.
 
 **Windows → Android (Pure App, no ADB, `RustmoteImeService`)**
-1. On Windows, connect to the Android host (`RustmoteImeService` enabled on
-   the phone, see item 3).
-2. With EVKey active on Windows, type the same string plus Backspace,
+1. On Windows, connect to the Android host (first enable the Rustmote Virtual
+   IME on the phone, see item 3).
+2. On the phone, focus the target text field and select **Rustmote Virtual
+   Keyboard** manually: tap a text field, then tap **Choose keyboard (1-tap
+   picker)** in Rustmote's Host screen (or use Android's keyboard switcher).
+   Non-system apps cannot force-activate an IME on Android 14–16, so selection
+   is always a manual user tap. The "Rustmote Remote Keyboard Active" banner
+   confirms the IME is active.
+3. With EVKey active on Windows, type the same string plus Backspace,
    uppercase, and `🚀` into **Zalo**, **Chrome**, and **Samsung Notes /
    Editor** on the phone.
-   - Expected: exact text in each app; Android's previous keyboard is restored
-     automatically on disconnect.
+   - Expected: exact text in each app. On disconnect Rustmote calls
+     `switchToLastInputMethod` to restore the previous keyboard; if an OEM
+     skin does not switch back, tap the keyboard banner to restore it.
 
 **Pass:** all strings/shortcuts match, emoji is a single glyph, zero stuck keys,
 previous Android keyboard restores on disconnect.
@@ -140,8 +147,9 @@ never tap or start activities.
    Restricted Settings appears for sideloaded APKs).
 5. Enable **Rustmote Virtual IME** in Settings → System → Languages & input →
    On-screen keyboard → Manage on-screen keyboards. Keep the previous keyboard
-   selected as default until a Windows session activates the IME.
-6. Return to Rustmote and choose **Host mode**.
+   selected as the default until you need to type from Windows.
+6. Return to Rustmote and choose **Host mode**. The Host screen should show
+   "Rustmote Virtual Keyboard: Enabled (not selected — use Choose keyboard)".
 
 **Consent and control**
 1. From Windows `rustmote.exe`, pair (QR or PIN) and connect to the phone.
@@ -153,16 +161,21 @@ never tap or start activities.
    - Expected: gestures land under the finger (check all four corners and
      center); no permission errors.
 4. Type from Windows into the phone (Chrome address bar + Samsung Notes):
-   - Expected: `RustmoteImeService` activates automatically for the session,
-     Vietnamese text and `🚀` land correctly.
+   - On the phone, focus the text field and manually select **Rustmote Virtual
+     Keyboard** via **Choose keyboard (1-tap picker)** in the Rustmote Host
+     screen (or Android's keyboard switcher). Android does not let a
+     non-system app switch the IME programmatically, so this tap is required.
+   - Expected: the "Rustmote Remote Keyboard Active" banner appears, and
+     Vietnamese text and `🚀` land correctly in the focused app.
 5. Disconnect from Windows.
-   - Expected: MediaProjection stops, notification clears, and the user's
-     previous Android keyboard is restored automatically; reconnecting asks
+   - Expected: MediaProjection stops, notification clears, and Rustmote calls
+     `switchToLastInputMethod` to restore the previous Android keyboard (tap
+     the banner to switch back if the OEM skin does not); reconnecting asks
      for consent again (no silent background capture).
 
 **Pass:** consent dialogs appear as required, screen sharing and touch/nav
-work, virtual IME types cleanly and restores the previous keyboard on
-disconnect.
+work, virtual IME types cleanly after manual selection and restores the
+previous keyboard on disconnect.
 
 ---
 
