@@ -14,15 +14,16 @@ bytes = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
 iroh = "1.7"
 qrcode = { version = "0.14", default-features = false }
-nsh-core = "0.10.0"
-nsh-base = "0.10.0"
-nsh-gpu = "0.10.0"
+nsh-core = "0.11.1"
+nsh-base = "0.11.1"
+nsh-gpu = "0.11.1"
 env_logger = "0.11"
 log = "0.4"
+kubai-icons-nsh = "0.38.0"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 rustmote-win-host = { path = "../rustmote-win-host" }
-nsh-platform-windows = { version = "0.10.0", default-features = false, features = ["svg", "net", "shader"] }
+nsh-platform-windows = { version = "0.11.1", default-features = false, features = ["svg", "net", "shader"] }
 windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
@@ -45,4 +46,4 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "android")'.dependencies]
-nsh-platform-android = { version = "0.10.0", default-features = false, features = ["svg", "shader"] }
+nsh-platform-android = { version = "0.11.1", default-features = false, features = ["svg", "shader"] }
