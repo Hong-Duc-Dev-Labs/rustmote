@@ -48,7 +48,9 @@ use app::{
     take_monitor_window_context,
 };
 #[cfg(windows)]
-use input_capture::{HEADER_LOGICAL_HEIGHT, SIDEBAR_LOGICAL_WIDTH};
+use input_capture::{
+    HEADER_LOGICAL_HEIGHT, SIDEBAR_LOGICAL_WIDTH, viewport_footer_height,
+};
 #[cfg(windows)]
 use viewport::ViewportRenderer;
 
@@ -65,6 +67,10 @@ pub fn spike_shared() -> Arc<gpu_spike::SpikeShared> {
 static CONTROLLER: OnceLock<Arc<DesktopController>> = OnceLock::new();
 #[cfg(windows)]
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
+
+/// Custom message posted by the tray "Quit" item to the main UI HWND so the
+/// `GetMessageW` loop exits on its owning thread.
+pub const WM_APP_QUIT: u32 = 0x8001;
 
 /// Initialise the shared desktop controller with the Win32 input bridge used
 /// by `main.rs` (idempotent; the first bridge state wins).
@@ -104,6 +110,24 @@ fn show_main_window_from_tray() {
     if hwnd != 0 && CONTROLLER.get().is_some() {
         let controller = desktop_controller();
         controller.show_main_window(hwnd);
+    }
+}
+
+/// Ask the main UI thread to exit (bypasses close-to-tray). Safe from any
+/// `nsh` callback thread.
+#[cfg(windows)]
+pub fn request_quit_from_tray() {
+    let hwnd = MAIN_HWND.load(Ordering::Acquire);
+    if hwnd != 0 {
+        // SAFETY: posts a thread-directed message to the main window's queue.
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                Some(windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void)),
+                WM_APP_QUIT,
+                windows::Win32::Foundation::WPARAM(0),
+                windows::Win32::Foundation::LPARAM(0),
+            );
+        }
     }
 }
 
@@ -152,20 +176,29 @@ pub fn App() -> impl IntoElement {
             .on_click(|_| show_main_window_from_tray())
             .menu([
                 MenuItem::new("Show Rustmote").on_select(show_main_window_from_tray),
-                MenuItem::new("Quit").on_select(|| {
-                    // SAFETY: posts a quit message to the UI thread's queue.
-                    unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
-                }),
+                MenuItem::new("Quit").on_select(|| request_quit_from_tray()),
             ]),
     );
 
     // Poll controller state for the reactive UI.
     let poll_controller = controller.clone();
     let _poll = spawn(async move {
+        let mut last_countdown = String::new();
         loop {
             timer(Duration::from_millis(150)).await;
             let next = poll_controller.snapshot();
-            if snapshot.get_untracked() != next {
+            let next_countdown = next
+                .pairing
+                .as_ref()
+                .map(pairing_countdown_line)
+                .unwrap_or_default();
+            if snapshot_needs_refresh(
+                &snapshot.get_untracked(),
+                &next,
+                &last_countdown,
+                &next_countdown,
+            ) {
+                last_countdown = next_countdown;
                 snapshot.set(next);
             }
         }
@@ -516,7 +549,11 @@ fn pairing_section(
                             return text("").into_element();
                         };
                         if pairing.qr_svg.is_empty() {
-                            return text("QR unavailable")
+                            let reason = pairing
+                                .qr_error
+                                .clone()
+                                .unwrap_or_else(|| "QR unavailable".to_string());
+                            return text(reason)
                                 .text_color(rgb(0xf87171))
                                 .into_element();
                         }
@@ -844,7 +881,6 @@ fn viewer_section(
                 let sas = state
                     .viewer
                     .sas
-                    .or(state.sas)
                     .map(|sas| format!("{sas:04}"))
                     .unwrap_or_else(|| "—".to_string());
                 format!(
@@ -1051,6 +1087,8 @@ fn viewport_footer(snapshot: Signal<AppSnapshot>) -> View {
         .gap_1()
         .p_2()
         .w_full()
+        .h(move || px(viewport_footer_height(snapshot.get().viewer.hud_visible)))
+        .overflow_hidden()
         .bg(rgb(0x111827))
         .child(
             text(move || snapshot.get().viewer.hud.status_line())
@@ -1079,6 +1117,18 @@ fn viewport_footer(snapshot: Signal<AppSnapshot>) -> View {
             .text_color(rgb(0x64748b))
             .text_xs(),
         )
+}
+
+/// Snapshot refresh predicate: also wake the UI when the pairing countdown
+/// text changes even though the immutable snapshot fields compare equal.
+#[cfg(windows)]
+fn snapshot_needs_refresh(
+    previous: &AppSnapshot,
+    next: &AppSnapshot,
+    previous_countdown: &str,
+    next_countdown: &str,
+) -> bool {
+    previous != next || previous_countdown != next_countdown
 }
 
 // ---------------------------------------------------------------------------
@@ -1117,14 +1167,18 @@ mod tests {
         assert!(
             sink.submit_frame(DecodedFrame {
                 meta,
-                handle: NativeFrameHandle::D3d11SharedHandle(0),
+                handle: NativeFrameHandle::D3d11SharedHandle(
+                    rustmote_core::SharedTextureHandle::borrowed(0, 1),
+                ),
             })
             .is_err()
         );
         assert!(
             sink.submit_frame(DecodedFrame {
                 meta,
-                handle: NativeFrameHandle::D3d11SharedHandle(0x1234),
+                handle: NativeFrameHandle::D3d11SharedHandle(
+                    rustmote_core::SharedTextureHandle::borrowed(0x1234, 1),
+                ),
             })
             .is_ok()
         );
@@ -1134,5 +1188,81 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
             0x1234
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn snapshot_refreshes_when_pairing_countdown_ticks() {
+        let snapshot = app::AppSnapshot {
+            endpoint_id: String::new(),
+            device_name: String::new(),
+            hosting: false,
+            host_sessions: 0,
+            host_status: String::new(),
+            pairing: None,
+            pending_approvals: Vec::new(),
+            peers: Vec::new(),
+            viewer: app::ViewerUi::default(),
+            logs: Vec::new(),
+            minimize_to_tray: false,
+            input_mode_label: "",
+        };
+        assert!(!snapshot_needs_refresh(
+            &snapshot,
+            &snapshot.clone(),
+            "window 120s | QR ticket 60",
+            "window 120s | QR ticket 60"
+        ));
+        assert!(snapshot_needs_refresh(
+            &snapshot,
+            &snapshot.clone(),
+            "window 120s | QR ticket 60",
+            "window 120s | QR ticket 59"
+        ));
+        let mut changed = snapshot.clone();
+        changed.host_sessions = 1;
+        assert!(snapshot_needs_refresh(
+            &snapshot, &changed, "same", "same"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn tray_quit_posts_wm_app_quit_to_main_hwnd_queue() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW,
+            WINDOW_EX_STYLE, WINDOW_STYLE,
+        };
+
+        let class: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+        let class_ptr = windows::core::PCWSTR(class.as_ptr());
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_ptr,
+                class_ptr,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only window");
+        set_main_hwnd(hwnd.0 as isize);
+        // Simulate the tray callback running on a foreign engine thread.
+        std::thread::spawn(request_quit_from_tray)
+            .join()
+            .expect("tray quit thread");
+        let mut msg = MSG::default();
+        let got = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
+        set_main_hwnd(0);
+        let _ = unsafe { DestroyWindow(hwnd) };
+        assert!(got.as_bool(), "WM_APP_QUIT must be queued on the UI thread");
+        assert_eq!(msg.message, WM_APP_QUIT);
     }
 }

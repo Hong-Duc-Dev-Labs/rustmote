@@ -9,7 +9,7 @@
 //! decode/window threads; no blocking I/O touches the `nsh` engine thread.
 
 use std::collections::{BTreeMap, HashMap};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -38,8 +38,8 @@ use rustmote_win_host::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::hud::{ConnectionPath, InputModeLabel, Telemetry, estimate_path};
-use crate::input_capture::{InputRouter, LocalCommand};
-use crate::pairing_view::{PairingCountdown, qr_svg, validate_pin};
+use crate::input_capture::{InputRouter, LocalCommand, viewport_footer_height};
+use crate::pairing_view::{qr_svg, validate_pin};
 use crate::viewport::{CursorShapeAssembler, MultiWindowPlan, ViewportMetrics, ViewportShared};
 use crate::win_ime_bridge::BridgeState;
 
@@ -155,28 +155,6 @@ pub struct AppSnapshot {
     pub logs: Vec<String>,
     pub minimize_to_tray: bool,
     pub input_mode_label: &'static str,
-    pub sas: Option<u16>,
-}
-
-impl AppSnapshot {
-    /// Current host pairing card rendered with a fresh countdown, when open.
-    #[must_use]
-    pub fn pairing_card(
-        &self,
-        now: Instant,
-    ) -> Option<(String, String, String, bool, bool, u64, u64)> {
-        let pairing = self.pairing.as_ref()?;
-        let countdown = PairingCountdown::start(pairing.opened_at);
-        Some((
-            pairing.qr_svg.clone(),
-            pairing.qr_text.clone(),
-            pairing.pin.clone(),
-            countdown.qr_expired(now),
-            countdown.window_expired(now),
-            countdown.window_remaining_secs(now),
-            countdown.qr_remaining_secs(now),
-        ))
-    }
 }
 
 struct PendingApproval {
@@ -194,7 +172,6 @@ struct UiState {
     viewer: ViewerUi,
     logs: Vec<String>,
     minimize_to_tray: bool,
-    sas: Option<u16>,
 }
 
 impl UiState {
@@ -221,9 +198,70 @@ struct ViewerIo {
     control_tx: mpsc::UnboundedSender<ControlMsg>,
 }
 
+/// RAII accounting for one accepted host connection: guarantees online count,
+/// host session count and status/log cleanup on every exit path (including
+/// early returns and `stop_host()` clearing the shared maps).
+struct HostSessionGuard<'a> {
+    controller: &'a DesktopController,
+    peer_key: String,
+    peer_name: String,
+}
+
+impl Drop for HostSessionGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut online = self
+                .controller
+                .online
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            unregister_host_session_online(&mut online, &self.peer_key);
+        }
+        let mut state = self
+            .controller
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        state.host_sessions = state.host_sessions.saturating_sub(1);
+        if state.host_sessions == 0 && state.hosting {
+            state.host_status = "Hosting (no active viewers)".to_string();
+        }
+        state.log(format!("Viewer disconnected: {}", self.peer_name));
+    }
+}
+
+/// Host-side topology mirror updated on hotplug events so monitor resolution
+/// and `DisplayTopology` pushes never use the stale session-start topology.
+struct HostTopologyMirror {
+    current: DisplayTopology,
+    generation: u64,
+}
+
+impl HostTopologyMirror {
+    fn new(topology: DisplayTopology) -> Self {
+        Self {
+            generation: topology.generation,
+            current: topology,
+        }
+    }
+
+    fn update(&mut self, latest: DisplayTopology) -> bool {
+        if latest.generation == self.generation {
+            return false;
+        }
+        self.generation = latest.generation;
+        self.current = latest;
+        true
+    }
+
+    fn resolve(&self, wire_id: u8) -> Option<MonitorId> {
+        resolve_wire_monitor(&self.current, wire_id)
+    }
+}
+
 struct MonitorStreamHandle {
-    stream_task: tokio::task::JoinHandle<()>,
     stop: Arc<AtomicBool>,
+    cancel: tokio::sync::watch::Sender<bool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -242,6 +280,42 @@ impl SurfaceRoute {
         match self {
             Self::Main => registry.main.clone(),
             Self::Monitor { shared, .. } => shared.clone(),
+        }
+    }
+
+    fn is_main(&self) -> bool {
+        matches!(self, Self::Main)
+    }
+}
+
+/// Update pointer-normalization video geometry only for the main viewer
+/// window; secondary monitor windows must never overwrite the main window's
+/// aspect ratio / letterbox size.
+fn apply_video_size(route: &SurfaceRoute, bridge: &BridgeState, size: (u32, u32)) {
+    if route.is_main() {
+        bridge.update_video_size(size);
+    }
+}
+
+/// Unique host pipeline subscription key per accepted connection. Multiple
+/// connections from the same peer (main + one per monitor window) must not
+/// overwrite each other's sinks.
+fn viewer_key_for_connection(peer_key: &str, connection_stable_id: usize) -> String {
+    format!("{peer_key}#{connection_stable_id}")
+}
+
+fn register_host_session_online(online: &mut HashMap<String, u32>, peer_key: &str) {
+    *online.entry(peer_key.to_string()).or_insert(0) =
+        online.get(peer_key).copied().unwrap_or(0).saturating_add(1);
+}
+
+/// Saturating decrement that removes zero entries; safe even if `stop_host()`
+/// already cleared the online map while the session was active.
+fn unregister_host_session_online(online: &mut HashMap<String, u32>, peer_key: &str) {
+    if let Some(count) = online.get_mut(peer_key) {
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            online.remove(peer_key);
         }
     }
 }
@@ -316,7 +390,8 @@ pub struct DesktopController {
     online: Mutex<HashMap<String, u32>>,
     registry: Arc<ViewportRegistry>,
     telemetry: Arc<Mutex<Telemetry>>,
-    codec_name: Mutex<String>,
+    viewer_generation: AtomicU64,
+    viewer_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     router: Mutex<InputRouter>,
     bridge: Arc<BridgeState>,
     video_size: Arc<Mutex<(u32, u32)>>,
@@ -332,10 +407,22 @@ struct PendingMonitorWindow {
     monitor_id: u8,
     shared: Arc<ViewportShared>,
     controller: Arc<DesktopController>,
-    ready: Option<Arc<AtomicBool>>,
+    /// 0 = pending, 1 = component took context, 2 = window creation failed.
+    status: Arc<std::sync::atomic::AtomicU8>,
 }
 
 static MONITOR_WINDOW_SLOT: Mutex<Option<PendingMonitorWindow>> = Mutex::new(None);
+static MONITOR_WINDOW_READY: std::sync::Condvar = std::sync::Condvar::new();
+
+/// Non-blocking join: hand the thread handle to a tiny reaper so neither the
+/// UI thread nor a Tokio worker waits on window teardown.
+fn reap_join(join: std::thread::JoinHandle<()>) {
+    let _ = std::thread::Builder::new()
+        .name("rustmote-reap".to_string())
+        .spawn(move || {
+            let _ = join.join();
+        });
+}
 
 /// Context consumed by the `MonitorWindowRoot` component when its window loads.
 pub struct MonitorWindowContext {
@@ -352,9 +439,8 @@ pub fn take_monitor_window_context() -> Option<MonitorWindowContext> {
         .lock()
         .unwrap_or_else(|p| p.into_inner());
     let pending = guard.take()?;
-    if let Some(ready) = pending.ready {
-        ready.store(true, Ordering::Release);
-    }
+    pending.status.store(1, Ordering::Release);
+    MONITOR_WINDOW_READY.notify_all();
     Some(MonitorWindowContext {
         monitor_id: pending.monitor_id,
         shared: pending.shared,
@@ -390,7 +476,6 @@ impl DesktopController {
             viewer: ViewerUi::default(),
             logs: Vec::new(),
             minimize_to_tray: false,
-            sas: None,
         };
         state.log(format!("Device endpoint: {}", short_id(&endpoint_id)));
         Ok(Arc::new(Self {
@@ -406,7 +491,8 @@ impl DesktopController {
             online: Mutex::new(HashMap::new()),
             registry: Arc::new(ViewportRegistry::new()),
             telemetry: Arc::new(Mutex::new(Telemetry::new())),
-            codec_name: Mutex::new("unknown".to_string()),
+            viewer_generation: AtomicU64::new(0),
+            viewer_cancel: Mutex::new(None),
             router: Mutex::new(InputRouter::new()),
             bridge,
             video_size: Arc::new(Mutex::new((0, 0))),
@@ -462,12 +548,15 @@ impl DesktopController {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut viewer = state.viewer.clone();
         viewer.open_monitor_windows = self.registry.monitor_ids();
-        viewer.hud = self
-            .telemetry
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
         viewer.viewport = self.registry.main.metrics();
+        {
+            let mut telemetry = self.telemetry.lock().unwrap_or_else(|p| p.into_inner());
+            telemetry.apply_viewport(
+                viewer.viewport.frames_rendered,
+                viewer.viewport.last_render_us,
+            );
+            viewer.hud = telemetry.clone();
+        }
         viewer.raw_scancode = self
             .router
             .lock()
@@ -491,7 +580,6 @@ impl DesktopController {
             logs: state.logs.clone(),
             minimize_to_tray: state.minimize_to_tray,
             input_mode_label,
-            sas: state.sas,
         }
     }
 
@@ -854,13 +942,13 @@ impl DesktopController {
         let pin = pin.trim().to_string();
         self.abort_viewer();
         self.begin_viewer_teardown_state(Some(host_id.to_string()));
+        let (generation, mut cancel_rx) = self.new_viewer_attempt();
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.viewer.connecting = true;
             state.viewer.connected = false;
             state.viewer.status = "Pairing with PIN…".to_string();
             state.viewer.sas = None;
-            state.sas = None;
             state.log(format!(
                 "Pairing with {} via 6-digit PIN",
                 short_id(&host_id.to_string())
@@ -871,48 +959,58 @@ impl DesktopController {
             let endpoint = match controller.ensure_endpoint_async().await {
                 Ok(endpoint) => endpoint,
                 Err(err) => {
-                    controller.viewer_failed(format!("bind endpoint: {err}"));
+                    controller.viewer_failed_if_current(generation, format!("bind endpoint: {err}"));
                     return;
                 }
             };
             let local_id = endpoint.id();
-            let dial = tokio::time::timeout(
-                DIAL_TIMEOUT,
-                endpoint
-                    .endpoint()
-                    .connect(EndpointAddr::new(host_id), ALPN_PAIR),
-            )
-            .await;
+            let dial = tokio::select! {
+                _ = wait_viewer_cancel(&mut cancel_rx) => return,
+                result = tokio::time::timeout(
+                    DIAL_TIMEOUT,
+                    endpoint
+                        .endpoint()
+                        .connect(EndpointAddr::new(host_id), ALPN_PAIR),
+                ) => result,
+            };
             let conn = match dial {
                 Ok(Ok(conn)) => conn,
                 Ok(Err(err)) => {
-                    controller.viewer_failed(format!("pairing connect: {err}"));
+                    controller.viewer_failed_if_current(generation, format!("pairing connect: {err}"));
                     return;
                 }
                 Err(_) => {
-                    controller.viewer_failed("pairing connect timed out".to_string());
+                    controller.viewer_failed_if_current(
+                        generation,
+                        "pairing connect timed out".to_string(),
+                    );
                     return;
                 }
             };
             let notify = controller.clone();
-            let outcome = pair_with_pin(
-                &conn,
-                local_id,
-                DEFAULT_DEVICE_NAME,
-                OsKind::Windows,
-                &pin,
-                move |sas| notify.on_viewer_sas(sas.0),
-            )
-            .await;
+            let outcome = tokio::select! {
+                _ = wait_viewer_cancel(&mut cancel_rx) => {
+                    conn.close(VarInt::from_u32(0), b"cancelled");
+                    return;
+                }
+                outcome = pair_with_pin(
+                    &conn,
+                    local_id,
+                    DEFAULT_DEVICE_NAME,
+                    OsKind::Windows,
+                    &pin,
+                    move |sas| notify.on_viewer_sas(sas.0),
+                ) => outcome,
+            };
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(err) => {
-                    controller.viewer_failed(format!("pairing failed: {err}"));
+                    controller.viewer_failed_if_current(generation, format!("pairing failed: {err}"));
                     return;
                 }
             };
             if let Err(err) = controller.store_paired_peer(outcome.peer) {
-                controller.viewer_failed(format!("persist ACL: {err}"));
+                controller.viewer_failed_if_current(generation, format!("persist ACL: {err}"));
                 return;
             }
             let host_name = controller.peer_name(&host_id);
@@ -921,7 +1019,13 @@ impl DesktopController {
                 host_name, outcome.sas.0
             ));
             controller
-                .run_viewer_connection(host_id, host_name, SurfaceRoute::Main)
+                .run_viewer_connection(
+                    host_id,
+                    host_name,
+                    SurfaceRoute::Main,
+                    generation,
+                    cancel_rx,
+                )
                 .await;
         });
         *self.viewer_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
@@ -942,6 +1046,7 @@ impl DesktopController {
             .map_err(|err| format!("invalid QR address: {err}"))?;
         self.abort_viewer();
         self.begin_viewer_teardown_state(Some(host_id.to_string()));
+        let (generation, mut cancel_rx) = self.new_viewer_attempt();
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.viewer.connecting = true;
@@ -958,49 +1063,67 @@ impl DesktopController {
             let endpoint = match controller.ensure_endpoint_async().await {
                 Ok(endpoint) => endpoint,
                 Err(err) => {
-                    controller.viewer_failed(format!("bind endpoint: {err}"));
+                    controller.viewer_failed_if_current(generation, format!("bind endpoint: {err}"));
                     return;
                 }
             };
             let local_id = endpoint.id();
-            let dial =
-                tokio::time::timeout(DIAL_TIMEOUT, endpoint.endpoint().connect(addr, ALPN_PAIR))
-                    .await;
+            let dial = tokio::select! {
+                _ = wait_viewer_cancel(&mut cancel_rx) => return,
+                result = tokio::time::timeout(
+                    DIAL_TIMEOUT,
+                    endpoint.endpoint().connect(addr, ALPN_PAIR),
+                ) => result,
+            };
             let conn = match dial {
                 Ok(Ok(conn)) => conn,
                 Ok(Err(err)) => {
-                    controller.viewer_failed(format!("pairing connect: {err}"));
+                    controller.viewer_failed_if_current(generation, format!("pairing connect: {err}"));
                     return;
                 }
                 Err(_) => {
-                    controller.viewer_failed("pairing connect timed out".to_string());
+                    controller.viewer_failed_if_current(
+                        generation,
+                        "pairing connect timed out".to_string(),
+                    );
                     return;
                 }
             };
             let notify = controller.clone();
-            let outcome = pair_with_qr(
-                &conn,
-                local_id,
-                DEFAULT_DEVICE_NAME,
-                OsKind::Windows,
-                &payload,
-                move |sas| notify.on_viewer_sas(sas.0),
-            )
-            .await;
+            let outcome = tokio::select! {
+                _ = wait_viewer_cancel(&mut cancel_rx) => {
+                    conn.close(VarInt::from_u32(0), b"cancelled");
+                    return;
+                }
+                outcome = pair_with_qr(
+                    &conn,
+                    local_id,
+                    DEFAULT_DEVICE_NAME,
+                    OsKind::Windows,
+                    &payload,
+                    move |sas| notify.on_viewer_sas(sas.0),
+                ) => outcome,
+            };
             let outcome = match outcome {
                 Ok(outcome) => outcome,
                 Err(err) => {
-                    controller.viewer_failed(format!("pairing failed: {err}"));
+                    controller.viewer_failed_if_current(generation, format!("pairing failed: {err}"));
                     return;
                 }
             };
             let host_name = outcome.peer.display_name.clone();
             if let Err(err) = controller.store_paired_peer(outcome.peer) {
-                controller.viewer_failed(format!("persist ACL: {err}"));
+                controller.viewer_failed_if_current(generation, format!("persist ACL: {err}"));
                 return;
             }
             controller
-                .run_viewer_connection(host_id, host_name, SurfaceRoute::Main)
+                .run_viewer_connection(
+                    host_id,
+                    host_name,
+                    SurfaceRoute::Main,
+                    generation,
+                    cancel_rx,
+                )
                 .await;
         });
         *self.viewer_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
@@ -1021,6 +1144,7 @@ impl DesktopController {
         };
         self.abort_viewer();
         self.begin_viewer_teardown_state(Some(peer_id.to_string()));
+        let (generation, cancel_rx) = self.new_viewer_attempt();
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.viewer.connecting = true;
@@ -1030,19 +1154,58 @@ impl DesktopController {
         let controller = self.clone();
         let handle = self.runtime.spawn(async move {
             controller
-                .run_viewer_connection(peer_id, name, SurfaceRoute::Main)
+                .run_viewer_connection(
+                    peer_id,
+                    name,
+                    SurfaceRoute::Main,
+                    generation,
+                    cancel_rx,
+                )
                 .await;
         });
         *self.viewer_task.lock().unwrap_or_else(|p| p.into_inner()) = Some(handle);
         Ok(())
     }
 
+    /// Start a new viewer attempt generation; previous attempts are cancelled
+    /// and their cleanup cannot touch the new session's state.
+    fn new_viewer_attempt(&self) -> (u64, tokio::sync::watch::Receiver<bool>) {
+        let generation = self.viewer_generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        *self
+            .viewer_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(cancel_tx);
+        (generation, cancel_rx)
+    }
+
+    fn is_current_viewer(&self, generation: u64) -> bool {
+        self.viewer_generation.load(Ordering::Acquire) == generation
+    }
+
+    fn cancel_viewer_attempt(&self) {
+        self.viewer_generation.fetch_add(1, Ordering::AcqRel);
+        if let Some(tx) = self
+            .viewer_cancel
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            let _ = tx.send(true);
+        }
+    }
+
     fn on_viewer_sas(&self, sas: u16) {
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.viewer.sas = Some(sas);
-            state.sas = Some(sas);
             state.viewer.status = format!("Verify SAS {:04} on the host", sas);
+        }
+    }
+
+    fn viewer_failed_if_current(&self, generation: u64, reason: String) {
+        if self.is_current_viewer(generation) {
+            self.viewer_failed(reason);
         }
     }
 
@@ -1054,8 +1217,10 @@ impl DesktopController {
             state.viewer.status = reason.clone();
             state.log(reason);
         }
-        self.bridge.active.store(false, Ordering::Release);
+        self.bridge.set_active(false);
         self.bridge.set_pointer_capture(false, 0, (0, 0));
+        self.bridge
+            .set_footer_logical_height(viewport_footer_height(false));
     }
 
     fn store_paired_peer(&self, peer: PairedPeer) -> Result<(), String> {
@@ -1079,7 +1244,6 @@ impl DesktopController {
         state.viewer = ViewerUi::default();
         state.viewer.raw_scancode = raw;
         state.viewer.peer_id = peer_id.unwrap_or_default();
-        state.sas = None;
         self.telemetry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1093,26 +1257,26 @@ impl DesktopController {
                 InputModeLabel::UnicodeIme
             });
         self.registry.main.clear();
-        self.bridge.active.store(false, Ordering::Release);
+        self.bridge.set_active(false);
         self.bridge.set_pointer_capture(false, 0, (0, 0));
+        self.bridge
+            .set_footer_logical_height(viewport_footer_height(false));
     }
 
     fn abort_viewer(&self) {
-        if let Some(handle) = self
-            .viewer_task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            handle.abort();
-        }
+        // Cooperative cancel: the active task closes its connection and joins
+        // its decode thread off the async worker; the generation bump stops
+        // any late cleanup from touching the next session.
+        self.cancel_viewer_attempt();
         *self.viewer_io.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let monitor_ids = self.close_all_monitor_windows();
         for id in monitor_ids {
             self.registry.unregister_monitor(id);
         }
-        self.bridge.active.store(false, Ordering::Release);
+        self.bridge.set_active(false);
         self.bridge.set_pointer_capture(false, 0, (0, 0));
+        self.bridge
+            .set_footer_logical_height(viewport_footer_height(false));
     }
 
     pub fn disconnect_viewer(&self) {
@@ -1122,7 +1286,6 @@ impl DesktopController {
         state.viewer = ViewerUi::default();
         state.viewer.raw_scancode = raw;
         state.viewer.status = "Disconnected".to_string();
-        state.sas = None;
         state.log("Viewer disconnected");
     }
 
@@ -1137,9 +1300,6 @@ impl DesktopController {
     // -- Monitor switching & multi-window --------------------------------
 
     pub fn select_monitor(&self, wire_id: u8) {
-        if wire_id == 0 {
-            return;
-        }
         let (max_w, max_h) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state
@@ -1275,14 +1435,16 @@ impl DesktopController {
                 })
                 .unwrap_or((1920, 1080))
         };
-        let stream_task = self.runtime.spawn(async move {
+        let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        self.runtime.spawn(async move {
             controller
-                .run_monitor_session(peer_id, target, monitor_id, (max_w, max_h))
+                .run_monitor_session(peer_id, target, monitor_id, (max_w, max_h), cancel_rx)
                 .await;
         });
 
         let stop = Arc::new(AtomicBool::new(false));
-        let ready = Arc::new(AtomicBool::new(false));
+        let status = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let armed = Arc::new(AtomicBool::new(false));
         {
             let mut slot = MONITOR_WINDOW_SLOT
                 .lock()
@@ -1291,14 +1453,15 @@ impl DesktopController {
                 monitor_id,
                 shared: shared.clone(),
                 controller: self.clone(),
-                ready: Some(ready.clone()),
+                status: status.clone(),
             });
         }
         let controller = self.clone();
         let thread_stop = stop.clone();
-        let thread_ready = ready.clone();
+        let thread_status = status.clone();
+        let thread_armed = armed.clone();
         let title_owned = title.to_string();
-        let join = std::thread::Builder::new()
+        let join = match std::thread::Builder::new()
             .name(format!("rustmote-mon-{monitor_id}"))
             .spawn(move || {
                 let options = nsh_platform_windows::AppOptions {
@@ -1311,20 +1474,27 @@ impl DesktopController {
                     Ok(view) => view,
                     Err(err) => {
                         controller.log(format!("Monitor window create failed: {err}"));
-                        // Let the opener publish its map entry first.
-                        std::thread::sleep(Duration::from_millis(60));
-                        controller.on_monitor_window_closed(monitor_id);
+                        thread_status.store(2, Ordering::Release);
+                        MONITOR_WINDOW_READY.notify_all();
                         return;
                     }
                 };
                 view.load(nsh_platform_windows::App::Rust(
                     nsh_platform_windows::Root::of::<crate::MonitorWindowRoot>(),
                 ));
-                for _ in 0..500 {
-                    if thread_ready.load(Ordering::Acquire) {
+                // Wait (bounded) for the opener to publish `monitor_windows`;
+                // an aborted/armed window exits before ever showing.
+                for _ in 0..250 {
+                    if thread_armed.load(Ordering::Acquire) {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(10));
+                    if thread_status.load(Ordering::Acquire) == 2 {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                if thread_status.load(Ordering::Acquire) == 2 {
+                    return;
                 }
                 view.show();
                 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1352,16 +1522,57 @@ impl DesktopController {
                 }
                 view.stop();
                 controller.on_monitor_window_closed(monitor_id);
-            })
-            .map_err(|err| format!("spawn monitor window thread: {err}"))?;
+            }) {
+            Ok(join) => join,
+            Err(err) => {
+                *MONITOR_WINDOW_SLOT
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner()) = None;
+                status.store(2, Ordering::Release);
+                let _ = cancel_tx.send(true);
+                self.registry.unregister_monitor(monitor_id);
+                return Err(format!("spawn monitor window thread: {err}"));
+            }
+        };
 
-        // Wait until the new window's component consumed its context so the
-        // next window in a multi-monitor loop sees a fresh handoff slot.
-        for _ in 0..500 {
-            if ready.load(Ordering::Acquire) {
+        // Wait until the new window's component consumed its context (or
+        // creation failed) so the next window in a multi-monitor loop sees a
+        // fresh handoff slot. Condvar wakeups keep this near-instant.
+        let mut slot = MONITOR_WINDOW_SLOT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        while status.load(Ordering::Acquire) == 0 {
+            let (guard, wait) = MONITOR_WINDOW_READY
+                .wait_timeout(slot, Duration::from_millis(250))
+                .unwrap_or_else(|p| p.into_inner());
+            slot = guard;
+            if wait.timed_out() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(slot);
+        let state = status.load(Ordering::Acquire);
+        if state == 0 {
+            // Timeout: reclaim the pending slot, stop the stream and let the
+            // window thread exit as soon as it observes status 2.
+            *MONITOR_WINDOW_SLOT
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            status.store(2, Ordering::Release);
+            MONITOR_WINDOW_READY.notify_all();
+            let _ = cancel_tx.send(true);
+            self.registry.unregister_monitor(monitor_id);
+            reap_join(join);
+            return Err("monitor window did not initialise in time".to_string());
+        }
+        if state == 2 {
+            *MONITOR_WINDOW_SLOT
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = None;
+            let _ = cancel_tx.send(true);
+            self.registry.unregister_monitor(monitor_id);
+            reap_join(join);
+            return Err("monitor window creation failed".to_string());
         }
         self.monitor_windows
             .lock()
@@ -1369,11 +1580,12 @@ impl DesktopController {
             .insert(
                 monitor_id,
                 MonitorStreamHandle {
-                    stream_task,
                     stop,
+                    cancel: cancel_tx,
                     join: Some(join),
                 },
             );
+        armed.store(true, Ordering::Release);
         self.log(format!("Opened monitor window for monitor {monitor_id}"));
         Ok(())
     }
@@ -1385,11 +1597,12 @@ impl DesktopController {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&monitor_id);
         if let Some(mut handle) = removed {
-            handle.stream_task.abort();
+            handle.stop.store(true, Ordering::Release);
+            let _ = handle.cancel.send(true);
             if let Some(join) = handle.join.take()
                 && join.thread().id() != std::thread::current().id()
             {
-                let _ = join.join();
+                reap_join(join);
             }
         }
         self.registry.unregister_monitor(monitor_id);
@@ -1405,14 +1618,13 @@ impl DesktopController {
             return false;
         };
         handle.stop.store(true, Ordering::Release);
-        handle.stream_task.abort();
+        let _ = handle.cancel.send(true);
         if let Some(join) = handle.join.take() {
-            let _ = join.join();
+            reap_join(join);
         }
         self.registry.unregister_monitor(monitor_id);
         true
     }
-
     fn close_all_monitor_windows(&self) -> Vec<u8> {
         let ids: Vec<u8> = self
             .monitor_windows
@@ -1440,6 +1652,17 @@ impl DesktopController {
             next
         };
         self.bridge.set_raw_scancode(enabled);
+        if self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .viewer
+            .connected
+        {
+            let _ = self.send_viewer_control(ControlMsg::InputMode {
+                raw_scancode: enabled,
+            });
+        }
         self.telemetry
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1465,6 +1688,8 @@ impl DesktopController {
             state.viewer.hud_visible = !state.viewer.hud_visible;
             state.viewer.hud_visible
         };
+        self.bridge
+            .set_footer_logical_height(viewport_footer_height(visible));
         self.log(if visible {
             "Telemetry HUD shown (Ctrl+Alt+Shift+D)"
         } else {
@@ -1599,38 +1824,54 @@ impl DesktopController {
         peer_id: EndpointId,
         host_name: String,
         route: SurfaceRoute,
+        generation: u64,
+        mut cancel: tokio::sync::watch::Receiver<bool>,
     ) {
         let endpoint = match self.ensure_endpoint_async().await {
             Ok(endpoint) => endpoint,
             Err(err) => {
-                self.viewer_failed(format!("bind endpoint: {err}"));
+                self.viewer_failed_if_current(generation, format!("bind endpoint: {err}"));
                 return;
             }
         };
-        let dial = tokio::time::timeout(
-            DIAL_TIMEOUT,
-            endpoint
-                .endpoint()
-                .connect(EndpointAddr::new(peer_id), ALPN_SESSION),
-        )
-        .await;
+        let dial = tokio::select! {
+            _ = wait_viewer_cancel(&mut cancel) => return,
+            result = tokio::time::timeout(
+                DIAL_TIMEOUT,
+                endpoint
+                    .endpoint()
+                    .connect(EndpointAddr::new(peer_id), ALPN_SESSION),
+            ) => result,
+        };
         let conn = match dial {
             Ok(Ok(conn)) => conn,
             Ok(Err(err)) => {
-                self.viewer_failed(format!("session connect: {err}"));
+                self.viewer_failed_if_current(generation, format!("session connect: {err}"));
                 return;
             }
             Err(_) => {
-                self.viewer_failed("session connect timed out".to_string());
+                self.viewer_failed_if_current(
+                    generation,
+                    "session connect timed out".to_string(),
+                );
                 return;
             }
         };
-        let mut io = match SessionIo::open_client(conn.clone()).await {
-            Ok(io) => io,
-            Err(err) => {
-                self.viewer_failed(format!("open control stream: {err}"));
+        let mut io = tokio::select! {
+            _ = wait_viewer_cancel(&mut cancel) => {
+                conn.close(VarInt::from_u32(0), b"cancelled");
                 return;
             }
+            result = SessionIo::open_client(conn.clone()) => match result {
+                Ok(io) => io,
+                Err(err) => {
+                    self.viewer_failed_if_current(
+                        generation,
+                        format!("open control stream: {err}"),
+                    );
+                    return;
+                }
+            },
         };
         let hello = ControlMsg::Hello {
             proto_version: PROTO_VERSION,
@@ -1639,29 +1880,43 @@ impl DesktopController {
             capabilities: HostCapabilities::empty(),
         };
         if let Err(err) = io.send_control(&hello).await {
-            self.viewer_failed(format!("send hello: {err}"));
+            self.viewer_failed_if_current(generation, format!("send hello: {err}"));
+            conn.close(VarInt::from_u32(0), b"hello failed");
             return;
         }
-        let host_capabilities =
-            match tokio::time::timeout(HANDSHAKE_TIMEOUT, io.recv_control()).await {
-                Ok(Ok(ControlMsg::Hello {
-                    device_name,
-                    capabilities,
-                    ..
-                })) => (device_name, capabilities),
+        let host_capabilities = tokio::select! {
+            _ = wait_viewer_cancel(&mut cancel) => {
+                conn.close(VarInt::from_u32(0), b"cancelled");
+                return;
+            }
+            result = tokio::time::timeout(HANDSHAKE_TIMEOUT, io.recv_control()) => match result {
+                Ok(Ok(ControlMsg::Hello { device_name, capabilities, .. })) => {
+                    (device_name, capabilities)
+                }
                 Ok(Ok(_)) => {
-                    self.viewer_failed("host did not send Hello".to_string());
+                    self.viewer_failed_if_current(generation, "host did not send Hello".to_string());
+                    conn.close(VarInt::from_u32(0), b"bad hello");
                     return;
                 }
                 Ok(Err(err)) => {
-                    self.viewer_failed(format!("session handshake: {err}"));
+                    self.viewer_failed_if_current(generation, format!("session handshake: {err}"));
+                    conn.close(VarInt::from_u32(0), b"handshake failed");
                     return;
                 }
                 Err(_) => {
-                    self.viewer_failed("session handshake timed out".to_string());
+                    self.viewer_failed_if_current(
+                        generation,
+                        "session handshake timed out".to_string(),
+                    );
+                    conn.close(VarInt::from_u32(0), b"handshake timeout");
                     return;
                 }
-            };
+            },
+        };
+        if !self.is_current_viewer(generation) {
+            conn.close(VarInt::from_u32(0), b"superseded");
+            return;
+        }
         let (remote_name, capabilities) = host_capabilities;
         let final_name = if remote_name.trim().is_empty() {
             host_name
@@ -1671,6 +1926,21 @@ impl DesktopController {
 
         let (mut tx, mut rx, dgrams) = io.into_split();
         let (control_tx, mut control_rx) = mpsc::unbounded_channel::<ControlMsg>();
+        let raw_scancode = self
+            .router
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .raw_scancode();
+        if tx
+            .send_control(&ControlMsg::InputMode {
+                raw_scancode,
+            })
+            .await
+            .is_err()
+        {
+            conn.close(VarInt::from_u32(0), b"input mode failed");
+            return;
+        }
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.viewer.connecting = false;
@@ -1680,22 +1950,16 @@ impl DesktopController {
             state.viewer.host_capabilities = capabilities.bits();
             state.viewer.status = format!("Connected to {final_name}");
             state.viewer.sas = None;
-            state.sas = None;
             state.log(format!("Session established with {final_name}"));
         }
         *self.viewer_io.lock().unwrap_or_else(|p| p.into_inner()) = Some(ViewerIo {
             control_tx: control_tx.clone(),
         });
-        self.bridge.active.store(true, Ordering::Release);
+        self.bridge.set_active(true);
         {
             let mut telemetry = self.telemetry.lock().unwrap_or_else(|p| p.into_inner());
             telemetry.reset_session();
-            let raw = self
-                .router
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .raw_scancode();
-            telemetry.set_input_mode(if raw {
+            telemetry.set_input_mode(if raw_scancode {
                 InputModeLabel::RawScancode
             } else {
                 InputModeLabel::UnicodeIme
@@ -1705,6 +1969,8 @@ impl DesktopController {
 
         // Decode worker thread owns the Media Foundation MFT / D3D11 device.
         let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(4);
+        let flush_pending = Arc::new(AtomicBool::new(false));
+        let decode_flush = flush_pending.clone();
         let decode_route = route.clone();
         let decode_controller = self.clone();
         let registry = self.registry.clone();
@@ -1714,17 +1980,9 @@ impl DesktopController {
         let decode_thread = std::thread::Builder::new()
             .name("rustmote-decode".to_string())
             .spawn(move || {
+                let _com = rustmote_media::win_decode::ComMtaGuard::init();
                 let mut decoder = match WinH264Decoder::new(DecodeConfig::default()) {
                     Ok(decoder) => {
-                        decode_controller
-                            .codec_name
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .clone_from(&format!(
-                                "{} ({})",
-                                decoder.decoder_name(),
-                                decoder.kind()
-                            ));
                         decode_controller
                             .telemetry
                             .lock()
@@ -1743,6 +2001,9 @@ impl DesktopController {
                     }
                 };
                 while let Ok(job) = decode_rx.recv() {
+                    if decode_flush.swap(false, Ordering::AcqRel) {
+                        let _ = decoder.flush();
+                    }
                     match job {
                         DecodeJob::Flush => {
                             let _ = decoder.flush();
@@ -1760,6 +2021,14 @@ impl DesktopController {
                             match decoder.decode(&frame.data, meta) {
                                 Ok(frames) => {
                                     for decoded in frames {
+                                        // A superseded session's decode thread
+                                        // must never publish stale frames into the
+                                        // next session's viewport.
+                                        if decode_route.is_main()
+                                            && !decode_controller.is_current_viewer(generation)
+                                        {
+                                            continue;
+                                        }
                                         let width = decoded.meta.width;
                                         let height = decoded.meta.height;
                                         let shared = match &decode_route {
@@ -1767,11 +2036,15 @@ impl DesktopController {
                                             SurfaceRoute::Monitor { shared, .. } => shared.clone(),
                                         };
                                         let _ = shared.submit_decoded(decoded);
-                                        if let Ok(mut size) = video_size.lock() {
-                                            *size = (width, height);
-                                        }
-                                        bridge.update_video_size((width, height));
-                                        if is_main {
+                                        if decode_route.is_main() {
+                                            if let Ok(mut size) = video_size.lock() {
+                                                *size = (width, height);
+                                            }
+                                            apply_video_size(
+                                                &decode_route,
+                                                &bridge,
+                                                (width, height),
+                                            );
                                             let decode_ms =
                                                 started.elapsed().as_secs_f32() * 1000.0;
                                             decode_controller
@@ -1779,6 +2052,30 @@ impl DesktopController {
                                                 .lock()
                                                 .unwrap_or_else(|p| p.into_inner())
                                                 .on_frame_decoded(Some(decode_ms), (width, height));
+                                        }
+                                        // If D3D12 import fails at runtime, switch
+                                        // permanently to CPU NV12 so the viewer never
+                                        // stays black.
+                                        if decoder.kind()
+                                            == rustmote_media::DecoderKind::MediaFoundationHw
+                                            && let Some(err) =
+                                                shared.metrics().last_import_error.clone()
+                                        {
+                                            let _ = decoder.force_software_fallback(format!(
+                                                "shared texture import failed: {err}"
+                                            ));
+                                            decode_controller
+                                                .telemetry
+                                                .lock()
+                                                .unwrap_or_else(|p| p.into_inner())
+                                                .set_codec(format!(
+                                                    "{} ({})",
+                                                    decoder.decoder_name(),
+                                                    decoder.kind()
+                                                ));
+                                            decode_controller.log(format!(
+                                                "Hardware shared texture import failed; fell back to OpenH264 ({err})"
+                                            ));
                                         }
                                     }
                                 }
@@ -1819,6 +2116,7 @@ impl DesktopController {
         loop {
             tokio::select! {
                 biased;
+                _ = wait_viewer_cancel(&mut cancel) => break,
                 Some(msg) = control_rx.recv() => {
                     if tx.send_control(&msg).await.is_err() {
                         break;
@@ -1856,6 +2154,9 @@ impl DesktopController {
                         DatagramKind::VideoChunk | DatagramKind::VideoFec => {
                             let outcome = reassembler.push(datagram, Instant::now());
                             if outcome.flush_decoder {
+                                // Guaranteed flush: a flag checked before the next
+                                // decode job even if the bounded channel is full.
+                                flush_pending.store(true, Ordering::Release);
                                 let _ = decode_tx.try_send(DecodeJob::Flush);
                                 cursor_assembler.reset();
                             }
@@ -1936,12 +2237,21 @@ impl DesktopController {
         drop(decode_tx);
         conn.close(VarInt::from_u32(0), b"closed");
         if let Some(join) = decode_thread {
-            let _ = join.join();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = join.join();
+            })
+            .await;
+        }
+        // A superseded session must never clear the next session's UI state.
+        if !self.is_current_viewer(generation) {
+            return;
         }
         if is_main {
             *self.viewer_io.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            self.bridge.active.store(false, Ordering::Release);
+            self.bridge.set_active(false);
             self.bridge.set_pointer_capture(false, 0, (0, 0));
+            self.bridge
+                .set_footer_logical_height(viewport_footer_height(false));
             {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.viewer.connected = false;
@@ -1967,6 +2277,7 @@ impl DesktopController {
         route: SurfaceRoute,
         monitor_id: u8,
         max: (u16, u16),
+        mut cancel: tokio::sync::watch::Receiver<bool>,
     ) {
         let endpoint = match self.ensure_endpoint_async().await {
             Ok(endpoint) => endpoint,
@@ -1975,13 +2286,15 @@ impl DesktopController {
                 return;
             }
         };
-        let dial = tokio::time::timeout(
-            DIAL_TIMEOUT,
-            endpoint
-                .endpoint()
-                .connect(EndpointAddr::new(peer_id), ALPN_SESSION),
-        )
-        .await;
+        let dial = tokio::select! {
+            _ = wait_viewer_cancel(&mut cancel) => return,
+            result = tokio::time::timeout(
+                DIAL_TIMEOUT,
+                endpoint
+                    .endpoint()
+                    .connect(EndpointAddr::new(peer_id), ALPN_SESSION),
+            ) => result,
+        };
         let conn = match dial {
             Ok(Ok(conn)) => conn,
             Ok(Err(err)) => {
@@ -1993,12 +2306,19 @@ impl DesktopController {
                 return;
             }
         };
-        let mut io = match SessionIo::open_client(conn.clone()).await {
-            Ok(io) => io,
-            Err(err) => {
-                self.log(format!("Monitor {monitor_id} stream: {err}"));
+        let mut io = tokio::select! {
+            _ = wait_viewer_cancel(&mut cancel) => {
+                conn.close(VarInt::from_u32(0), b"cancelled");
                 return;
             }
+            result = SessionIo::open_client(conn.clone()) => match result {
+                Ok(io) => io,
+                Err(err) => {
+                    self.log(format!("Monitor {monitor_id} stream: {err}"));
+                    conn.close(VarInt::from_u32(0), b"open failed");
+                    return;
+                }
+            },
         };
         let hello = ControlMsg::Hello {
             proto_version: PROTO_VERSION,
@@ -2006,15 +2326,24 @@ impl DesktopController {
             os_kind: OsKind::Windows,
             capabilities: HostCapabilities::empty(),
         };
-        if io.send_control(&hello).await.is_err() {
+        let hello_sent = tokio::select! {
+            _ = wait_viewer_cancel(&mut cancel) => false,
+            result = io.send_control(&hello) => result.is_ok(),
+        };
+        if !hello_sent {
+            conn.close(VarInt::from_u32(0), b"hello failed");
             return;
         }
-        match tokio::time::timeout(HANDSHAKE_TIMEOUT, io.recv_control()).await {
-            Ok(Ok(ControlMsg::Hello { .. })) => {}
-            _ => {
-                conn.close(VarInt::from_u32(2), b"handshake failed");
-                return;
-            }
+        let hello_ack = tokio::select! {
+            _ = wait_viewer_cancel(&mut cancel) => None,
+            result = tokio::time::timeout(HANDSHAKE_TIMEOUT, io.recv_control()) => match result {
+                Ok(Ok(ControlMsg::Hello { .. })) => Some(true),
+                _ => Some(false),
+            },
+        };
+        if hello_ack != Some(true) {
+            conn.close(VarInt::from_u32(2), b"handshake failed");
+            return;
         }
         let (mut tx, mut rx, dgrams) = io.into_split();
         let select = ControlMsg::SelectMonitor {
@@ -2023,21 +2352,31 @@ impl DesktopController {
             max_height: max.1.max(2),
             target_fps: 60,
         };
-        if tx.send_control(&select).await.is_err() {
+        let select_sent = tokio::select! {
+            _ = wait_viewer_cancel(&mut cancel) => false,
+            result = tx.send_control(&select) => result.is_ok(),
+        };
+        if !select_sent {
+            conn.close(VarInt::from_u32(0), b"cancelled");
             return;
         }
         let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(4);
+        let flush_pending = Arc::new(AtomicBool::new(false));
+        let decode_flush = flush_pending.clone();
         let decode_route = route.clone();
         let registry_for_decode = self.registry.clone();
-        let bridge = self.bridge.clone();
         let decode_thread = std::thread::Builder::new()
             .name(format!("rustmote-mon-decode-{monitor_id}"))
             .spawn(move || {
+                let _com = rustmote_media::win_decode::ComMtaGuard::init();
                 let Ok(mut decoder) = WinH264Decoder::new(DecodeConfig::default()) else {
                     return;
                 };
                 let shared = decode_route.shared(&registry_for_decode);
                 while let Ok(job) = decode_rx.recv() {
+                    if decode_flush.swap(false, Ordering::AcqRel) {
+                        let _ = decoder.flush();
+                    }
                     match job {
                         DecodeJob::Flush => {
                             let _ = decoder.flush();
@@ -2053,10 +2392,21 @@ impl DesktopController {
                             };
                             if let Ok(frames) = decoder.decode(&frame.data, meta) {
                                 for decoded in frames {
-                                    let size = (decoded.meta.width, decoded.meta.height);
                                     let _ = shared.submit_decoded(decoded);
-                                    bridge.update_video_size(size);
                                 }
+                            }
+                            // Hardware import failure: fall back permanently to
+                            // software NV12 so a secondary monitor is never black.
+                            if decoder.kind()
+                                == rustmote_media::DecoderKind::MediaFoundationHw
+                                && let Some(err) = shared.metrics().last_import_error.clone()
+                            {
+                                let _ = decoder.force_software_fallback(format!(
+                                    "shared texture import failed: {err}"
+                                ));
+                                log::warn!(
+                                    "Monitor {monitor_id} hardware texture import failed ({err}); fell back to OpenH264"
+                                );
                             }
                         }
                     }
@@ -2071,6 +2421,7 @@ impl DesktopController {
         loop {
             tokio::select! {
                 biased;
+                _ = wait_viewer_cancel(&mut cancel) => break,
                 ctrl = rx.recv_control() => match ctrl {
                     Ok(ControlMsg::Heartbeat { ts_us }) => {
                         if tx.send_control(&ControlMsg::HeartbeatAck { echo_ts_us: ts_us }).await.is_err() {
@@ -2096,6 +2447,7 @@ impl DesktopController {
                         DatagramKind::VideoChunk | DatagramKind::VideoFec => {
                             let outcome = reassembler.push(datagram, Instant::now());
                             if outcome.flush_decoder {
+                                flush_pending.store(true, Ordering::Release);
                                 let _ = decode_tx.try_send(DecodeJob::Flush);
                                 cursor_assembler.reset();
                             }
@@ -2134,7 +2486,10 @@ impl DesktopController {
         drop(decode_tx);
         conn.close(VarInt::from_u32(0), b"monitor window closed");
         if let Some(join) = decode_thread {
-            let _ = join.join();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = join.join();
+            })
+            .await;
         }
         shared.clear();
         // The connection close above unsubscribes this viewer on the host,
@@ -2226,6 +2581,21 @@ impl DesktopController {
                 }
                 None
             }
+            ControlMsg::HostMetrics {
+                capture_ms,
+                encode_ms,
+            } => {
+                if is_main {
+                    let mut telemetry = self.telemetry.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(ms) = capture_ms {
+                        telemetry.capture_ms = Some(ms);
+                    }
+                    if let Some(ms) = encode_ms {
+                        telemetry.encode_ms = Some(ms);
+                    }
+                }
+                None
+            }
             ControlMsg::ClipboardText { utf8, .. } => {
                 if is_main {
                     let result = clipboard
@@ -2250,9 +2620,12 @@ impl DesktopController {
 
     async fn run_host_session(&self, session: AcceptedSession) {
         let peer_name = session.peer.display_name.clone();
-        let peer_id = session.peer.peer_id();
         let initial_permissions = session.peer.permissions;
-        let peer_key = peer_id
+        let permission_guard = session.permission_guard();
+        let connection_id = session.io.connection().stable_id();
+        let peer_key = session
+            .peer
+            .peer_id()
             .map(|id| id.to_string())
             .unwrap_or_else(|| "unknown".to_string());
         let Ok(host_pipelines) = self
@@ -2266,35 +2639,40 @@ impl DesktopController {
             return;
         };
         let (pipelines, provider) = host_pipelines;
-        let topology = match provider.topology_now() {
+        let initial_topology = match provider.topology_now() {
             Ok(topology) => topology,
             Err(err) => {
                 self.log(format!("Host topology failed: {err}"));
                 return;
             }
         };
-        let mut input = rustmote_win_host::input::InputController::new(topology.clone());
+        let mut topology = HostTopologyMirror::new(initial_topology.clone());
+        let mut input = rustmote_win_host::input::InputController::new(initial_topology);
         let _ = input.set_permissions(initial_permissions);
         if initial_permissions.contains(PeerPermissions::CLIPBOARD) {
             let _ = input.start_clipboard_watcher();
         }
         let (mut tx, mut rx, dgrams) = session.io.into_split();
-        *self
-            .online
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(peer_key.clone())
-            .or_insert(0) += 1;
+        register_host_session_online(
+            &mut self.online.lock().unwrap_or_else(|p| p.into_inner()),
+            &peer_key,
+        );
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.host_sessions += 1;
+            state.host_sessions = state.host_sessions.saturating_add(1);
             state.host_status = format!("Streaming to {peer_name}");
             state.log(format!("Viewer connected: {peer_name}"));
         }
-        let viewer_key = peer_key.clone();
+        let _session_guard = HostSessionGuard {
+            controller: self,
+            peer_key: peer_key.clone(),
+            peer_name: peer_name.clone(),
+        };
+        // Each accepted connection (main window or one per monitor window)
+        // owns its own subscriptions; closing one never tears down another.
+        let viewer_key = viewer_key_for_connection(&peer_key, connection_id);
         let sink: Arc<dyn DatagramSink> = Arc::new(SessionDatagramsSink(dgrams.clone()));
         let mut current_monitor: Option<MonitorId> = None;
-        let mut last_topology_generation = topology.generation;
         if let Ok(topology_msg) = pipelines.control_topology()
             && tx.send_control(&topology_msg).await.is_err()
         {
@@ -2317,29 +2695,27 @@ impl DesktopController {
                                 }
                                 continue;
                             }
-                            let current_perms = {
-                                let acl = self.acl.read().unwrap_or_else(|p| p.into_inner());
-                                peer_id.and_then(|id| acl.get(&id).map(|peer| peer.permissions))
-                            };
-                            if let Some(required) = control_required_permission(&msg) {
-                                if !current_perms.is_some_and(|perms| perms.contains(required)) {
-                                    self.log(format!("Host denied {peer_name}: permission not granted"));
-                                    continue;
-                                }
+                            if let Err(err) = permission_guard.check_control_permission(&msg) {
+                                self.log(format!("Host denied {peer_name}: {err}"));
+                                continue;
                             }
-                            if let Some(perms) = current_perms {
+                            if let Some(perms) = permission_guard.current_permissions() {
                                 let _ = input.set_permissions(perms);
-                                let _ = input.set_mode(match self.router.lock().unwrap_or_else(|p| p.into_inner()).raw_scancode() {
-                                    true => InputMode::RawScancode,
-                                    false => InputMode::UnicodeIme,
-                                });
                                 if perms.contains(PeerPermissions::CLIPBOARD) {
                                     let _ = input.start_clipboard_watcher();
                                 }
                             }
+                            if let ControlMsg::InputMode { raw_scancode } = msg {
+                                let _ = input.set_mode(if raw_scancode {
+                                    InputMode::RawScancode
+                                } else {
+                                    InputMode::UnicodeIme
+                                });
+                                continue;
+                            }
                             match msg {
                                 ControlMsg::SelectMonitor { monitor_id, max_width, max_height, target_fps } => {
-                                    let target = resolve_wire_monitor(&topology, monitor_id);
+                                    let target = topology.resolve(monitor_id);
                                     match target {
                                         Some(monitor) => {
                                             let selection = StreamSelection::new(max_width, max_height, target_fps);
@@ -2362,13 +2738,13 @@ impl DesktopController {
                                 }
                                 ControlMsg::PliRequest { monitor_id, last_good_frame_id } => {
                                     let _ = last_good_frame_id;
-                                    if let Some(monitor) = resolve_wire_monitor(&topology, monitor_id) {
+                                    if let Some(monitor) = topology.resolve(monitor_id) {
                                         pipelines.force_keyframe(monitor);
                                     }
                                 }
                                 ControlMsg::BitrateHint { monitor_id, target_kbps, rtt_us, loss_ppm } => {
                                     let _ = (rtt_us, loss_ppm);
-                                    if let Some(monitor) = resolve_wire_monitor(&topology, monitor_id) {
+                                    if let Some(monitor) = topology.resolve(monitor_id) {
                                         pipelines.set_bitrate_kbps(monitor, target_kbps);
                                     }
                                 }
@@ -2401,11 +2777,29 @@ impl DesktopController {
                     if tx.send_control(&ControlMsg::Heartbeat { ts_us: unix_now_secs() }).await.is_err() {
                         break;
                     }
-                    if let Ok(latest) = provider.topology_now()
-                        && latest.generation != last_topology_generation
+                    if let Some(monitor) = current_monitor
+                        && let Some(stats) = pipelines.stats(monitor)
                     {
-                        last_topology_generation = latest.generation;
-                        let _ = input.set_topology(latest.clone());
+                        let capture_ms = (stats.capture_ms.samples > 0)
+                            .then_some(stats.capture_ms.p50_ms);
+                        let encode_ms = (stats.encode_ms.samples > 0)
+                            .then_some(stats.encode_ms.p50_ms);
+                        if (capture_ms.is_some() || encode_ms.is_some())
+                            && tx
+                                .send_control(&ControlMsg::HostMetrics {
+                                    capture_ms,
+                                    encode_ms,
+                                })
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    if let Ok(latest) = provider.topology_now()
+                        && topology.update(latest.clone())
+                    {
+                        let _ = input.set_topology(latest);
                         if let Ok(msg) = pipelines.control_topology()
                             && tx.send_control(&msg).await.is_err()
                         {
@@ -2423,23 +2817,10 @@ impl DesktopController {
             }
         }
         let _ = input.disconnect();
-        pipelines.unsubscribe(&viewer_key, current_monitor.unwrap_or_else(|| MonitorId(0)));
-        for monitor in pipelines.active_monitors() {
+        // Unsubscribe only this connection's own monitor; other concurrent
+        // connections from the same peer keep their streams.
+        if let Some(monitor) = current_monitor.take() {
             pipelines.unsubscribe(&viewer_key, monitor);
-        }
-        *self
-            .online
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .entry(peer_key.clone())
-            .or_insert(0) -= 1;
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.host_sessions = state.host_sessions.saturating_sub(1);
-            if state.host_sessions == 0 {
-                state.host_status = "Hosting (no active viewers)".to_string();
-            }
-            state.log(format!("Viewer disconnected: {peer_name}"));
         }
     }
 
@@ -2492,52 +2873,7 @@ impl DesktopController {
 
 impl Drop for DesktopController {
     fn drop(&mut self) {
-        if let Some(handle) = self
-            .viewer_task
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            handle.abort();
-        }
-        let ids: Vec<u8> = self
-            .monitor_windows
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .keys()
-            .copied()
-            .collect();
-        for id in ids {
-            let _ = self.close_monitor_window(id);
-        }
-        if let Some(host) = self.host.lock().unwrap_or_else(|p| p.into_inner()).take() {
-            host.pairing.close_window();
-            host.pipelines.shutdown();
-            for task in host
-                .tasks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .drain(..)
-            {
-                task.abort();
-            }
-            let router = host.router.clone();
-            self.runtime.spawn(async move {
-                let _ = router.shutdown().await;
-            });
-        }
-    }
-}
-
-fn control_required_permission(msg: &ControlMsg) -> Option<PeerPermissions> {
-    match msg {
-        ControlMsg::SelectMonitor { .. }
-        | ControlMsg::PliRequest { .. }
-        | ControlMsg::BitrateHint { .. } => Some(PeerPermissions::VIEW_SCREEN),
-        ControlMsg::InputBatch { .. } => Some(PeerPermissions::CONTROL_INPUT),
-        ControlMsg::ClipboardText { .. } => Some(PeerPermissions::CLIPBOARD),
-        ControlMsg::VirtualDisplayRequest { .. } => Some(PeerPermissions::EXTENDED_DISPLAY),
-        _ => None,
+        self.shutdown();
     }
 }
 
@@ -2564,6 +2900,18 @@ impl DatagramSink for SessionDatagramsSink {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Resolve once this viewer attempt is cancelled (cooperative teardown).
+async fn wait_viewer_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
+}
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -2604,12 +2952,77 @@ fn resolve_wire_monitor(topology: &DisplayTopology, wire_id: u8) -> Option<Monit
 }
 
 fn detect_local_ipv4() -> Option<Ipv4Addr> {
-    let socket = UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.connect("8.8.8.8:80").ok()?;
-    match socket.local_addr().ok()?.ip() {
-        IpAddr::V4(v4) if !v4.is_unspecified() => Some(v4),
-        _ => None,
+    use windows::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GetAdaptersAddresses, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
+    use windows::Win32::Networking::WinSock::{AF_INET, SOCKADDR_IN};
+
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_BUFFER_OVERFLOW: u32 = 111;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16 * 1024u32;
+    for _ in 0..4 {
+        // u64 backing guarantees the alignment required by IP_ADAPTER_ADDRESSES.
+        let mut buffer = vec![0u64; (size as usize).div_ceil(8)];
+        let result = unsafe {
+            GetAdaptersAddresses(
+                2, // AF_INET
+                flags,
+                None,
+                Some(buffer.as_mut_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>()),
+                &mut size,
+            )
+        };
+        if result == ERROR_BUFFER_OVERFLOW {
+            continue;
+        }
+        if result != ERROR_SUCCESS {
+            return None;
+        }
+        let mut preferred = None;
+        let mut fallback = None;
+        let mut adapter = buffer.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
+        while !adapter.is_null() {
+            // SAFETY: adapter points into the GetAdaptersAddresses buffer.
+            let info = unsafe { &*adapter };
+            if info.OperStatus == IfOperStatusUp && info.IfType != IF_TYPE_SOFTWARE_LOOPBACK {
+                let has_gateway = !info.FirstGatewayAddress.is_null();
+                let mut unicast = info.FirstUnicastAddress;
+                while !unicast.is_null() {
+                    // SAFETY: unicast points into the same adapter buffer.
+                    let entry = unsafe { &*unicast };
+                    let sockaddr = entry.Address.lpSockaddr;
+                    if !sockaddr.is_null() {
+                        // SAFETY: AF_INET socket address for this adapter entry.
+                        let sock = unsafe { *(sockaddr.cast::<SOCKADDR_IN>()) };
+                        if sock.sin_family == AF_INET {
+                            // SAFETY: sin_family == AF_INET initializes the S_addr field.
+                            let raw = unsafe { sock.sin_addr.S_un.S_addr };
+                            let ip = Ipv4Addr::from(raw.to_ne_bytes());
+                            if !ip.is_unspecified() && !ip.is_loopback() {
+                                if has_gateway && !ip.is_link_local() {
+                                    preferred.get_or_insert(ip);
+                                } else {
+                                    fallback.get_or_insert(ip);
+                                }
+                            }
+                        }
+                    }
+                    unicast = entry.Next;
+                }
+            }
+            adapter = info.Next;
+        }
+        if preferred.is_some() || fallback.is_some() {
+            return preferred.or(fallback);
+        }
+        return None;
     }
+    None
 }
 
 fn local_lan_addrs(endpoint: &RustmoteEndpoint) -> Vec<SocketAddr> {
@@ -2630,4 +3043,111 @@ fn local_lan_addrs(endpoint: &RustmoteEndpoint) -> Vec<SocketAddr> {
             SocketAddr::V6(_) => None,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_monitor(id: u32, name: &str) -> rustmote_core::MonitorInfo {
+        rustmote_core::MonitorInfo {
+            id: MonitorId(id),
+            name: name.to_string(),
+            bounds_px: rustmote_core::RectPx {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            dpi_scale: 1.0,
+            refresh_mhz: 60_000,
+            is_primary: true,
+            is_virtual: false,
+        }
+    }
+
+    #[test]
+    fn host_subscriptions_are_keyed_per_connection() {
+        let first = viewer_key_for_connection("peer-a", 1);
+        let second = viewer_key_for_connection("peer-a", 2);
+        assert_ne!(first, second, "same peer monitor connections must not collide");
+        assert_eq!(first, viewer_key_for_connection("peer-a", 1));
+    }
+
+    #[test]
+    fn online_counter_saturates_and_removes_zero_entries() {
+        let mut online = HashMap::new();
+        register_host_session_online(&mut online, "peer-a");
+        register_host_session_online(&mut online, "peer-a");
+        assert_eq!(online.get("peer-a"), Some(&2));
+        unregister_host_session_online(&mut online, "peer-a");
+        assert_eq!(online.get("peer-a"), Some(&1));
+        unregister_host_session_online(&mut online, "peer-a");
+        assert!(!online.contains_key("peer-a"));
+
+        // stop_host() clears the map while a session is active; late teardown
+        // must neither panic nor recreate an entry.
+        unregister_host_session_online(&mut online, "peer-a");
+        assert!(online.is_empty());
+    }
+
+    #[test]
+    fn host_topology_mirror_tracks_hotplug_and_wire_zero() {
+        let mut mirror = HostTopologyMirror::new(DisplayTopology {
+            generation: 1,
+            monitors: vec![test_monitor(0x10A, "Main")],
+        });
+        assert_eq!(mirror.resolve(0x0A), Some(MonitorId(0x10A)));
+
+        let hotplugged = DisplayTopology {
+            generation: 2,
+            monitors: vec![test_monitor(0x100, "Hotplug")],
+        };
+        assert!(mirror.update(hotplugged.clone()));
+        // wire_monitor_id 0 is a valid monitor (hash & 0xff may be zero).
+        assert_eq!(mirror.resolve(0), Some(MonitorId(0x100)));
+        assert!(!mirror.update(hotplugged));
+    }
+
+    #[test]
+    fn secondary_monitor_never_clobbers_main_video_size() {
+        let bridge = BridgeState::new(true);
+        bridge.update_video_size((1920, 1080));
+        apply_video_size(&SurfaceRoute::Main, &bridge, (1280, 720));
+        let (w, h) = *bridge.video_size.lock().unwrap();
+        assert_eq!((w, h), (1280, 720));
+
+        let shared = Arc::new(ViewportShared::new());
+        apply_video_size(
+            &SurfaceRoute::Monitor {
+                monitor_id: 2,
+                shared,
+            },
+            &bridge,
+            (800, 600),
+        );
+        let (w, h) = *bridge.video_size.lock().unwrap();
+        assert_eq!((w, h), (1280, 720));
+    }
+
+    #[tokio::test]
+    async fn viewer_cancel_wakes_on_signal_and_sender_drop() {
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        let waiter = tokio::spawn(async move {
+            wait_viewer_cancel(&mut rx).await;
+        });
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_millis(500), waiter)
+            .await
+            .expect("signal wakes waiter")
+            .unwrap();
+
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        drop(tx);
+        tokio::time::timeout(Duration::from_millis(500), async move {
+            wait_viewer_cancel(&mut rx).await;
+        })
+        .await
+        .expect("sender drop wakes waiter");
+    }
 }

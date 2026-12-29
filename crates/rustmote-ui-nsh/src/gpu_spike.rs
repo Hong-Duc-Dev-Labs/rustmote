@@ -118,10 +118,10 @@ impl NshVideoSink {
 impl VideoSink for NshVideoSink {
     fn submit_frame(&mut self, frame: DecodedFrame) -> Result<(), CoreError> {
         match frame.handle {
-            NativeFrameHandle::D3d11SharedHandle(raw) if raw != 0 => {
+            NativeFrameHandle::D3d11SharedHandle(raw) if raw.raw() != 0 => {
                 self.shared
                     .shared_nt_handle
-                    .store(raw as u64, Ordering::Release);
+                    .store(raw.raw() as u64, Ordering::Release);
                 self.shared.wake();
                 Ok(())
             }

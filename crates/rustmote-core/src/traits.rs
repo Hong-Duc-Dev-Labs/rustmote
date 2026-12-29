@@ -166,11 +166,121 @@ pub struct FrameMeta {
     pub rotation: FrameRotation,
 }
 
+/// Platform-specific GPU synchronization payload attached to a shared texture.
+pub trait SharedTextureSync: Send + Sync {
+    fn as_any(&self) -> &dyn std::any::Any;
+}
+
+/// Cloneable, generation-tagged owner of a native shared texture handle.
+///
+/// The underlying OS handle is closed once the last clone is dropped, so a
+/// decoder may replace its texture without racing a consumer that is still
+/// importing the previous handle. `generation` disambiguates recycled handle
+/// values after a close/reopen.
+pub struct SharedTextureHandle {
+    raw: usize,
+    generation: u64,
+    owner: std::sync::Arc<SharedTextureHandleOwner>,
+    sync: Option<std::sync::Arc<dyn SharedTextureSync>>,
+}
+
+struct SharedTextureHandleOwner {
+    raw: usize,
+    close: Option<unsafe fn(usize)>,
+}
+
+impl SharedTextureHandle {
+    /// Owned handle closed through `close` when the last clone drops.
+    #[must_use]
+    pub fn new(raw: usize, generation: u64, close: unsafe fn(usize)) -> Self {
+        Self {
+            raw,
+            generation,
+            owner: std::sync::Arc::new(SharedTextureHandleOwner {
+                raw,
+                close: Some(close),
+            }),
+            sync: None,
+        }
+    }
+
+    /// Borrowed handle whose owner closes it (synthetic Gate A producer/tests).
+    #[must_use]
+    pub fn borrowed(raw: usize, generation: u64) -> Self {
+        Self {
+            raw,
+            generation,
+            owner: std::sync::Arc::new(SharedTextureHandleOwner { raw, close: None }),
+            sync: None,
+        }
+    }
+
+    /// Attach a per-frame synchronization payload while sharing handle ownership.
+    #[must_use]
+    pub fn with_sync(mut self, sync: std::sync::Arc<dyn SharedTextureSync>) -> Self {
+        self.sync = Some(sync);
+        self
+    }
+
+    #[must_use]
+    pub fn raw(&self) -> usize {
+        self.raw
+    }
+
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    #[must_use]
+    pub fn sync(&self) -> Option<&std::sync::Arc<dyn SharedTextureSync>> {
+        self.sync.as_ref()
+    }
+}
+
+impl Clone for SharedTextureHandle {
+    fn clone(&self) -> Self {
+        Self {
+            raw: self.raw,
+            generation: self.generation,
+            owner: self.owner.clone(),
+            sync: self.sync.clone(),
+        }
+    }
+}
+
+impl PartialEq for SharedTextureHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw && self.generation == other.generation
+    }
+}
+
+impl Eq for SharedTextureHandle {}
+
+impl std::fmt::Debug for SharedTextureHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SharedTextureHandle")
+            .field("raw", &self.raw)
+            .field("generation", &self.generation)
+            .field("sync", &self.sync.is_some())
+            .finish()
+    }
+}
+
+impl Drop for SharedTextureHandleOwner {
+    fn drop(&mut self) {
+        if let Some(close) = self.close {
+            // SAFETY: `close` is the platform destructor paired with `raw`.
+            unsafe { close(self.raw) };
+        }
+    }
+}
+
 /// Platform-neutral handle to a decoded video frame (zero-copy GPU handle or software fallback).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeFrameHandle {
-    /// Windows DXGI / D3D11 NT shared texture handle (`HANDLE` as `usize`).
-    D3d11SharedHandle(usize),
+    /// Windows DXGI / D3D11 NT shared texture handle with RAII ownership + generation.
+    D3d11SharedHandle(SharedTextureHandle),
     /// Android `AHardwareBuffer*` pointer (opaque `usize` across FFI).
     AndroidHardwareBuffer(usize),
     /// Android `Surface` / `SurfaceView` direct-decode presentation token (frame rendered by `MediaCodec`).
@@ -521,5 +631,31 @@ mod tests {
         // Delete beyond committed length is safe (no panic)
         state.apply(&ImeEvent::DeleteBackward { count: 100 });
         assert_eq!(state.committed(), "");
+    }
+
+    #[test]
+    fn shared_texture_handle_closes_once_after_last_clone() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static CLOSED: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn close_counter(_raw: usize) {
+            CLOSED.fetch_add(1, Ordering::SeqCst);
+        }
+
+        CLOSED.store(7, Ordering::SeqCst);
+        let handle = SharedTextureHandle::new(0x55, 3, close_counter);
+        let clone = handle.clone();
+        assert_eq!(handle.raw(), 0x55);
+        assert_eq!(clone.generation(), 3);
+        assert_eq!(handle, clone);
+        drop(handle);
+        assert_eq!(CLOSED.load(Ordering::SeqCst), 7, "owner still alive");
+        drop(clone);
+        assert_eq!(CLOSED.load(Ordering::SeqCst), 8, "last clone closes handle");
+
+        // Borrowed handles never release someone else's OS handle.
+        let borrowed = SharedTextureHandle::borrowed(0x99, 1);
+        drop(borrowed);
+        assert_eq!(CLOSED.load(Ordering::SeqCst), 8);
     }
 }

@@ -165,6 +165,17 @@ pub enum ControlMsg {
     HeartbeatAck {
         echo_ts_us: u64,
     },
+    /// Host-side capture/encode latency reported to the viewer HUD.
+    HostMetrics {
+        capture_ms: Option<f32>,
+        encode_ms: Option<f32>,
+    },
+    /// Viewer input interpretation preference (`false` = Unicode IME text,
+    /// `true` = raw USB HID scancodes). Sent per session so a host never
+    /// couples an incoming viewer to its own local toggle.
+    InputMode {
+        raw_scancode: bool,
+    },
 }
 
 fn check_len(name: &'static str, len: usize, max: usize) -> Result<(), ProtoError> {
@@ -356,7 +367,21 @@ impl ControlMsg {
             Self::ClipboardText { utf8, .. } => {
                 check_len("clipboard too large", utf8.len(), MAX_CLIPBOARD_BYTES)
             }
-            Self::PliRequest { .. } | Self::Heartbeat { .. } | Self::HeartbeatAck { .. } => Ok(()),
+            Self::HostMetrics {
+                capture_ms,
+                encode_ms,
+            } => {
+                for value in [capture_ms, encode_ms].into_iter().flatten() {
+                    if !value.is_finite() || *value < 0.0 {
+                        return Err(ProtoError::Malformed("host metrics out of range"));
+                    }
+                }
+                Ok(())
+            }
+            Self::PliRequest { .. }
+            | Self::Heartbeat { .. }
+            | Self::HeartbeatAck { .. }
+            | Self::InputMode { .. } => Ok(()),
             Self::BitrateHint {
                 target_kbps,
                 rtt_us,

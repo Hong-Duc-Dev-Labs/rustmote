@@ -14,12 +14,19 @@ fn main() -> std::process::ExitCode {
     run_gui()
 }
 
+#[cfg(target_os = "windows")]
+struct TrayCloseHook {
+    controller: std::sync::Arc<rustmote_ui_nsh::app::DesktopController>,
+    removed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// Main window `WM_CLOSE` subclass: while Host mode runs with "close to tray"
 /// enabled the window hides to the notification area instead of quitting.
 #[cfg(target_os = "windows")]
 struct TrayCloseGuard {
     hwnd: windows::Win32::Foundation::HWND,
-    raw: *const rustmote_ui_nsh::app::DesktopController,
+    hook: *mut TrayCloseHook,
+    removed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(target_os = "windows")]
@@ -28,38 +35,50 @@ impl TrayCloseGuard {
         hwnd: windows::Win32::Foundation::HWND,
         controller: std::sync::Arc<rustmote_ui_nsh::app::DesktopController>,
     ) -> Option<Self> {
-        let raw = std::sync::Arc::into_raw(controller);
-        // SAFETY: `raw` stays alive until the matching RemoveWindowSubclass in Drop.
+        let removed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook = Box::into_raw(Box::new(TrayCloseHook {
+            controller,
+            removed: std::sync::Arc::clone(&removed),
+        }));
+        // SAFETY: `hook` is reclaimed exactly once in WM_NCDESTROY or Drop.
         let ok = unsafe {
             windows::Win32::UI::Shell::SetWindowSubclass(
                 hwnd,
                 Some(tray_close_proc),
                 0x5254_5259,
-                raw as usize,
+                hook as usize,
             )
         };
         if !ok.as_bool() {
-            // SAFETY: reclaim the Arc reference on failure.
+            // SAFETY: install failed; reclaim Box.
             unsafe {
-                let _ = std::sync::Arc::from_raw(raw);
+                drop(Box::from_raw(hook));
             }
             return None;
         }
-        Some(Self { hwnd, raw })
+        Some(Self {
+            hwnd,
+            hook,
+            removed,
+        })
     }
 }
 
 #[cfg(target_os = "windows")]
 impl Drop for TrayCloseGuard {
     fn drop(&mut self) {
-        // SAFETY: removes the subclass installed in `attach` and balances `Arc::into_raw`.
+        // SAFETY: remove if window alive; reclaim hook at most once.
         unsafe {
             let _ = windows::Win32::UI::Shell::RemoveWindowSubclass(
                 self.hwnd,
                 Some(tray_close_proc),
                 0x5254_5259,
             );
-            let _ = std::sync::Arc::from_raw(self.raw);
+            if !self.hook.is_null()
+                && !self.removed.swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                drop(Box::from_raw(self.hook));
+            }
         }
     }
 }
@@ -74,12 +93,27 @@ unsafe extern "system" fn tray_close_proc(
     ref_data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
     const WM_CLOSE: u32 = 0x0010;
-    if msg == WM_CLOSE {
-        // SAFETY: `ref_data` is kept alive by `TrayCloseGuard` until Drop.
-        let controller = unsafe { &*(ref_data as *const rustmote_ui_nsh::app::DesktopController) };
-        if controller.handle_window_close(hwnd.0 as isize) {
-            return windows::Win32::Foundation::LRESULT(0);
+    const WM_NCDESTROY: u32 = 0x0082;
+    // SAFETY: `ref_data` is the Box<TrayCloseHook> installed by TrayCloseGuard.
+    let hook = unsafe { &*(ref_data as *const TrayCloseHook) };
+    if msg == WM_NCDESTROY {
+        // SAFETY: remove subclass before HWND destruction completes, chain, then reclaim once.
+        let removed = std::sync::Arc::clone(&hook.removed);
+        unsafe {
+            let _ = windows::Win32::UI::Shell::RemoveWindowSubclass(
+                hwnd,
+                Some(tray_close_proc),
+                0x5254_5259,
+            );
+            let result = windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam);
+            if !removed.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                drop(Box::from_raw(ref_data as *mut TrayCloseHook));
+            }
+            return result;
         }
+    }
+    if msg == WM_CLOSE && hook.controller.handle_window_close(hwnd.0 as isize) {
+        return windows::Win32::Foundation::LRESULT(0);
     }
     // SAFETY: forwards unhandled messages to the next subclass/window proc.
     unsafe { windows::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam) }
@@ -170,22 +204,34 @@ fn run_gui() -> std::process::ExitCode {
     };
 
     let mut msg = MSG::default();
-    // SAFETY: standard Win32 message loop for the main UI thread.
-    unsafe {
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+    // SAFETY: standard Win32 message loop for the main UI thread. Tray "Quit"
+    // posts `WM_APP_QUIT` to this HWND so it exits on the UI thread instead of
+    // calling PostQuitMessage from a foreign thread.
+    loop {
+        // SAFETY: valid MSG pointer on the owning UI thread.
+        let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if result.0 <= 0 {
+            break;
+        }
+        if msg.message == rustmote_ui_nsh::WM_APP_QUIT {
+            break;
+        }
+        // SAFETY: message belongs to this thread's queue.
+        unsafe {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
     }
 
     pump_stop.store(true, Ordering::Release);
+    // Remove subclasses while the HWND still exists, then stop the view.
+    drop(close_guard);
+    drop(input_bridge);
     controller.shutdown();
     view.stop();
     if let Ok(pump) = pump {
         let _ = pump.join();
     }
-    drop(close_guard);
-    drop(input_bridge);
     drop(view);
     // SAFETY: pairs the OleInitialize above.
     unsafe {
@@ -237,7 +283,8 @@ fn run_windows_spike() -> std::process::ExitCode {
 
     use nsh_platform_windows::{App, AppOptions, AppView, Root};
     use rustmote_core::{
-        DecodedFrame, FrameMeta, FrameRotation, MonitorId, NativeFrameHandle, VideoSink,
+        DecodedFrame, FrameMeta, FrameRotation, MonitorId, NativeFrameHandle,
+        SharedTextureHandle, VideoSink,
     };
     use rustmote_ui_nsh::gpu_spike::{
         D3d11SharedProducer, FRAME_HEIGHT, FRAME_WIDTH, NshVideoSink,
@@ -326,7 +373,10 @@ fn run_windows_spike() -> std::process::ExitCode {
                 height: FRAME_HEIGHT,
                 rotation: FrameRotation::Deg0,
             },
-            handle: NativeFrameHandle::D3d11SharedHandle(producer.shared_nt_handle_usize()),
+            handle: NativeFrameHandle::D3d11SharedHandle(SharedTextureHandle::borrowed(
+                producer.shared_nt_handle_usize(),
+                1,
+            )),
         });
         while Instant::now() < deadline {
             pump_messages();

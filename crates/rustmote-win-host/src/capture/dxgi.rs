@@ -370,7 +370,7 @@ fn query_pointer_shape(
     CursorShape::new(
         shape_info.Type,
         shape_info.Width,
-        shape_info.Height,
+        dxgi_cursor_height(shape_info.Type, shape_info.Height),
         shape_info.Pitch,
         shape_info.HotSpot.x,
         shape_info.HotSpot.y,
@@ -379,10 +379,34 @@ fn query_pointer_shape(
     .ok()
 }
 
+/// `DXGI_OUTDUPL_POINTER_SHAPE_INFO::Height` for `MONOCHROME` cursors is twice
+/// the actual cursor height (AND mask rows followed by XOR mask rows);
+/// normalize to the real height before constructing a wire `CursorShape`.
+pub(crate) fn dxgi_cursor_height(shape_type: u32, raw_height: u32) -> u32 {
+    if shape_type == 1 {
+        raw_height / 2
+    } else {
+        raw_height
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use windows::Win32::Graphics::Dxgi::Common::DXGI_MODE_ROTATION_IDENTITY;
+
+    #[test]
+    fn monochrome_dxgi_height_is_halved_for_actual_cursor() {
+        assert_eq!(dxgi_cursor_height(1, 32), 16);
+        assert_eq!(dxgi_cursor_height(1, 64), 32);
+        assert_eq!(dxgi_cursor_height(2, 32), 32);
+        assert_eq!(dxgi_cursor_height(4, 48), 48);
+        // Real monochrome shape: 32x16 cursor -> DXGI reports height 32,
+        // bitmap carries two 1bpp masks (2 * 4 * 16 = 128 bytes).
+        let shape = CursorShape::new(1, 32, dxgi_cursor_height(1, 32), 4, 0, 0, vec![0u8; 128])
+            .expect("normalized mono cursor");
+        assert_eq!(shape.height, 16);
+    }
 
     fn pointer_binding(x: i32, y: i32, width: u32, height: u32) -> MonitorBinding {
         MonitorBinding {

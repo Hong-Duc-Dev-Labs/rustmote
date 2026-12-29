@@ -21,6 +21,9 @@ pub const CURSOR_SHAPE_PAYLOAD_VERSION: u8 = 1;
 pub const CURSOR_SHAPE_HEADER_LEN: usize = 16;
 /// Maximum raw pointer bitmap accepted from the capture path (256 KiB).
 pub const MAX_CURSOR_BITMAP_BYTES: usize = 256 * 1024;
+/// Maximum cursor width/height accepted from the wire (defends the viewer
+/// against giant allocations and wgpu texture-dimension panics).
+pub const MAX_CURSOR_DIMENSION: u32 = 512;
 
 /// Raw hardware cursor bitmap plus metadata, matching `DXGI_OUTDUPL_POINTER_SHAPE_INFO`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,8 +83,8 @@ impl CursorShape {
         }
         if width == 0
             || height == 0
-            || width > u32::from(u16::MAX)
-            || height > u32::from(u16::MAX)
+            || width > MAX_CURSOR_DIMENSION
+            || height > MAX_CURSOR_DIMENSION
             || pitch == 0
             || pitch > u32::from(u16::MAX)
         {
@@ -89,13 +92,30 @@ impl CursorShape {
                 "invalid cursor shape dimensions {width}x{height} pitch {pitch}"
             )));
         }
+        let required_row_bytes = match shape_type {
+            // 1bpp masks: ceil(width / 8) bytes per row.
+            1 => width.div_ceil(8),
+            // 32bpp BGRA / masked color.
+            _ => width
+                .checked_mul(4)
+                .ok_or_else(|| HostError::Capture("cursor row size overflow".into()))?,
+        };
+        if pitch < required_row_bytes {
+            return Err(HostError::Capture(format!(
+                "cursor pitch {pitch} smaller than required {required_row_bytes} bytes for width {width}"
+            )));
+        }
         if i16::try_from(hotspot_x).is_err() || i16::try_from(hotspot_y).is_err() {
             return Err(HostError::Capture(format!(
                 "cursor hotspot out of range: ({hotspot_x}, {hotspot_y})"
             )));
         }
+        // Monochrome shapes carry an AND mask followed by an XOR mask, each
+        // `pitch * height` bytes (height is the actual cursor height).
+        let masks = if shape_type == 1 { 2usize } else { 1usize };
         let minimum_bytes = (pitch as usize)
             .checked_mul(height as usize)
+            .and_then(|bytes| bytes.checked_mul(masks))
             .ok_or_else(|| HostError::Capture("cursor bitmap size overflow".into()))?;
         if bitmap.len() < minimum_bytes {
             return Err(HostError::Capture(format!(
@@ -406,7 +426,7 @@ mod tests {
 
     #[test]
     fn payload_round_trip() {
-        let s = CursorShape::new(1, 32, 64, 4, 3, 7, vec![0xAA; 256]).unwrap();
+        let s = CursorShape::new(1, 32, 32, 4, 3, 7, vec![0xAA; 256]).unwrap();
         let payload = s.encode_payload().unwrap();
         let decoded = CursorShape::decode_payload(&payload).unwrap();
         assert_eq!(decoded, s);
@@ -512,8 +532,8 @@ mod tests {
         let decoded = CursorShape::decode_payload(&reassembled).unwrap();
         assert_eq!(decoded, s);
 
-        // A small monochrome cursor still fits in a single chunk.
-        let small = CursorShape::new(1, 8, 4, 4, 0, 0, vec![0u8; 16]).unwrap();
+        // A small monochrome cursor still fits in a single chunk (AND + XOR masks).
+        let small = CursorShape::new(1, 8, 4, 4, 0, 0, vec![0u8; 32]).unwrap();
         let single = tracker.on_pointer_update(1, 200, Some(&small), (960, 540), true, mtu);
         let shape_chunks: Vec<&CursorDatagram> = single
             .iter()
@@ -551,5 +571,23 @@ mod tests {
     fn cursor_shape_rejects_bad_hotspot_and_truncated_bitmap() {
         assert!(CursorShape::new(2, 4, 4, 16, 40_000, 0, vec![0; 64]).is_err());
         assert!(CursorShape::new(2, 4, 4, 16, 0, 0, vec![0; 63]).is_err());
+    }
+
+    #[test]
+    fn cursor_shape_caps_dimensions_and_validates_pitch_and_masks() {
+        // 65535x65535 with a tiny bitmap must never allocate ~17 GiB downstream.
+        assert!(CursorShape::new(2, 65_535, 65_535, 1, 0, 0, vec![0u8; 1024]).is_err());
+        assert!(CursorShape::new(2, 513, 4, 2052, 0, 0, vec![0u8; 513 * 4 * 4]).is_err());
+        // Monochrome width 32 needs at least 4 pitch bytes per row.
+        assert!(CursorShape::new(1, 32, 32, 1, 0, 0, vec![0u8; 64]).is_err());
+        // Color width 32 needs at least 128 bytes per row.
+        assert!(CursorShape::new(2, 32, 32, 64, 0, 0, vec![0u8; 32 * 64]).is_err());
+        // Monochrome requires both AND and XOR masks (2 * pitch * height).
+        assert!(CursorShape::new(1, 8, 4, 1, 0, 0, vec![0u8; 7]).is_err());
+        assert!(CursorShape::new(1, 8, 4, 1, 0, 0, vec![0u8; 8]).is_ok());
+        // 256x256 color at 1024 pitch fills the 256 KiB bitmap cap exactly.
+        assert!(CursorShape::new(2, 256, 256, 1024, 0, 0, vec![0u8; 256 * 1024]).is_ok());
+        // 512x512 color exceeds the bitmap cap and is rejected.
+        assert!(CursorShape::new(2, 512, 512, 2048, 0, 0, vec![0u8; 512 * 2048]).is_err());
     }
 }

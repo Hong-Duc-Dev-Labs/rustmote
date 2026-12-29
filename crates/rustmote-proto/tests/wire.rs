@@ -136,7 +136,34 @@ fn sample_messages() -> Vec<ControlMsg> {
         ControlMsg::HeartbeatAck {
             echo_ts_us: 123_456_789,
         },
+        ControlMsg::InputMode { raw_scancode: true },
+        ControlMsg::HostMetrics {
+            capture_ms: Some(1.5),
+            encode_ms: Some(4.25),
+        },
+        ControlMsg::HostMetrics {
+            capture_ms: None,
+            encode_ms: None,
+        },
     ]
+}
+
+#[test]
+fn host_metrics_rejects_negative_or_non_finite_values() {
+    assert!(
+        encode_control(&ControlMsg::HostMetrics {
+            capture_ms: Some(-1.0),
+            encode_ms: None,
+        })
+        .is_err()
+    );
+    assert!(
+        encode_control(&ControlMsg::HostMetrics {
+            capture_ms: None,
+            encode_ms: Some(f32::NAN),
+        })
+        .is_err()
+    );
 }
 
 #[test]

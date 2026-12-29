@@ -15,15 +15,17 @@
 //!   lazy host subscription (unsubscribed when that window closes).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytes::Bytes;
 use nsh_gpu::{GpuContext, GpuFrame, GpuRenderer, GpuWaker, wgpu};
-use rustmote_core::{DecodedFrame, FrameRotation, NativeFrameHandle};
+use rustmote_core::{DecodedFrame, FrameRotation, NativeFrameHandle, SharedTextureHandle};
+use rustmote_media::win_decode::WinFrameSync;
 use rustmote_proto::{DatagramHeader, DatagramKind};
 use rustmote_win_host::CursorShape;
+use windows::Win32::Graphics::Direct3D12::ID3D12Fence;
 
 // ---------------------------------------------------------------------------
 // Layout math
@@ -197,24 +199,52 @@ pub struct CursorRgba {
 pub fn cursor_shape_rgba(shape: &CursorShape) -> CursorRgba {
     let width = shape.width;
     let height = shape.height;
-    let mut rgba = vec![
-        0u8;
-        (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4)
-    ];
     let w = width as usize;
     let h = height as usize;
     let pitch = shape.pitch as usize;
+    let max_dimension = rustmote_win_host::cursor::MAX_CURSOR_DIMENSION;
+    // Validate before allocating: untrusted wire dimensions must never
+    // trigger a giant allocation / OOM abort.
+    if width == 0
+        || height == 0
+        || width > max_dimension
+        || height > max_dimension
+        || pitch == 0
+    {
+        return CursorRgba {
+            width,
+            height,
+            hotspot_x: shape.hotspot_x,
+            hotspot_y: shape.hotspot_y,
+            hash: shape.hash,
+            rgba: Arc::new(Vec::new()),
+        };
+    }
+    let required_row_bytes = match shape.shape_type {
+        1 => w.div_ceil(8),
+        _ => w.saturating_mul(4),
+    };
+    if pitch < required_row_bytes {
+        return CursorRgba {
+            width,
+            height,
+            hotspot_x: shape.hotspot_x,
+            hotspot_y: shape.hotspot_y,
+            hash: shape.hash,
+            rgba: Arc::new(Vec::new()),
+        };
+    }
+    let mut rgba = vec![0u8; w * h * 4];
     match shape.shape_type {
-        // COLOR: 32bpp BGRA. Alpha 0 means transparent when any pixel uses
-        // alpha; legacy cursors with a zero alpha channel are opaque.
+        // COLOR: 32bpp BGRA. Keep anti-aliased alpha when the bitmap uses it;
+        // legacy cursors with an all-zero alpha channel are opaque.
         2 => {
-            let has_alpha = shape
-                .bitmap
-                .chunks_exact(4)
-                .take(w * h)
-                .any(|px| px[3] != 0);
+            let has_alpha = (0..h).any(|y| {
+                (0..w).any(|x| {
+                    let idx = y * pitch + x * 4;
+                    idx + 3 < shape.bitmap.len() && shape.bitmap[idx + 3] != 0
+                })
+            });
             for y in 0..h {
                 for x in 0..w {
                     let idx = y * pitch + x * 4;
@@ -225,11 +255,7 @@ pub fn cursor_shape_rgba(shape: &CursorShape) -> CursorRgba {
                     let g = shape.bitmap[idx + 1];
                     let r = shape.bitmap[idx + 2];
                     let a = shape.bitmap[idx + 3];
-                    let alpha = if has_alpha {
-                        if a == 0 { 0 } else { 255 }
-                    } else {
-                        255
-                    };
+                    let alpha = if has_alpha { a } else { 255 };
                     if alpha == 0 {
                         continue;
                     }
@@ -262,10 +288,20 @@ pub fn cursor_shape_rgba(shape: &CursorShape) -> CursorRgba {
                 }
             }
         }
-        // MONOCHROME: 1bpp AND mask followed by 1bpp XOR mask.
+        // MONOCHROME: 1bpp AND mask followed by 1bpp XOR mask, each
+        // `pitch * height` bytes (height is the actual cursor height).
         1 => {
-            let mask_len = pitch.saturating_mul(h);
-            if shape.bitmap.len() < mask_len * 2 {
+            let Some(mask_len) = pitch.checked_mul(h) else {
+                return CursorRgba {
+                    width,
+                    height,
+                    hotspot_x: shape.hotspot_x,
+                    hotspot_y: shape.hotspot_y,
+                    hash: shape.hash,
+                    rgba: Arc::new(Vec::new()),
+                };
+            };
+            if shape.bitmap.len() < mask_len.saturating_mul(2) {
                 return CursorRgba {
                     width,
                     height,
@@ -280,6 +316,9 @@ pub fn cursor_shape_rgba(shape: &CursorShape) -> CursorRgba {
             for y in 0..h {
                 for x in 0..w {
                     let byte = y * pitch + x / 8;
+                    if byte >= and_mask.len() {
+                        continue;
+                    }
                     let bit = 0x80u8 >> (x % 8);
                     let and = and_mask[byte] & bit != 0;
                     let xor = xor_mask[byte] & bit != 0;
@@ -416,7 +455,7 @@ impl CursorShapeAssembler {
 #[derive(Debug, Clone)]
 pub enum FrameUpload {
     SharedHandle {
-        handle: usize,
+        handle: SharedTextureHandle,
         width: u32,
         height: u32,
         rotation: FrameRotation,
@@ -454,6 +493,34 @@ impl FrameUpload {
             Self::SharedHandle { rotation, .. } | Self::Nv12 { rotation, .. } => *rotation,
         }
     }
+
+    /// Shared-texture import identity; generation disambiguates recycled handle values.
+    #[must_use]
+    pub fn shared_key(&self) -> Option<SharedSourceKey> {
+        match self {
+            Self::SharedHandle {
+                handle,
+                width,
+                height,
+                ..
+            } => Some(SharedSourceKey {
+                raw: handle.raw(),
+                generation: handle.generation(),
+                width: *width,
+                height: *height,
+            }),
+            Self::Nv12 { .. } => None,
+        }
+    }
+}
+
+/// Identity of the currently imported zero-copy source texture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedSourceKey {
+    pub raw: usize,
+    pub generation: u64,
+    pub width: u32,
+    pub height: u32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -490,7 +557,6 @@ pub struct ViewportShared {
     inner: Mutex<ViewportInner>,
     waker: Mutex<Option<GpuWaker>>,
     gpu_done: Arc<AtomicU64>,
-    dirty: AtomicBool,
 }
 
 impl Default for ViewportShared {
@@ -511,7 +577,6 @@ impl ViewportShared {
             }),
             waker: Mutex::new(None),
             gpu_done: Arc::new(AtomicU64::new(0)),
-            dirty: AtomicBool::new(false),
         }
     }
 
@@ -519,7 +584,7 @@ impl ViewportShared {
     pub fn submit_decoded(&self, frame: DecodedFrame) -> Result<(), &'static str> {
         let rotation = frame.meta.rotation;
         let upload = match frame.handle {
-            NativeFrameHandle::D3d11SharedHandle(handle) if handle != 0 => {
+            NativeFrameHandle::D3d11SharedHandle(handle) if handle.raw() != 0 => {
                 FrameUpload::SharedHandle {
                     handle,
                     width: frame.meta.width,
@@ -614,13 +679,7 @@ impl ViewportShared {
         metrics
     }
 
-    #[must_use]
-    pub fn dirty(&self) -> bool {
-        self.dirty.swap(false, Ordering::AcqRel)
-    }
-
     fn wake(&self) {
-        self.dirty.store(true, Ordering::Release);
         if let Ok(guard) = self.waker.lock()
             && let Some(waker) = guard.as_ref()
         {
@@ -819,13 +878,20 @@ pub struct ViewportRenderer {
     cursor_uniform: Option<wgpu::Buffer>,
     source_bind_group: Option<wgpu::BindGroup>,
     imported: Option<wgpu::Texture>,
-    source_handle: u64,
+    source_key: Option<SharedSourceKey>,
+    active_sync: Option<ActiveSharedSync>,
     cpu_serial: u64,
     cpu_texture: Option<wgpu::Texture>,
     cursor_bind_group: Option<wgpu::BindGroup>,
     cursor_texture: Option<wgpu::Texture>,
     cursor_hash: u32,
-    last_frame_at: Option<Instant>,
+}
+
+/// D3D12 fence state for the currently displayed shared texture; when the
+/// upload is replaced we stage `Signal(consumed_value)` after the next GPU submit.
+struct ActiveSharedSync {
+    fence: ID3D12Fence,
+    consumed_value: u64,
 }
 
 impl ViewportRenderer {
@@ -842,13 +908,13 @@ impl ViewportRenderer {
             cursor_uniform: None,
             source_bind_group: None,
             imported: None,
-            source_handle: 0,
+            source_key: None,
+            active_sync: None,
             cpu_serial: 0,
             cpu_texture: None,
             cursor_bind_group: None,
             cursor_texture: None,
             cursor_hash: 0,
-            last_frame_at: None,
         }
     }
 
@@ -991,29 +1057,72 @@ impl ViewportRenderer {
         }))
     }
 
+    /// Stage `Signal(consumed)` for the previously displayed shared texture so
+    /// the D3D11 producer may safely reuse/close its slot after this frame.
+    fn retire_active_sync(&mut self, queue: &wgpu::Queue) {
+        if let Some(active) = self.active_sync.take()
+            && let Some(hal_queue) = unsafe { queue.as_hal::<wgpu::hal::api::Dx12>() }
+        {
+            hal_queue.add_signal_fence(active.fence, active.consumed_value);
+        }
+    }
+
+    /// Clear the imported source (upload removed) including stale cache keys.
+    fn clear_source(&mut self, queue: &wgpu::Queue) {
+        self.retire_active_sync(queue);
+        self.source_key = None;
+        self.source_bind_group = None;
+        self.imported = None;
+        self.cpu_texture = None;
+        self.cpu_serial = 0;
+    }
+
     /// Import a D3D11 NT shared BGRA texture into the wgpu DX12 device via
-    /// `OpenSharedHandle` (zero-copy, Gate A path).
+    /// `OpenSharedHandle` (zero-copy, Gate A path), and enqueue the shared
+    /// fence wait for the producing D3D11 blit.
     fn import_shared_texture(
         &mut self,
         device: &wgpu::Device,
-        handle: usize,
+        queue: &wgpu::Queue,
+        handle: &SharedTextureHandle,
         width: u32,
         height: u32,
+        sync: Option<&WinFrameSync>,
     ) -> Result<wgpu::Texture, String> {
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
+        let raw_handle = handle.raw();
         // SAFETY: opens a live NT shared D3D11 texture handle on the wgpu DX12 device.
-        let texture = (|| unsafe {
+        let outcome = (|| unsafe {
             let Some(hal_dev) = device.as_hal::<wgpu::hal::api::Dx12>() else {
                 return Err("nsh-gpu device is not on the DX12 backend".to_string());
             };
             let raw_d3d12 = hal_dev.raw_device();
             let mut resource: Option<ID3D12Resource> = None;
             raw_d3d12
-                .OpenSharedHandle(HANDLE(handle as *mut core::ffi::c_void), &mut resource)
+                .OpenSharedHandle(HANDLE(raw_handle as *mut core::ffi::c_void), &mut resource)
                 .map_err(|err| format!("ID3D12Device::OpenSharedHandle: {err}"))?;
             let resource = resource.ok_or_else(|| "OpenSharedHandle returned None".to_string())?;
+            let mut active_sync = None;
+            if let Some(sync) = sync {
+                let mut fence: Option<ID3D12Fence> = None;
+                raw_d3d12
+                    .OpenSharedHandle(
+                        HANDLE(sync.fence_handle() as *mut core::ffi::c_void),
+                        &mut fence,
+                    )
+                    .map_err(|err| format!("ID3D12Device::OpenSharedHandle(fence): {err}"))?;
+                let fence = fence.ok_or_else(|| "OpenSharedHandle(fence) returned None".to_string())?;
+                let hal_queue = queue
+                    .as_hal::<wgpu::hal::api::Dx12>()
+                    .ok_or_else(|| "wgpu queue is not on the DX12 backend".to_string())?;
+                hal_queue.add_wait_fence(fence.clone(), sync.produced_value());
+                active_sync = Some(ActiveSharedSync {
+                    fence,
+                    consumed_value: sync.consumed_value(),
+                });
+            }
             let size = wgpu::Extent3d {
                 width,
                 height,
@@ -1027,7 +1136,7 @@ impl ViewportRenderer {
                 1,
                 1,
             );
-            Ok(device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
+            let texture = device.create_texture_from_hal::<wgpu::hal::api::Dx12>(
                 hal_tex,
                 &wgpu::TextureDescriptor {
                     label: Some("rustmote-remote-frame"),
@@ -1040,21 +1149,25 @@ impl ViewportRenderer {
                     view_formats: &[],
                 },
                 wgpu::TextureUses::RESOURCE,
-            ))
+            );
+            Ok((texture, active_sync))
         })();
-        match &texture {
-            Ok(_) => {
+        match outcome {
+            Ok((texture, active_sync)) => {
+                self.active_sync = active_sync;
                 let mut inner = self.shared.inner.lock().unwrap_or_else(|p| p.into_inner());
                 inner.metrics.zero_copy_imported = true;
                 inner.metrics.last_import_error = None;
+                Ok(texture)
             }
             Err(err) => {
+                self.active_sync = None;
                 let mut inner = self.shared.inner.lock().unwrap_or_else(|p| p.into_inner());
                 inner.metrics.zero_copy_imported = false;
                 inner.metrics.last_import_error = Some(err.clone());
+                Err(err)
             }
         }
-        texture
     }
 
     fn upload_rgba_texture(
@@ -1112,12 +1225,18 @@ impl ViewportRenderer {
                 height,
                 ..
             } => {
-                let handle_u64 = *handle as u64;
-                if self.source_bind_group.is_some() && self.source_handle == handle_u64 {
+                let key = upload.shared_key();
+                if self.source_bind_group.is_some() && self.source_key == key {
                     return;
                 }
-                self.source_handle = handle_u64;
-                match self.import_shared_texture(device, *handle, *width, *height) {
+                // Old shared source is no longer used by the upcoming draw;
+                // queue its consumed signal for this submit.
+                self.retire_active_sync(queue);
+                self.source_key = None;
+                let sync = handle
+                    .sync()
+                    .and_then(|sync| sync.as_any().downcast_ref::<WinFrameSync>());
+                match self.import_shared_texture(device, queue, handle, *width, *height, sync) {
                     Ok(texture) => {
                         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                         if let Some(buffer) = self.uniform.clone() {
@@ -1125,12 +1244,15 @@ impl ViewportRenderer {
                                 self.make_bind_group(device, &view, &buffer, "rustmote-source-bg");
                         }
                         self.imported = Some(texture);
+                        self.source_key = key;
                         self.cpu_texture = None;
+                        self.cpu_serial = 0;
                     }
                     Err(_) => {
                         self.source_bind_group = None;
                         self.imported = None;
                         self.cpu_texture = None;
+                        self.source_key = None;
                     }
                 }
             }
@@ -1147,6 +1269,9 @@ impl ViewportRenderer {
                 if self.source_bind_group.is_some() && self.cpu_serial == *serial {
                     return;
                 }
+                // Switching from zero-copy to CPU uploads retires the shared source.
+                self.retire_active_sync(queue);
+                self.source_key = None;
                 self.cpu_serial = *serial;
                 let rgba = nv12_to_rgba(y_plane, uv_plane, *width, *height, *y_stride, *uv_stride);
                 if let Some(texture) = Self::upload_rgba_texture(
@@ -1225,6 +1350,8 @@ impl GpuRenderer for ViewportRenderer {
         // Source texture + bind group.
         if let Some(upload) = upload.as_ref() {
             self.ensure_source(device, queue, upload);
+        } else {
+            self.clear_source(queue);
         }
         self.ensure_cursor(device, queue, &cursor);
 
@@ -1322,11 +1449,6 @@ impl GpuRenderer for ViewportRenderer {
         });
 
         let render_us = started.elapsed().as_micros() as u64;
-        let interval_us = self
-            .last_frame_at
-            .map(|prev| prev.elapsed().as_micros() as u64);
-        self.last_frame_at = Some(Instant::now());
-        let _ = interval_us;
         {
             let mut inner = self.shared.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner.metrics.frames_rendered += 1;
@@ -1454,7 +1576,7 @@ mod tests {
         assert_eq!(rgba.hotspot_x, 1);
         assert_eq!(&rgba.rgba[0..4], &[255, 0, 0, 255]); // red
         assert_eq!(&rgba.rgba[4..8], &[0, 0, 0, 0]); // transparent
-        assert_eq!(&rgba.rgba[8..12], &[0, 0, 255, 255]); // blue
+        assert_eq!(&rgba.rgba[8..12], &[0, 0, 255, 128]); // blue, AA alpha preserved
         assert_eq!(&rgba.rgba[12..16], &[255, 255, 255, 255]); // white
     }
 
@@ -1743,13 +1865,16 @@ mod tests {
         shared
             .submit_decoded(DecodedFrame {
                 meta,
-                handle: NativeFrameHandle::D3d11SharedHandle(0x1234),
+                handle: NativeFrameHandle::D3d11SharedHandle(
+                    SharedTextureHandle::borrowed(0x1234, 1),
+                ),
             })
             .unwrap();
         let (upload, _) = shared.snapshot();
         match upload.expect("frame") {
             FrameUpload::SharedHandle { handle, width, .. } => {
-                assert_eq!(handle, 0x1234);
+                assert_eq!(handle.raw(), 0x1234);
+                assert_eq!(handle.generation(), 1);
                 assert_eq!(width, 1280);
             }
             other => panic!("unexpected upload: {other:?}"),
@@ -1758,11 +1883,84 @@ mod tests {
             shared
                 .submit_decoded(DecodedFrame {
                     meta,
-                    handle: NativeFrameHandle::D3d11SharedHandle(0),
+                    handle: NativeFrameHandle::D3d11SharedHandle(
+                        SharedTextureHandle::borrowed(0, 1),
+                    ),
                 })
                 .is_err()
         );
         assert_eq!(shared.metrics().frames_submitted, 1);
+    }
+
+    #[test]
+    fn recycled_shared_handle_generation_changes_import_key() {
+        let first = FrameUpload::SharedHandle {
+            handle: SharedTextureHandle::borrowed(0x1234, 1),
+            width: 1280,
+            height: 720,
+            rotation: FrameRotation::Deg0,
+        };
+        // Windows reuses the same NT handle integer after close; a new
+        // generation with a different size must force a D3D12 re-import.
+        let recycled = FrameUpload::SharedHandle {
+            handle: SharedTextureHandle::borrowed(0x1234, 2),
+            width: 720,
+            height: 1280,
+            rotation: FrameRotation::Deg0,
+        };
+        assert_ne!(first.shared_key(), recycled.shared_key());
+        assert_eq!(first.shared_key().unwrap().raw, 0x1234);
+        assert_eq!(recycled.shared_key().unwrap().generation, 2);
+    }
+
+    #[test]
+    fn cursor_shape_rgba_rejects_oversized_and_malformed_masks() {
+        let oversized = CursorShape {
+            shape_type: 2,
+            width: 65_535,
+            height: 65_535,
+            pitch: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bitmap: vec![0xFF; 64],
+            hash: 1,
+        };
+        let rgba = cursor_shape_rgba(&oversized);
+        assert!(rgba.rgba.is_empty(), "must not allocate ~17 GiB");
+
+        let malformed_mono = CursorShape {
+            shape_type: 1,
+            width: 32,
+            height: 32,
+            pitch: 1,
+            hotspot_x: 0,
+            hotspot_y: 0,
+            bitmap: vec![0xFF; 64],
+            hash: 2,
+        };
+        let rgba = cursor_shape_rgba(&malformed_mono);
+        assert!(rgba.rgba.is_empty(), "pitch smaller than width/8 rejected");
+    }
+
+    #[test]
+    fn monochrome_cursor_with_dxgi_normalized_height_renders_opaque_pixels() {
+        // DXGI monochrome shapes normalize height to the real cursor height
+        // and carry AND + XOR masks (`2 * pitch * height` bytes).
+        let bitmap = vec![0x00; 256];
+        let shape = CursorShape::new(1, 32, 32, 4, 0, 0, bitmap).unwrap();
+        let rgba = cursor_shape_rgba(&shape);
+        assert_eq!((rgba.width, rgba.height), (32, 32));
+        assert_eq!(rgba.rgba.len(), 32 * 32 * 4);
+        assert_eq!(&rgba.rgba[0..4], &[0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn color_cursor_preserves_anti_aliased_alpha() {
+        let bitmap = vec![10, 20, 30, 128, 40, 50, 60, 0];
+        let shape = CursorShape::new(2, 2, 1, 8, 0, 0, bitmap).unwrap();
+        let rgba = cursor_shape_rgba(&shape);
+        assert_eq!(&rgba.rgba[0..4], &[30, 20, 10, 128]);
+        assert_eq!(&rgba.rgba[4..8], &[0, 0, 0, 0]);
     }
 
     #[test]

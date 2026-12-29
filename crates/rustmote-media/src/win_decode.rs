@@ -18,9 +18,43 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
 
-use rustmote_core::{DecodedFrame, FrameMeta, NativeFrameHandle};
+use rustmote_core::{
+    DecodedFrame, FrameMeta, NativeFrameHandle, SharedTextureHandle, SharedTextureSync,
+};
+
+/// Marker guard for a thread that joined COM as multithreaded apartment
+/// (required before Media Foundation MFT enumeration/activation).
+pub struct ComMtaGuard {
+    initialized: bool,
+}
+
+impl ComMtaGuard {
+    #[must_use]
+    pub fn init() -> Self {
+        // SAFETY: COM init on the calling worker thread; paired in Drop when S_OK/S_FALSE.
+        let hr = unsafe {
+            windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            )
+        };
+        Self {
+            initialized: hr.0 >= 0,
+        }
+    }
+}
+
+impl Drop for ComMtaGuard {
+    fn drop(&mut self) {
+        if self.initialized {
+            // SAFETY: pairs successful CoInitializeEx on this thread.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
 
 use crate::MediaError;
 
@@ -73,6 +107,60 @@ impl DecoderKind {
 impl std::fmt::Display for DecoderKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Per-frame cross-API synchronization metadata for a shared BGRA texture.
+///
+/// The D3D11 producer signals `produced_value` on the shared fence after the
+/// blit; the D3D12 consumer enqueues `Wait(fence, produced_value)` before
+/// sampling and `Signal(fence, consumed_value)` once the imported texture is no
+/// longer displayed.
+pub struct WinFrameSync {
+    fence_handle: usize,
+    produced_value: u64,
+    consumed_value: u64,
+    _fence_owner: Arc<FenceHandleOwner>,
+}
+
+impl WinFrameSync {
+    #[must_use]
+    pub fn fence_handle(&self) -> usize {
+        self.fence_handle
+    }
+
+    #[must_use]
+    pub fn produced_value(&self) -> u64 {
+        self.produced_value
+    }
+
+    #[must_use]
+    pub fn consumed_value(&self) -> u64 {
+        self.consumed_value
+    }
+}
+
+impl SharedTextureSync for WinFrameSync {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+struct FenceHandleOwner {
+    handle: usize,
+}
+
+unsafe impl Send for FenceHandleOwner {}
+unsafe impl Sync for FenceHandleOwner {}
+
+impl Drop for FenceHandleOwner {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            // SAFETY: created by ID3D11Fence::CreateSharedHandle.
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.handle as *mut c_void));
+            }
+        }
     }
 }
 
@@ -176,7 +264,23 @@ impl WinH264Decoder {
         }
         let started = std::time::Instant::now();
         let frames = match &mut self.inner {
-            DecoderInner::MediaFoundation(decoder) => decoder.decode(access_unit, meta)?,
+            DecoderInner::MediaFoundation(decoder) => match decoder.decode(access_unit, meta) {
+                Ok(frames) => {
+                    self.stats.stream_changes = decoder.stream_changes;
+                    frames
+                }
+                Err(err) => {
+                    // Runtime hardware failure: switch permanently to OpenH264
+                    // and retry this access unit once on the software backend.
+                    let reason = err.to_string();
+                    log::warn!("Media Foundation hardware decode failed ({reason}); falling back to OpenH264");
+                    self.force_software_fallback(reason)?;
+                    match &mut self.inner {
+                        DecoderInner::OpenH264(decoder) => decoder.decode(access_unit, meta)?,
+                        DecoderInner::MediaFoundation(_) => unreachable!("fallback installs software"),
+                    }
+                }
+            },
             DecoderInner::OpenH264(decoder) => decoder.decode(access_unit, meta)?,
         };
         let elapsed_us = started.elapsed().as_micros() as u64;
@@ -200,6 +304,24 @@ impl WinH264Decoder {
             DecoderInner::MediaFoundation(decoder) => decoder.flush(),
             DecoderInner::OpenH264(decoder) => decoder.flush(),
         }
+    }
+
+    /// Switch to the OpenH264 software backend immediately (runtime fallback
+    /// after a hardware decode or shared-texture import failure). The new
+    /// backend decodes from the next IDR; `fallback_reason` is surfaced in telemetry.
+    pub fn force_software_fallback(&mut self, reason: impl Into<String>) -> Result<(), MediaError> {
+        if matches!(self.inner, DecoderInner::OpenH264(_)) {
+            return Ok(());
+        }
+        let reason = reason.into();
+        let decoder = SwDecoder::new().map_err(|err| {
+            MediaError::Decode(format!(
+                "OpenH264 fallback after {reason} failed: {err}"
+            ))
+        })?;
+        self.inner = DecoderInner::OpenH264(decoder);
+        self.stats.fallback_reason = Some(reason);
+        Ok(())
     }
 }
 
@@ -311,7 +433,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_RESOURCE_MISC_SHARED,
+    D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_FENCE_FLAG_SHARED, D3D11_RESOURCE_MISC_SHARED,
     D3D11_RESOURCE_MISC_SHARED_NTHANDLE, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
     D3D11_VIDEO_PROCESSOR_CONTENT_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC,
@@ -319,15 +441,16 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_STREAM,
     D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
     D3D11_VPOV_DIMENSION_TEXTURE2D, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Multithread, ID3D11Texture2D, ID3D11VideoContext, ID3D11VideoDevice,
-    ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
-    ID3D11VideoProcessorOutputView,
+    ID3D11DeviceContext4, ID3D11Device5, ID3D11Fence, ID3D11Multithread, ID3D11Texture2D,
+    ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+    ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, IDXGIFactory1, IDXGIResource1,
+    CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIFactory1,
+    IDXGIResource1,
 };
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIBuffer,
@@ -471,31 +594,40 @@ fn enumerate_hw_decoders() -> Result<Vec<IMFActivate>, String> {
     }
     .map_err(|err| format!("MFTEnumEx(H.264 decoder): {err}"))?;
     let mut out = Vec::new();
-    if !activates_ptr.is_null() && count > 0 {
-        // SAFETY: `count` initialized slots allocated by MFTEnumEx.
-        let slice = unsafe { std::slice::from_raw_parts_mut(activates_ptr, count as usize) };
-        for item in slice {
-            if let Some(activate) = item.take() {
-                out.push(activate);
+    if !activates_ptr.is_null() {
+        if count > 0 {
+            // SAFETY: `count` initialized slots allocated by MFTEnumEx.
+            let slice = unsafe { std::slice::from_raw_parts_mut(activates_ptr, count as usize) };
+            for item in slice {
+                if let Some(activate) = item.take() {
+                    out.push(activate);
+                }
             }
         }
-        // SAFETY: frees the array allocated by MFTEnumEx.
+        // SAFETY: frees the array allocated by MFTEnumEx even when count == 0.
         unsafe { CoTaskMemFree(Some(activates_ptr as *const c_void)) };
     }
     Ok(out)
 }
 
 /// NV12 decoded texture → shared BGRA NT-handle texture through
-/// `ID3D11VideoProcessor` on the decoder's D3D11 device.
+/// `ID3D11VideoProcessor` on the decoder's D3D11 device, with a shared
+/// `ID3D11Fence` for producer/consumer ordering across D3D11 and D3D12.
 struct BgraBlit {
     context: ID3D11DeviceContext,
+    context4: ID3D11DeviceContext4,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext,
     enumerator: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
     _output_texture: ID3D11Texture2D,
     output_view: ID3D11VideoProcessorOutputView,
-    shared_handle: HANDLE,
+    shared_texture: SharedTextureHandle,
+    fence: ID3D11Fence,
+    fence_owner: Arc<FenceHandleOwner>,
+    fence_seq: u64,
+    last_produced: u64,
+    last_consumed: u64,
     /// Coded NV12 texture size (includes codec alignment padding).
     src_w: u32,
     src_h: u32,
@@ -513,6 +645,7 @@ impl BgraBlit {
         src_w: u32,
         src_h: u32,
         visible: (u32, u32, u32, u32),
+        generation: u64,
     ) -> Result<Self, String> {
         let (vx, vy, vis_w, vis_h) = visible;
         let src_w = src_w.max(2) & !1;
@@ -530,6 +663,27 @@ impl BgraBlit {
         };
         let video_device: ID3D11VideoDevice = device.cast().map_err(|e| e.to_string())?;
         let video_context: ID3D11VideoContext = context.cast().map_err(|e| e.to_string())?;
+        let context4: ID3D11DeviceContext4 = context.cast().map_err(|e| e.to_string())?;
+        let device5: ID3D11Device5 = device.cast().map_err(|e| e.to_string())?;
+        let mut fence: Option<ID3D11Fence> = None;
+        // SAFETY: valid D3D11 device; creates a shared fence for interop.
+        unsafe {
+            device5.CreateFence(0, D3D11_FENCE_FLAG_SHARED, std::ptr::from_mut(&mut fence))
+        }
+        .map_err(|e| format!("CreateFence(shared): {e}"))?;
+        let fence = fence.ok_or_else(|| "CreateFence returned no fence".to_string())?;
+        // SAFETY: fence was created with D3D11_FENCE_FLAG_SHARED.
+        let fence_raw = unsafe {
+            fence.CreateSharedHandle(
+                None,
+                (DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0) as u32,
+                PCWSTR::null(),
+            )
+        }
+        .map_err(|e| format!("fence CreateSharedHandle: {e}"))?;
+        let fence_owner = Arc::new(FenceHandleOwner {
+            handle: fence_raw.0 as usize,
+        });
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL {
@@ -604,13 +758,23 @@ impl BgraBlit {
 
         Ok(Self {
             context: context.clone(),
+            context4,
             video_device,
             video_context,
             enumerator,
             processor,
             _output_texture: output_texture,
             output_view,
-            shared_handle,
+            shared_texture: SharedTextureHandle::new(
+                shared_handle.0 as usize,
+                generation,
+                close_nt_handle,
+            ),
+            fence,
+            fence_owner,
+            fence_seq: 0,
+            last_produced: 0,
+            last_consumed: 0,
             src_w,
             src_h,
             src_rect,
@@ -619,14 +783,28 @@ impl BgraBlit {
         })
     }
 
-    #[must_use]
-    fn nt_handle(&self) -> usize {
-        self.shared_handle.0 as usize
+    /// True when the D3D12 consumer already signalled that the previous frame
+    /// written into this slot is no longer displayed, so the slot can be
+    /// reused without any cross-API overwrite race.
+    fn is_reusable(&self) -> bool {
+        if self.fence_seq == 0 {
+            return true;
+        }
+        let needed = self.fence_seq * 2 + 1;
+        // SAFETY: valid shared fence; non-blocking completed-value query.
+        unsafe { self.fence.GetCompletedValue() >= needed }
     }
 
     /// Convert the NV12 `source` texture into the shared BGRA texture on the
-    /// GPU and flush the immediate context.
-    fn convert(&self, source: &ID3D11Texture2D) -> Result<(), String> {
+    /// GPU, signal the shared fence, and flush the immediate context.
+    ///
+    /// Caller guarantees the slot is reusable ([`Self::is_reusable`]); a slot
+    /// that was never imported or not yet released is replaced instead.
+    fn convert(
+        &mut self,
+        source: &ID3D11Texture2D,
+        array_slice: u32,
+    ) -> Result<(), String> {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: valid texture.
         unsafe { source.GetDesc(&mut desc) };
@@ -636,16 +814,12 @@ impl BgraBlit {
                 desc.Width, desc.Height, self.src_w, self.src_h
             ));
         }
-        let input_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            FourCC: 0,
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
-                Texture2D: D3D11_TEX2D_VPIV {
-                    MipSlice: 0,
-                    ArraySlice: 0,
-                },
-            },
-        };
+        if self.fence_seq > 0 {
+            // SAFETY: is_reusable() observed the consumer's release value;
+            // enqueue the same dependency before overwriting the texture.
+            let _ = unsafe { self.context4.Wait(&self.fence, self.fence_seq * 2 + 1) };
+        }
+        let input_desc = video_input_view_desc(0, array_slice);
         let mut input_view: Option<ID3D11VideoProcessorInputView> = None;
         // SAFETY: valid NV12 texture and descriptor.
         unsafe {
@@ -709,19 +883,56 @@ impl BgraBlit {
             // SAFETY: `streams` still holds the duplicated interface pointer.
             ManuallyDrop::drop(&mut streams[0].pInputSurface);
             result.map_err(|e| format!("VideoProcessorBlt: {e}"))?;
+            let produced = self.fence_seq + 1;
+            let produced_value = produced * 2;
+            // SAFETY: fence belongs to the same device as the context.
+            self.context4
+                .Signal(&self.fence, produced_value)
+                .map_err(|e| format!("fence Signal: {e}"))?;
             self.context.Flush();
+            self.fence_seq = produced;
+            self.last_produced = produced_value;
+            self.last_consumed = produced_value + 1;
         }
         Ok(())
     }
+
+    fn frame_sync(&self) -> Arc<dyn SharedTextureSync> {
+        Arc::new(WinFrameSync {
+            fence_handle: self.fence_owner.handle,
+            produced_value: self.last_produced,
+            consumed_value: self.last_consumed,
+            _fence_owner: self.fence_owner.clone(),
+        })
+    }
+
+    fn frame_handle(&self) -> SharedTextureHandle {
+        self.shared_texture.clone().with_sync(self.frame_sync())
+    }
+
+    fn matches(&self, src_w: u32, src_h: u32, src_rect: RECT, out_w: u32, out_h: u32) -> bool {
+        self.src_w == src_w
+            && self.src_h == src_h
+            && self.src_rect == src_rect
+            && self.out_w == out_w
+            && self.out_h == out_h
+    }
 }
 
-impl Drop for BgraBlit {
-    fn drop(&mut self) {
-        if !self.shared_handle.is_invalid() {
-            // SAFETY: this type created the handle via CreateSharedHandle.
-            unsafe {
-                let _ = CloseHandle(self.shared_handle);
-            }
+/// Process-wide monotonic generation: reused NT handle values and fresh
+/// decoder instances can never collide with a previous import generation.
+static NEXT_TEXTURE_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_texture_generation() -> u64 {
+    NEXT_TEXTURE_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+/// SAFETY: called by `SharedTextureHandle` when the last clone is dropped.
+unsafe fn close_nt_handle(raw: usize) {
+    if raw != 0 {
+        // SAFETY: raw was produced by `IDXGIResource1::CreateSharedHandle`.
+        unsafe {
+            let _ = CloseHandle(HANDLE(raw as *mut c_void));
         }
     }
 }
@@ -737,10 +948,26 @@ struct MfDecoder {
     output_height: u32,
     /// Visible aperture `(x, y, w, h)` reported by the decoder output type.
     output_visible: (u32, u32, u32, u32),
-    blit: Option<BgraBlit>,
+    /// Small ring of shared BGRA outputs for D3D11→D3D12 pipelining.
+    blits: Vec<BgraBlit>,
+    next_blit: usize,
     free_nv12: Vec<ID3D11Texture2D>,
     stream_changes: u32,
     streaming: bool,
+}
+
+/// One `ProcessOutput` step; distinguishes "need more input" from a stream
+/// renegotiation (after which another `ProcessOutput` may immediately yield
+/// the newly negotiated frame).
+enum OutputStep {
+    Frame {
+        texture: ID3D11Texture2D,
+        array_slice: u32,
+        width: u32,
+        height: u32,
+    },
+    NeedMoreInput,
+    StreamChanged,
 }
 
 impl MfDecoder {
@@ -757,8 +984,6 @@ impl MfDecoder {
                 Ok(decoder) => return Ok(decoder),
                 Err(err) => {
                     last_error = err;
-                    // SAFETY: release the failed activation without affecting other MFTs.
-                    let _ = unsafe { activate.ShutdownObject() };
                 }
             }
         }
@@ -821,7 +1046,8 @@ impl MfDecoder {
                 output_width: width,
                 output_height: height,
                 output_visible: visible,
-                blit: None,
+                blits: Vec::with_capacity(3),
+                next_blit: 0,
                 free_nv12: Vec::new(),
                 stream_changes: 0,
                 streaming: false,
@@ -951,8 +1177,8 @@ impl MfDecoder {
         }
     }
 
-    /// Process one output sample, returning its NV12 texture and dimensions.
-    fn process_one_output(&mut self) -> Result<Option<(ID3D11Texture2D, u32, u32)>, MediaError> {
+    /// Process one output sample, returning its NV12 texture, array slice and dimensions.
+    fn process_one_output(&mut self) -> Result<OutputStep, MediaError> {
         let provided_sample = if self.provides_samples {
             None
         } else {
@@ -990,9 +1216,9 @@ impl MfDecoder {
                     if let Some((texture, _)) = provided_sample {
                         self.free_nv12.push(texture);
                     }
-                    return Ok(None);
+                    return Ok(OutputStep::NeedMoreInput);
                 };
-                let texture = match decode_sample_texture(&sample) {
+                let (texture, array_slice) = match decode_sample_texture(&sample) {
                     Ok(texture) => texture,
                     Err(err) => {
                         if let Some((texture, _)) = provided_sample {
@@ -1009,14 +1235,19 @@ impl MfDecoder {
                 if let Some((pooled, _)) = provided_sample {
                     self.free_nv12.push(pooled);
                 }
-                Ok(Some((texture, desc.Width, desc.Height)))
+                Ok(OutputStep::Frame {
+                    texture,
+                    array_slice,
+                    width: desc.Width,
+                    height: desc.Height,
+                })
             }
             Err(err) if err.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
                 cleanup_buffer(&mut buffer);
                 if let Some((texture, _)) = provided_sample {
                     self.free_nv12.push(texture);
                 }
-                Ok(None)
+                Ok(OutputStep::NeedMoreInput)
             }
             Err(err) if err.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                 cleanup_buffer(&mut buffer);
@@ -1028,9 +1259,10 @@ impl MfDecoder {
                 self.output_height = height;
                 self.output_visible = visible;
                 self.free_nv12.clear();
-                self.blit = None;
+                self.blits.clear();
+                self.next_blit = 0;
                 self.stream_changes = self.stream_changes.saturating_add(1);
-                Ok(None)
+                Ok(OutputStep::StreamChanged)
             }
             Err(err) => {
                 cleanup_buffer(&mut buffer);
@@ -1049,11 +1281,22 @@ impl MfDecoder {
     ) -> Result<Vec<DecodedFrame>, MediaError> {
         self.ensure_streaming()?;
         let sample = self.new_input_sample(access_unit, meta.capture_ts_us)?;
+        let mut out = Vec::new();
         if !self.process_input(&sample)? {
-            // Drain pending outputs and retry once.
-            let mut guard = 0;
-            while guard < 8 && self.process_one_output()?.is_some() {
+            // Drain pending outputs (keeping their frames) and retry once.
+            let mut guard = 0u32;
+            while guard < 32 {
                 guard += 1;
+                match self.process_one_output()? {
+                    OutputStep::Frame {
+                        texture,
+                        array_slice,
+                        width,
+                        height,
+                    } => self.emit_frame(texture, array_slice, width, height, meta, &mut out)?,
+                    OutputStep::StreamChanged => continue,
+                    OutputStep::NeedMoreInput => break,
+                }
             }
             if !self.process_input(&sample)? {
                 return Err(MediaError::Decode(
@@ -1062,57 +1305,111 @@ impl MfDecoder {
             }
         }
 
-        let mut out = Vec::new();
         let mut iterations = 0u32;
         loop {
             iterations += 1;
-            if iterations > 32 {
+            if iterations > 64 {
                 break;
             }
-            let Some((texture, width, height)) = self.process_one_output()? else {
-                // A stream change consumed this iteration but the frame may
-                // still be pending; the next input or a later ProcessOutput
-                // yields it. Stop when no more output is immediately ready.
-                if iterations > 1 {
-                    break;
-                }
-                continue;
-            };
-            if width == 0
-                || height == 0
-                || width > MAX_DECODED_DIMENSION
-                || height > MAX_DECODED_DIMENSION
-            {
-                continue;
+            match self.process_one_output()? {
+                OutputStep::Frame {
+                    texture,
+                    array_slice,
+                    width,
+                    height,
+                } => self.emit_frame(texture, array_slice, width, height, meta, &mut out)?,
+                OutputStep::StreamChanged => continue,
+                OutputStep::NeedMoreInput => break,
             }
-            let (vx, vy, vis_w, vis_h) = self.output_visible;
-            let visible = if vis_w == 0 || vis_h == 0 || vis_w > width || vis_h > height {
-                (0, 0, width, height)
-            } else {
-                (vx, vy, vis_w, vis_h)
-            };
-            if self.blit.as_ref().is_none_or(|blit| {
-                blit.src_w != (width & !1)
-                    || blit.src_h != (height & !1)
-                    || blit.out_w != (visible.2 & !1)
-                    || blit.out_h != (visible.3 & !1)
-            }) {
-                self.blit = Some(
-                    BgraBlit::new(&self._device, &self.context, width, height, visible)
-                        .map_err(MediaError::Decode)?,
-                );
-            }
-            let blit = self.blit.as_ref().expect("blit created above");
-            blit.convert(&texture).map_err(MediaError::Decode)?;
-            let mut out_meta = meta;
-            out_meta.width = blit.out_w;
-            out_meta.height = blit.out_h;
-            out.push(DecodedFrame {
-                meta: out_meta,
-                handle: NativeFrameHandle::D3d11SharedHandle(blit.nt_handle()),
-            });
         }
         Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_frame(
+        &mut self,
+        texture: ID3D11Texture2D,
+        array_slice: u32,
+        width: u32,
+        height: u32,
+        meta: FrameMeta,
+        out: &mut Vec<DecodedFrame>,
+    ) -> Result<(), MediaError> {
+        if width == 0
+            || height == 0
+            || width > MAX_DECODED_DIMENSION
+            || height > MAX_DECODED_DIMENSION
+        {
+            return Ok(());
+        }
+        let (vx, vy, vis_w, vis_h) = self.output_visible;
+        let visible = if vis_w == 0 || vis_h == 0 || vis_w > width || vis_h > height {
+            (0, 0, width, height)
+        } else {
+            (vx, vy, vis_w, vis_h)
+        };
+        let src_w = width.max(2) & !1;
+        let src_h = height.max(2) & !1;
+        let out_w = (visible.2.min(src_w)).max(2) & !1;
+        let out_h = (visible.3.min(src_h)).max(2) & !1;
+        let vx_clamped = visible.0.min(src_w.saturating_sub(out_w)) as i32;
+        let vy_clamped = visible.1.min(src_h.saturating_sub(out_h)) as i32;
+        let src_rect = RECT {
+            left: vx_clamped,
+            top: vy_clamped,
+            right: vx_clamped + out_w as i32,
+            bottom: vy_clamped + out_h as i32,
+        };
+
+        const RING_CAPACITY: usize = 3;
+        let reusable: Vec<bool> = self
+            .blits
+            .iter()
+            .map(|blit| {
+                blit.matches(src_w, src_h, src_rect, out_w, out_h) && blit.is_reusable()
+            })
+            .collect();
+        let chosen = pick_reusable_slot(&reusable, self.next_blit);
+        let slot = match chosen {
+            Some(index) => index,
+            None if self.blits.len() < RING_CAPACITY => self.blits.len(),
+            None => self.next_blit % self.blits.len().max(1),
+        };
+        if slot >= self.blits.len() {
+            let generation = next_texture_generation();
+            self.blits.push(
+                BgraBlit::new(&self._device, &self.context, width, height, visible, generation)
+                    .map_err(MediaError::Decode)?,
+            );
+        } else if chosen.is_none() {
+            // Ring full and every slot is busy, never imported, or a different
+            // geometry: swap in a fresh texture/handle/fence so the decoder
+            // never overwrites a texture D3D12 may still read.
+            let generation = next_texture_generation();
+            let fresh = BgraBlit::new(
+                &self._device,
+                &self.context,
+                width,
+                height,
+                visible,
+                generation,
+            )
+            .map_err(MediaError::Decode)?;
+            self.blits[slot] = fresh;
+        }
+        self.next_blit = (slot + 1) % self.blits.len().max(1);
+        let blit = &mut self.blits[slot];
+        blit.convert(&texture, array_slice)
+            .map_err(MediaError::Decode)?;
+        let mut out_meta = meta;
+        out_meta.width = blit.out_w;
+        out_meta.height = blit.out_h;
+        let handle = blit.frame_handle();
+        out.push(DecodedFrame {
+            meta: out_meta,
+            handle: NativeFrameHandle::D3d11SharedHandle(handle),
+        });
+        Ok(())
     }
 
     fn flush(&mut self) -> Result<(), MediaError> {
@@ -1131,7 +1428,8 @@ impl MfDecoder {
         }
         self.streaming = false;
         self.free_nv12.clear();
-        self.blit = None;
+        self.blits.clear();
+        self.next_blit = 0;
         Ok(())
     }
 }
@@ -1263,8 +1561,9 @@ fn read_visible_aperture(
     (x, y, vis_w, vis_h)
 }
 
-/// Extract the decoded `ID3D11Texture2D` from an MFT output sample.
-fn decode_sample_texture(sample: &IMFSample) -> Result<ID3D11Texture2D, MediaError> {
+/// Extract the decoded `ID3D11Texture2D` and its `Texture2DArray` subresource
+/// slice (`IMFDXGIBuffer::GetSubresourceIndex`) from an MFT output sample.
+fn decode_sample_texture(sample: &IMFSample) -> Result<(ID3D11Texture2D, u32), MediaError> {
     let buffer = unsafe { sample.GetBufferByIndex(0) }
         .map_err(|e| MediaError::Decode(format!("GetBufferByIndex: {e}")))?;
     let dxgi_buffer: IMFDXGIBuffer = buffer
@@ -1284,7 +1583,38 @@ fn decode_sample_texture(sample: &IMFSample) -> Result<ID3D11Texture2D, MediaErr
         <ID3D11Texture2D as windows::core::Type<ID3D11Texture2D>>::from_abi(raw)
             .map_err(|e| MediaError::Decode(format!("texture from_abi: {e}")))?
     };
-    Ok(texture)
+    let mut array_slice = 0u32;
+    // SAFETY: DXVA MFT pools are Texture2DArray; the subresource index is the
+    // array slice that receives this frame's NV12 output.
+    if let Ok(index) = unsafe { dxgi_buffer.GetSubresourceIndex() } {
+        array_slice = index;
+    }
+    Ok((texture, array_slice))
+}
+
+/// Pick the next reusable ring slot (starting at `next`): matching geometry
+/// and already released by the D3D12 consumer.
+fn pick_reusable_slot(reusable: &[bool], next: usize) -> Option<usize> {
+    let len = reusable.len();
+    if len == 0 {
+        return None;
+    }
+    (0..len)
+        .map(|offset| (next + offset) % len)
+        .find(|&index| reusable[index])
+}
+
+fn video_input_view_desc(fourcc: u32, array_slice: u32) -> D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+        FourCC: fourcc,
+        ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+            Texture2D: D3D11_TEX2D_VPIV {
+                MipSlice: 0,
+                ArraySlice: array_slice,
+            },
+        },
+    }
 }
 
 #[cfg(test)]
@@ -1391,6 +1721,34 @@ mod tests {
         assert!(config.low_latency);
     }
 
+    #[test]
+    fn texture_generation_is_process_wide_monotonic() {
+        let first = next_texture_generation();
+        let second = next_texture_generation();
+        assert!(second > first);
+    }
+
+    #[test]
+    fn video_input_view_desc_uses_subresource_array_slice() {
+        let desc = video_input_view_desc(0, 5);
+        assert_eq!(desc.ViewDimension, D3D11_VPIV_DIMENSION_TEXTURE2D);
+        // SAFETY: the union is initialized for Texture2D in the helper.
+        let tex2d = unsafe { desc.Anonymous.Texture2D };
+        assert_eq!(tex2d.MipSlice, 0);
+        assert_eq!(tex2d.ArraySlice, 5);
+    }
+
+    #[test]
+    fn ring_slot_selection_round_robins_reusable_slots() {
+        assert_eq!(pick_reusable_slot(&[], 0), None);
+        assert_eq!(pick_reusable_slot(&[true, true, true], 0), Some(0));
+        assert_eq!(pick_reusable_slot(&[true, true, true], 1), Some(1));
+        assert_eq!(pick_reusable_slot(&[true, true, true], 2), Some(2));
+        assert_eq!(pick_reusable_slot(&[false, true, false], 0), Some(1));
+        assert_eq!(pick_reusable_slot(&[false, false, true], 2), Some(2));
+        assert_eq!(pick_reusable_slot(&[false, false, false], 1), None);
+    }
+
     /// Local hardware smoke test: decodes a real H.264 stream through the
     /// Media Foundation hardware MFT, converts to a shared BGRA texture, and
     /// verifies a non-zero NT handle plus plausible decode timing.
@@ -1416,7 +1774,7 @@ mod tests {
             for frame in decoder.decode(au, meta()).expect("hardware decode") {
                 frames += 1;
                 match frame.handle {
-                    NativeFrameHandle::D3d11SharedHandle(handle) => assert_ne!(handle, 0),
+                    NativeFrameHandle::D3d11SharedHandle(handle) => assert_ne!(handle.raw(), 0),
                     other => panic!("hardware decoder returned {other:?}"),
                 }
                 assert!(frame.meta.width >= 64 && frame.meta.height >= 48);
@@ -1429,5 +1787,16 @@ mod tests {
         );
         assert!(frames >= 1, "hardware decoder produced no frames");
         assert!(decoder.stats().max_decode_us > 0);
+
+        // Runtime fallback: requesting software switches permanently and
+        // records the reason in telemetry.
+        decoder
+            .force_software_fallback("hardware smoke requested fallback")
+            .expect("software fallback");
+        assert_eq!(decoder.kind(), DecoderKind::OpenH264Sw);
+        assert_eq!(
+            decoder.stats().fallback_reason.as_deref(),
+            Some("hardware smoke requested fallback")
+        );
     }
 }

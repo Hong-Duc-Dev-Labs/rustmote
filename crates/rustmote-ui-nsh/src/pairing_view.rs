@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use qrcode::QrCode;
 use rustmote_transport::pairing::{PAIRING_WINDOW, QR_TICKET_TTL};
-use rustmote_transport::{PairingWindowInfo, SasCode};
+use rustmote_transport::SasCode;
 
 /// Quiet-zone modules around the QR symbol.
 pub const QR_QUIET_ZONE: usize = 4;
@@ -141,33 +141,6 @@ impl PairingCountdown {
     }
 }
 
-/// What the host pairing card renders.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HostPairingCard {
-    pub qr_svg: String,
-    pub pin: String,
-    pub qr_expired: bool,
-    pub window_expired: bool,
-    pub window_remaining_secs: u64,
-    pub qr_remaining_secs: u64,
-}
-
-/// Build the host pairing card from the transport's current window info.
-pub fn host_pairing_card(
-    info: &PairingWindowInfo,
-    countdown: PairingCountdown,
-    now: Instant,
-) -> Result<HostPairingCard, String> {
-    Ok(HostPairingCard {
-        qr_svg: qr_svg(&info.qr_text)?,
-        pin: info.pin.clone(),
-        qr_expired: countdown.qr_expired(now),
-        window_expired: countdown.window_expired(now),
-        window_remaining_secs: countdown.window_remaining_secs(now),
-        qr_remaining_secs: countdown.qr_remaining_secs(now),
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,32 +231,4 @@ mod tests {
         assert_eq!(countdown.window_remaining_secs(t120), 0);
     }
 
-    #[test]
-    fn host_card_exposes_svg_pin_and_expiry() {
-        let now = Instant::now();
-        let payload = rustmote_transport::QrPairingPayload {
-            version: 1,
-            endpoint_id: iroh::SecretKey::generate().public().to_string(),
-            relay_url: None,
-            lan_addrs: vec!["192.168.1.10:53412".to_string()],
-            pairing_nonce: "0123456789abcdef0123456789abcdef".to_string(),
-            expires_at: 4_000_000_000,
-        };
-        let info = PairingWindowInfo {
-            qr_text: payload.encode().unwrap(),
-            payload,
-            pin: "654321".to_string(),
-        };
-        let card = host_pairing_card(
-            &info,
-            PairingCountdown::start(now),
-            now + Duration::from_secs(61),
-        )
-        .unwrap();
-        assert_eq!(card.pin, "654321");
-        assert!(card.qr_expired);
-        assert!(!card.window_expired);
-        assert_eq!(card.window_remaining_secs, 59);
-        assert!(card.qr_svg.contains("<svg"));
-    }
 }

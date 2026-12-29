@@ -348,17 +348,18 @@ fn map_send_datagram(err: SendDatagramError) -> TransportError {
     }
 }
 
-/// An authenticated session handed to the application after ACL + Hello.
-#[derive(Debug)]
-pub struct AcceptedSession {
-    pub io: SessionIo,
-    pub peer: PairedPeer,
-    pub state: SessionState,
+/// Owned permission checker detached from the session I/O so a host loop can
+/// split the streams yet still evaluate the live ACL with the single transport
+/// policy implementation.
+#[derive(Debug, Clone)]
+pub struct SessionPermissionGuard {
+    peer: PairedPeer,
+    state: SessionState,
     acl: Arc<RwLock<AclStore>>,
 }
 
-impl AcceptedSession {
-    /// Current permission bits from the live ACL (reflects `SessionServer::set_permissions`).
+impl SessionPermissionGuard {
+    /// Current permission bits from the live ACL.
     #[must_use]
     pub fn current_permissions(&self) -> Option<PeerPermissions> {
         let peer = self.peer.peer_id()?;
@@ -369,14 +370,15 @@ impl AcceptedSession {
         acl.get(&peer).map(|paired| paired.permissions)
     }
 
-    /// Permission-gated check for an inbound control message, evaluated
-    /// against the live ACL so revocation and permission edits apply immediately.
+    /// Permission-gated check for an inbound control message.
     pub fn check_control_permission(&self, msg: &ControlMsg) -> Result<(), SessionError> {
         let required = match msg {
             ControlMsg::SelectMonitor { .. }
             | ControlMsg::PliRequest { .. }
             | ControlMsg::BitrateHint { .. } => Some(PeerPermissions::VIEW_SCREEN),
-            ControlMsg::InputBatch { .. } => Some(PeerPermissions::CONTROL_INPUT),
+            ControlMsg::InputBatch { .. } | ControlMsg::InputMode { .. } => {
+                Some(PeerPermissions::CONTROL_INPUT)
+            }
             ControlMsg::ClipboardText { .. } => Some(PeerPermissions::CLIPBOARD),
             ControlMsg::VirtualDisplayRequest { .. } => Some(PeerPermissions::EXTENDED_DISPLAY),
             _ => None,
@@ -394,6 +396,39 @@ impl AcceptedSession {
             return Err(SessionError::PermissionDenied("permission bit not granted"));
         }
         Ok(())
+    }
+}
+
+/// An authenticated session handed to the application after ACL + Hello.
+#[derive(Debug)]
+pub struct AcceptedSession {
+    pub io: SessionIo,
+    pub peer: PairedPeer,
+    pub state: SessionState,
+    acl: Arc<RwLock<AclStore>>,
+}
+
+impl AcceptedSession {
+    /// Permission checker usable after [`SessionIo::into_split`] consumes the I/O.
+    #[must_use]
+    pub fn permission_guard(&self) -> SessionPermissionGuard {
+        SessionPermissionGuard {
+            peer: self.peer.clone(),
+            state: self.state.clone(),
+            acl: self.acl.clone(),
+        }
+    }
+
+    /// Current permission bits from the live ACL (reflects `SessionServer::set_permissions`).
+    #[must_use]
+    pub fn current_permissions(&self) -> Option<PeerPermissions> {
+        self.permission_guard().current_permissions()
+    }
+
+    /// Permission-gated check for an inbound control message, evaluated
+    /// against the live ACL so revocation and permission edits apply immediately.
+    pub fn check_control_permission(&self, msg: &ControlMsg) -> Result<(), SessionError> {
+        self.permission_guard().check_control_permission(msg)
     }
 }
 
@@ -704,5 +739,84 @@ impl ProtocolHandler for SessionServer {
         self.accept_connection(connection)
             .await
             .map_err(AcceptError::from_err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_guard(permissions: PeerPermissions) -> (SessionPermissionGuard, EndpointId) {
+        let id = iroh::SecretKey::generate().public();
+        let peer = PairedPeer {
+            endpoint_id: *id.as_bytes(),
+            display_name: "viewer".to_string(),
+            permissions,
+            paired_at_us: 0,
+            last_seen_us: 0,
+        };
+        let mut acl = AclStore::in_memory();
+        acl.allow(peer.clone()).unwrap();
+        let now = Instant::now();
+        let mut state = SessionState::new(SessionRole::Host, now);
+        state
+            .step(SessionEvent::HelloSent, now)
+            .expect("hello sent");
+        state
+            .step(
+                SessionEvent::HelloReceived {
+                    proto_version: PROTO_VERSION,
+                    device_name_len: 4,
+                },
+                now,
+            )
+            .expect("hello received");
+        state
+            .step(SessionEvent::Authorized { permissions }, now)
+            .expect("authorized");
+        (
+            SessionPermissionGuard {
+                peer,
+                state,
+                acl: Arc::new(RwLock::new(acl)),
+            },
+            id,
+        )
+    }
+
+    #[test]
+    fn input_mode_is_permission_gated_by_live_acl() {
+        let (guard, id) = active_guard(PeerPermissions::VIEW_SCREEN);
+        assert!(
+            guard
+                .check_control_permission(&ControlMsg::InputMode {
+                    raw_scancode: true
+                })
+                .is_err(),
+            "InputMode must require CONTROL_INPUT"
+        );
+        assert!(
+            guard
+                .check_control_permission(&ControlMsg::SelectMonitor {
+                    monitor_id: 0,
+                    max_width: 1280,
+                    max_height: 720,
+                    target_fps: 60,
+                })
+                .is_ok()
+        );
+        guard
+            .acl
+            .write()
+            .unwrap()
+            .set_permissions(&id, PeerPermissions::CONTROL_INPUT)
+            .unwrap();
+        assert!(
+            guard
+                .check_control_permission(&ControlMsg::InputMode {
+                    raw_scancode: true
+                })
+                .is_ok()
+        );
     }
 }

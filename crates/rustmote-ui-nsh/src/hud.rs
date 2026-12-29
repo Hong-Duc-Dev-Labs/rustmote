@@ -233,6 +233,14 @@ impl Telemetry {
         }
     }
 
+    /// Sync render-side counters and GPU timing from [`ViewportShared`] metrics.
+    pub fn apply_viewport(&mut self, frames_rendered: u64, last_render_us: u64) {
+        self.frames_rendered = frames_rendered;
+        if last_render_us > 0 {
+            self.render_ms = Some(last_render_us as f32 / 1000.0);
+        }
+    }
+
     /// Record a rendered/presented frame and its GPU encode time.
     pub fn on_frame_rendered(&mut self, render_ms: Option<f32>) {
         self.frames_rendered += 1;
@@ -417,6 +425,17 @@ mod tests {
             assert!(text.contains(needle), "HUD missing {needle:?} in:\n{text}");
         }
         assert!(telemetry.status_line().contains("USB RNDIS"));
+    }
+
+    #[test]
+    fn apply_viewport_surfaces_render_metrics() {
+        let mut telemetry = Telemetry::new();
+        telemetry.apply_viewport(42, 1_500);
+        assert_eq!(telemetry.frames_rendered, 42);
+        assert_eq!(telemetry.render_ms, Some(1.5));
+        telemetry.apply_viewport(43, 0);
+        assert_eq!(telemetry.frames_rendered, 43);
+        assert_eq!(telemetry.render_ms, Some(1.5));
     }
 
     #[test]

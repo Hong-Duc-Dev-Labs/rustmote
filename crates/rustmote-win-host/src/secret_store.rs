@@ -24,6 +24,8 @@ pub const DATA_DIR_NAME: &str = "Rustmote";
 const DPAPI_ENTROPY: &[u8] = b"rustmote-dpapi-v1";
 const MAX_SECRET_NAME_BYTES: usize = 128;
 const MAX_SECRET_BYTES: usize = 1024 * 1024;
+/// DPAPI envelope overhead allowance (ciphertext may exceed plaintext limit).
+const MAX_ENCRYPTED_BYTES: usize = MAX_SECRET_BYTES + 64 * 1024;
 
 /// Default data directory for the current user (`%LOCALAPPDATA%\Rustmote`).
 #[must_use]
@@ -81,14 +83,19 @@ impl SecretStore for DpapiSecretStore {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(TransportError::SecretStore(format!("read secret: {err}"))),
         };
-        if blob.is_empty() || blob.len() > MAX_SECRET_BYTES {
+        if blob.is_empty() || blob.len() > MAX_ENCRYPTED_BYTES {
             return Err(TransportError::SecretStore(
                 "stored secret has an invalid size".to_string(),
             ));
         }
-        dpapi_unprotect(&blob)
-            .map(Some)
-            .map_err(|err| TransportError::SecretStore(format!("decrypt secret: {err}")))
+        let secret = dpapi_unprotect(&blob)
+            .map_err(|err| TransportError::SecretStore(format!("decrypt secret: {err}")))?;
+        if secret.len() > MAX_SECRET_BYTES {
+            return Err(TransportError::SecretStore(
+                "decrypted secret has an invalid size".to_string(),
+            ));
+        }
+        Ok(Some(secret))
     }
 
     fn store(&self, name: &str, secret: &[u8]) -> Result<(), TransportError> {
@@ -102,8 +109,19 @@ impl SecretStore for DpapiSecretStore {
             .map_err(|err| TransportError::SecretStore(format!("create data dir: {err}")))?;
         let encrypted = dpapi_protect(secret)
             .map_err(|err| TransportError::SecretStore(format!("encrypt secret: {err}")))?;
-        let tmp = path.with_extension("tmp");
-        {
+        // Unique temp name prevents concurrent `store()` calls for the same key
+        // from truncating each other's in-flight file.
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("secret");
+        let tmp = self.dir.join(format!(
+            "{name}.{}.{seq}.tmp",
+            std::process::id()
+        ));
+        let write_result = (|| -> Result<(), TransportError> {
             use std::io::Write as _;
             let mut file = fs::File::create(&tmp)
                 .map_err(|err| TransportError::SecretStore(format!("create secret: {err}")))?;
@@ -111,9 +129,13 @@ impl SecretStore for DpapiSecretStore {
                 .map_err(|err| TransportError::SecretStore(format!("write secret: {err}")))?;
             file.sync_all()
                 .map_err(|err| TransportError::SecretStore(format!("sync secret: {err}")))?;
+            fs::rename(&tmp, &path)
+                .map_err(|err| TransportError::SecretStore(format!("commit secret: {err}")))
+        })();
+        if write_result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        fs::rename(&tmp, &path)
-            .map_err(|err| TransportError::SecretStore(format!("commit secret: {err}")))
+        write_result
     }
 
     fn delete(&self, name: &str) -> Result<(), TransportError> {
@@ -179,8 +201,13 @@ unsafe fn take_dpapi_blob(blob: &mut CRYPT_INTEGER_BLOB) -> Vec<u8> {
         unsafe { std::slice::from_raw_parts(blob.pbData, blob.cbData as usize) }.to_vec()
     };
     if !blob.pbData.is_null() {
-        // SAFETY: DPAPI allocated `pbData` with LocalAlloc.
+        // Wipe the OS heap allocation (plaintext key after CryptUnprotectData)
+        // with volatile writes before freeing it. Wiping protect output is harmless.
+        // SAFETY: `pbData` points to `cbData` writable bytes owned by DPAPI.
         unsafe {
+            for index in 0..blob.cbData as usize {
+                std::ptr::write_volatile(blob.pbData.add(index), 0u8);
+            }
             let _ = LocalFree(Some(HLOCAL(blob.pbData.cast::<c_void>())));
         }
         blob.pbData = ptr::null_mut();
@@ -287,6 +314,44 @@ mod tests {
         let store = DpapiSecretStore::new(&dir);
         let path = store.path_for("rustmote/device-ed25519").unwrap();
         assert_eq!(path.parent(), Some(dir.as_path()));
+    }
+
+    #[test]
+    fn maximum_size_secret_roundtrips_with_dpapi_envelope() {
+        let (store, dir) = temp_store("max-size");
+        let secret = vec![0x5A; MAX_SECRET_BYTES];
+        store.store("rustmote/max", &secret).unwrap();
+        let loaded = store.load("rustmote/max").unwrap().expect("stored secret");
+        assert_eq!(loaded.len(), MAX_SECRET_BYTES);
+        assert_eq!(loaded, secret);
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn concurrent_store_calls_leave_no_temp_files() {
+        let (store, dir) = temp_store("concurrent");
+        let a = vec![0x11; 64 * 1024];
+        let b = vec![0x22; 64 * 1024];
+        let store_a = store.clone();
+        let store_b = store.clone();
+        let a2 = a.clone();
+        let b2 = b.clone();
+        let first = std::thread::spawn(move || store_a.store("rustmote/race", &a2));
+        let second = std::thread::spawn(move || store_b.store("rustmote/race", &b2));
+        first.join().unwrap().unwrap();
+        second.join().unwrap().unwrap();
+        let loaded = store.load("rustmote/race").unwrap().unwrap();
+        assert!(loaded == a || loaded == b, "final value must be one complete write");
+        let mut entries: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert!(
+            entries.iter().all(|name| name.ends_with(".dpapi")),
+            "temp files leaked: {entries:?}"
+        );
+        cleanup(&dir);
     }
 
     #[test]

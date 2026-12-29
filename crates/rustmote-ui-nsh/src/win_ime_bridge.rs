@@ -3,6 +3,7 @@
 //! (`Ctrl+C`, `Alt+F4`, `Win+D`, `Esc`, Arrows) via `SetWindowSubclass` on
 //! `nsh_platform_windows::AppView::hwnd()`.
 
+use std::collections::HashSet;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicU8, Ordering},
@@ -21,17 +22,18 @@ use windows::Win32::{
                 ImmGetCompositionStringW, ImmGetContext, ImmReleaseContext,
             },
             KeyboardAndMouse::{
-                GetKeyState, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_LWIN, VK_MENU,
-                VK_RIGHT, VK_RWIN, VK_SHIFT, VK_TAB, VK_UP,
+                GetKeyState, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME,
+                VK_INSERT, VK_LEFT, VK_LWIN, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT,
+                VK_RWIN, VK_SCROLL, VK_SHIFT, VK_TAB, VK_UP,
             },
         },
         Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
         WindowsAndMessaging::{
-            GetClientRect, GetCursorPos, SendMessageW, WM_CHAR, WM_IME_COMPOSITION,
-            WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-            WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-            WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN,
-            WM_SYSKEYUP,
+            GetClientRect, GetCursorPos, SendMessageW, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
+            WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION,
+            WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+            WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     },
 };
@@ -53,6 +55,15 @@ pub struct BridgeState {
     /// Source video dimensions used to map pointer coordinates into the
     /// letterboxed video rect; `(0, 0)` means no active video.
     pub video_size: Mutex<(u32, u32)>,
+    /// Logical footer height under the viewport (HUD-aware pointer geometry).
+    footer_logical_height: Mutex<f32>,
+    /// Keyboard/IME capture only while the remote viewport (not sidebar inputs)
+    /// holds focus.
+    viewport_focused: AtomicBool,
+    /// Scancodes whose key-down was forwarded to the remote host.
+    pressed_keys: Mutex<HashSet<u32>>,
+    /// Pointer buttons currently down remotely (`bit = 1 << button index`).
+    pressed_buttons: AtomicU8,
     surrogate: Mutex<u16>,
     /// Optional test override for modifier keys when running automated Win32 message probes
     /// without mutating global desktop keyboard state.
@@ -70,9 +81,101 @@ impl BridgeState {
             pointer_capture: AtomicBool::new(false),
             active_monitor: AtomicU8::new(0),
             video_size: Mutex::new((0, 0)),
+            footer_logical_height: Mutex::new(
+                crate::input_capture::FOOTER_BASE_LOGICAL_HEIGHT,
+            ),
+            viewport_focused: AtomicBool::new(false),
+            pressed_keys: Mutex::new(HashSet::new()),
+            pressed_buttons: AtomicU8::new(0),
             surrogate: Mutex::new(0),
             override_modifiers: Mutex::new(None),
         })
+    }
+
+    /// Update the footer height used by pointer normalization.
+    pub fn set_footer_logical_height(&self, height: f32) {
+        if height.is_finite() && height >= 0.0 {
+            *self
+                .footer_logical_height
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = height;
+        }
+    }
+
+    #[must_use]
+    pub fn footer_logical_height(&self) -> f32 {
+        *self
+            .footer_logical_height
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    #[must_use]
+    pub fn viewport_focused(&self) -> bool {
+        self.viewport_focused.load(Ordering::Acquire)
+    }
+
+    pub fn set_viewport_focused(&self, focused: bool) {
+        self.viewport_focused.store(focused, Ordering::Release);
+    }
+
+    /// Activate/deactivate capture (deactivation releases all held state).
+    pub fn set_active(&self, active: bool) {
+        if !active {
+            self.release_all_held();
+            self.viewport_focused.store(false, Ordering::Release);
+        }
+        self.active.store(active, Ordering::Release);
+    }
+
+    /// Record a remote key-down so its release is always forwarded.
+    pub fn mark_key_pressed(&self, scancode: u32) {
+        self.pressed_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(scancode);
+    }
+
+    /// Remove a pressed key; returns whether it was tracked.
+    pub fn take_pressed_key(&self, scancode: u32) -> bool {
+        self.pressed_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&scancode)
+    }
+
+    /// Emit key-ups for every remote-held key plus button-ups for every
+    /// remote-held pointer button (focus loss, sidebar click, disconnect).
+    pub fn release_all_held(&self) {
+        let keys: Vec<u32> = {
+            let mut guard = self.pressed_keys.lock().unwrap_or_else(|p| p.into_inner());
+            guard.drain().collect()
+        };
+        if !keys.is_empty() {
+            let modifiers = self.current_modifiers();
+            for scancode in keys {
+                self.push(InputEvent::RawKey {
+                    scancode,
+                    pressed: false,
+                    modifiers,
+                });
+            }
+        }
+        let buttons = self.pressed_buttons.swap(0, Ordering::AcqRel);
+        if buttons != 0 {
+            for button in [
+                PointerButton::Left,
+                PointerButton::Right,
+                PointerButton::Middle,
+            ] {
+                if buttons & button_bit(button) != 0 {
+                    self.push(InputEvent::PointerButton {
+                        button,
+                        pressed: false,
+                    });
+                }
+            }
+        }
     }
 
     /// Drain captured events since the last call (used by the input pump).
@@ -132,35 +235,54 @@ impl BridgeState {
     }
 }
 
+fn button_bit(button: PointerButton) -> u8 {
+    match button {
+        PointerButton::Left => 1,
+        PointerButton::Right => 2,
+        PointerButton::Middle => 4,
+        PointerButton::Back => 8,
+        PointerButton::Forward => 16,
+    }
+}
+
+/// Subclass context shared by the Win32 proc and its RAII guard; freed exactly
+/// once either in `WM_NCDESTROY` or in `Drop`. The `removed` flag lives in an
+/// `Arc` owned by both sides so the guard never dereferences a freed hook.
+struct RemoteHook {
+    state: Arc<BridgeState>,
+    removed: Arc<AtomicBool>,
+}
+
 /// RAII guard for the `SetWindowSubclass` remote input hook on `AppView::hwnd()`.
 pub struct RemoteInputBridge {
     hwnd: HWND,
-    raw_ptr: *const BridgeState,
+    hook: *mut RemoteHook,
+    removed: Arc<AtomicBool>,
     pub state: Arc<BridgeState>,
 }
 
 impl RemoteInputBridge {
     pub fn attach(hwnd: HWND, state: Arc<BridgeState>) -> Result<Self, &'static str> {
-        let raw_ptr = Arc::into_raw(Arc::clone(&state));
-        // SAFETY: `raw_ptr` remains valid until `Drop` removes the subclass and reclaims the Arc.
+        let removed = Arc::new(AtomicBool::new(false));
+        let hook = Box::into_raw(Box::new(RemoteHook {
+            state: Arc::clone(&state),
+            removed: Arc::clone(&removed),
+        }));
+        // SAFETY: `hook` is reclaimed exactly once (WM_NCDESTROY or Drop).
         let ok = unsafe {
-            SetWindowSubclass(
-                hwnd,
-                Some(remote_subclass_proc),
-                SUBCLASS_ID,
-                raw_ptr as usize,
-            )
+            SetWindowSubclass(hwnd, Some(remote_subclass_proc), SUBCLASS_ID, hook as usize)
         };
         if !ok.as_bool() {
-            // SAFETY: reclaim ref on failure.
+            // SAFETY: install failed; reclaim the Box directly.
             unsafe {
-                let _ = Arc::from_raw(raw_ptr);
+                drop(Box::from_raw(hook));
             }
             return Err("SetWindowSubclass failed");
         }
         Ok(Self {
             hwnd,
-            raw_ptr,
+            hook,
+            removed,
             state,
         })
     }
@@ -168,10 +290,12 @@ impl RemoteInputBridge {
 
 impl Drop for RemoteInputBridge {
     fn drop(&mut self) {
-        // SAFETY: removes the exact subclass installed in `attach` and balances `Arc::into_raw`.
+        // SAFETY: remove if the window is still alive; the hook is freed once.
         unsafe {
             let _ = RemoveWindowSubclass(self.hwnd, Some(remote_subclass_proc), SUBCLASS_ID);
-            let _ = Arc::from_raw(self.raw_ptr);
+            if !self.hook.is_null() && !self.removed.swap(true, Ordering::AcqRel) {
+                drop(Box::from_raw(self.hook));
+            }
         }
     }
 }
@@ -185,6 +309,16 @@ fn is_navigation_or_control_vk(vk: u16) -> bool {
             || x == VK_UP.0
             || x == VK_RIGHT.0
             || x == VK_DOWN.0
+            || x == VK_RETURN.0
+            || x == VK_DELETE.0
+            || x == VK_HOME.0
+            || x == VK_END.0
+            || x == VK_PRIOR.0
+            || x == VK_NEXT.0
+            || x == VK_INSERT.0
+            || x == VK_SCROLL.0
+            // F1..F24
+            || (0x70..=0x87).contains(&x)
     )
 }
 
@@ -246,6 +380,7 @@ fn pointer_video_point(
         client_y as f32,
         src_w,
         src_h,
+        state.footer_logical_height(),
     )
 }
 
@@ -265,6 +400,18 @@ fn pointer_client_point(hwnd: HWND, msg: u32, lparam: LPARAM) -> Option<(i32, i3
     }
 }
 
+fn pointer_button(msg: u32) -> Option<(PointerButton, bool)> {
+    match msg {
+        WM_LBUTTONDOWN => Some((PointerButton::Left, true)),
+        WM_LBUTTONUP => Some((PointerButton::Left, false)),
+        WM_RBUTTONDOWN => Some((PointerButton::Right, true)),
+        WM_RBUTTONUP => Some((PointerButton::Right, false)),
+        WM_MBUTTONDOWN => Some((PointerButton::Middle, true)),
+        WM_MBUTTONUP => Some((PointerButton::Middle, false)),
+        _ => None,
+    }
+}
+
 fn handle_pointer_message(
     hwnd: HWND,
     msg: u32,
@@ -275,24 +422,47 @@ fn handle_pointer_message(
     let Some((x, y)) = pointer_client_point(hwnd, msg, lparam) else {
         return false;
     };
-    let Some((u, v)) = pointer_video_point(hwnd, x, y, state) else {
+    let point = pointer_video_point(hwnd, x, y, state);
+    let monitor_id = MonitorId(u32::from(state.active_monitor.load(Ordering::Acquire)));
+    if let Some((button, pressed)) = pointer_button(msg) {
+        let bit = button_bit(button);
+        if pressed {
+            let Some((u, v)) = point else {
+                return false;
+            };
+            // Flush a move first so the click lands at its exact position.
+            state.push(InputEvent::PointerMoveNormalized { monitor_id, u, v });
+            let previous = state.pressed_buttons.fetch_or(bit, Ordering::AcqRel);
+            if previous & bit == 0 {
+                state.push(InputEvent::PointerButton { button, pressed: true });
+            }
+            return true;
+        }
+        // A button that went down inside the viewport must always release,
+        // even if the drag left the viewport or capture bounds.
+        let previous = state
+            .pressed_buttons
+            .fetch_and(!bit, Ordering::AcqRel);
+        if previous & bit == 0 {
+            return false;
+        }
+        if let Some((u, v)) = point {
+            state.push(InputEvent::PointerMoveNormalized { monitor_id, u, v });
+        }
+        state.push(InputEvent::PointerButton {
+            button,
+            pressed: false,
+        });
+        return true;
+    }
+    let Some((u, v)) = point else {
         return false;
     };
-    let monitor_id = MonitorId(u32::from(state.active_monitor.load(Ordering::Acquire)));
     let move_event = InputEvent::PointerMoveNormalized { monitor_id, u, v };
     match msg {
-        WM_MOUSEMOVE => state.push(move_event),
-        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
-        | WM_MBUTTONUP => {
-            // Flush a move first so the click lands at its exact position.
+        WM_MOUSEMOVE => {
             state.push(move_event);
-            let button = match msg {
-                WM_LBUTTONDOWN | WM_LBUTTONUP => PointerButton::Left,
-                WM_RBUTTONDOWN | WM_RBUTTONUP => PointerButton::Right,
-                _ => PointerButton::Middle,
-            };
-            let pressed = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
-            state.push(InputEvent::PointerButton { button, pressed });
+            true
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16;
@@ -303,10 +473,29 @@ fn handle_pointer_message(
                 (0.0, notches)
             };
             state.push(InputEvent::Scroll { dx, dy });
+            true
         }
-        _ => return false,
+        _ => false,
     }
-    true
+}
+
+/// Decode one `WM_CHAR` UTF-16 code unit. Surrogate pairs are combined; an
+/// orphan low surrogate (or stale high surrogate) emits nothing rather than
+/// U+FFFD; non-surrogates clear any stale pending high surrogate.
+fn decode_wm_char_unit(unit: u16, pending_high: &mut u16) -> Option<String> {
+    if (0xD800..0xDC00).contains(&unit) {
+        *pending_high = unit;
+        return None;
+    }
+    if (0xDC00..0xE000).contains(&unit) {
+        let high = std::mem::take(pending_high);
+        if !(0xD800..0xDC00).contains(&high) {
+            return None;
+        }
+        return Some(String::from_utf16_lossy(&[high, unit]));
+    }
+    *pending_high = 0;
+    Some(String::from_utf16_lossy(&[unit]))
 }
 
 unsafe extern "system" fn remote_subclass_proc(
@@ -317,9 +506,71 @@ unsafe extern "system" fn remote_subclass_proc(
     _uid_subclass: usize,
     ref_data: usize,
 ) -> LRESULT {
-    // SAFETY: `ref_data` is kept alive by `RemoteInputBridge` until RemoveWindowSubclass.
-    let state = unsafe { &*(ref_data as *const BridgeState) };
+    // SAFETY: `ref_data` is the Box<RemoteHook> installed by RemoteInputBridge.
+    let hook = unsafe { &*(ref_data as *const RemoteHook) };
+    if msg == WM_NCDESTROY {
+        // SAFETY: remove before the HWND is fully destroyed, then chain and
+        // reclaim the hook exactly once even if the guard outlives us.
+        let removed = Arc::clone(&hook.removed);
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(remote_subclass_proc), SUBCLASS_ID);
+            let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if !removed.swap(true, Ordering::AcqRel) {
+                drop(Box::from_raw(ref_data as *mut RemoteHook));
+            }
+            return result;
+        }
+    }
+    let state = &hook.state;
+
+    match msg {
+        WM_KILLFOCUS | WM_CAPTURECHANGED => {
+            if state.active.load(Ordering::Acquire) {
+                state.release_all_held();
+                state.set_viewport_focused(false);
+            }
+        }
+        WM_ACTIVATE => {
+            // LOWORD(wparam) == WA_INACTIVE
+            if (wparam.0 & 0xFFFF) == 0 && state.active.load(Ordering::Acquire) {
+                state.release_all_held();
+                state.set_viewport_focused(false);
+            }
+        }
+        _ => {}
+    }
+
     if !state.active.load(Ordering::Acquire) {
+        return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+    }
+
+    match msg {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
+        | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            if let Some((_, pressed)) = pointer_button(msg) {
+                if pressed {
+                    let inside = pointer_client_point(hwnd, msg, lparam)
+                        .and_then(|(x, y)| pointer_video_point(hwnd, x, y, state))
+                        .is_some();
+                    state.set_viewport_focused(inside);
+                    if !inside {
+                        // Clicking the sidebar/header/footer ends remote key capture.
+                        state.release_all_held();
+                    }
+                }
+            }
+            if state.pointer_capture.load(Ordering::Acquire)
+                && handle_pointer_message(hwnd, msg, wparam, lparam, state)
+            {
+                return LRESULT(0);
+            }
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+        _ => {}
+    }
+
+    // Keyboard/IME capture is gated on viewport focus so sidebar inputs work.
+    if !state.viewport_focused() {
         return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
     }
 
@@ -335,27 +586,37 @@ unsafe extern "system" fn remote_subclass_proc(
             let scancode = base_scan | if extended { 0x100 } else { 0 };
             let modifiers = state.current_modifiers();
 
-            if state.raw_scancode_enabled() {
-                state.push(InputEvent::RawKey {
-                    scancode,
-                    pressed,
-                    modifiers,
-                });
+            if !pressed {
+                // Always forward the release of any key we forwarded down,
+                // regardless of the modifiers still held at release time.
+                let was_tracked = state.take_pressed_key(scancode);
+                if state.raw_scancode_enabled() || was_tracked {
+                    state.push(InputEvent::RawKey {
+                        scancode,
+                        pressed: false,
+                        modifiers,
+                    });
+                    return LRESULT(0);
+                }
                 return LRESULT(0);
             }
 
-            if pressed && vk == VK_BACK.0 && !modifiers.any_shortcut() {
-                state.push(InputEvent::Ime(ImeEvent::DeleteBackward { count: 1 }));
-                return LRESULT(0);
-            }
-
-            if modifiers.any_shortcut() || is_navigation_or_control_vk(vk) {
+            if state.raw_scancode_enabled()
+                || modifiers.any_shortcut()
+                || is_navigation_or_control_vk(vk)
+            {
+                state.mark_key_pressed(scancode);
                 state.push(InputEvent::RawKey {
                     scancode,
-                    pressed,
+                    pressed: true,
                     modifiers,
                 });
                 // Consume shortcuts (including Alt+F4) so the local viewer window does not close or beep.
+                return LRESULT(0);
+            }
+
+            if vk == VK_BACK.0 && !modifiers.any_shortcut() {
+                state.push(InputEvent::Ime(ImeEvent::DeleteBackward { count: 1 }));
                 return LRESULT(0);
             }
         }
@@ -363,38 +624,20 @@ unsafe extern "system" fn remote_subclass_proc(
             // Suppress Alt+key system menu beep while remote viewport has focus.
             return LRESULT(0);
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP
-        | WM_MBUTTONDOWN | WM_MBUTTONUP | WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-            if state.pointer_capture.load(Ordering::Acquire)
-                && handle_pointer_message(hwnd, msg, wparam, lparam, state)
-            {
-                return LRESULT(0);
-            }
-        }
         WM_CHAR => {
             if state.raw_scancode_enabled() {
                 return LRESULT(0);
             }
             let unit = wparam.0 as u16;
-            if (0xD800..0xDC00).contains(&unit) {
-                if let Ok(mut s) = state.surrogate.lock() {
-                    *s = unit;
-                }
-                return LRESULT(0);
-            }
-            let text = if (0xDC00..0xE000).contains(&unit) {
-                let high = state
-                    .surrogate
-                    .lock()
-                    .map(|mut s| std::mem::take(&mut *s))
-                    .unwrap_or(0);
-                String::from_utf16_lossy(&[high, unit])
-            } else {
-                String::from_utf16_lossy(&[unit])
+            let text = {
+                let mut pending = state.surrogate.lock().unwrap_or_else(|p| p.into_inner());
+                decode_wm_char_unit(unit, &mut pending)
             };
-            let clean: String = text.chars().filter(|c| !c.is_control()).collect();
-            if !clean.is_empty() {
-                state.push(InputEvent::Ime(ImeEvent::Commit { text: clean }));
+            if let Some(text) = text {
+                let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                if !clean.is_empty() {
+                    state.push(InputEvent::Ime(ImeEvent::Commit { text: clean }));
+                }
             }
             return LRESULT(0);
         }
@@ -464,6 +707,7 @@ pub struct GateBReport {
 /// IMM32 IME messages, and simultaneous raw shortcuts (`Ctrl+C`, `Alt+F4`, `Win+D`, `Esc`, `ArrowUp`).
 pub fn run_gate_b_probe(hwnd: HWND) -> Result<GateBReport, &'static str> {
     let state = BridgeState::new(true);
+    state.set_viewport_focused(true);
     let _bridge = RemoteInputBridge::attach(hwnd, Arc::clone(&state))?;
 
     let send_char_str = |s: &str| {
@@ -616,4 +860,207 @@ pub fn run_gate_b_probe(hwnd: HWND) -> Result<GateBReport, &'static str> {
         raw_shortcuts_captured: captured_shortcuts,
         all_shortcuts_captured,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, HWND_MESSAGE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    };
+
+    #[test]
+    fn control_keys_include_enter_delete_navigation_function_and_scroll_lock() {
+        for vk in [
+            VK_RETURN.0,
+            VK_DELETE.0,
+            VK_HOME.0,
+            VK_END.0,
+            VK_PRIOR.0,
+            VK_NEXT.0,
+            VK_INSERT.0,
+            VK_SCROLL.0,
+            0x70, // F1
+            0x7B, // F12
+        ] {
+            assert!(
+                is_navigation_or_control_vk(vk),
+                "vk {vk:#x} must bypass IME text capture"
+            );
+        }
+        assert!(!is_navigation_or_control_vk(b'A' as u16));
+        assert!(!is_navigation_or_control_vk(VK_BACK.0));
+    }
+
+    #[test]
+    fn decode_wm_char_unit_combines_surrogates_and_drops_orphans() {
+        let mut pending = 0u16;
+        let high = 0xD83D;
+        let low = 0xDE80;
+        assert_eq!(decode_wm_char_unit(high, &mut pending), None);
+        assert_eq!(pending, high);
+        assert_eq!(
+            decode_wm_char_unit(low, &mut pending).as_deref(),
+            Some("🚀")
+        );
+        assert_eq!(pending, 0);
+
+        // Orphan low surrogate must be ignored, not replaced with U+FFFD.
+        assert_eq!(decode_wm_char_unit(low, &mut pending), None);
+        // A non-surrogate clears any stale high surrogate.
+        assert_eq!(decode_wm_char_unit(high, &mut pending), None);
+        assert_eq!(
+            decode_wm_char_unit(b'a' as u16, &mut pending).as_deref(),
+            Some("a")
+        );
+        assert_eq!(pending, 0);
+    }
+
+    #[test]
+    fn release_all_held_emits_key_and_button_ups_once() {
+        let state = BridgeState::new(true);
+        state.mark_key_pressed(0x1E);
+        state
+            .pressed_buttons
+            .fetch_or(button_bit(PointerButton::Left), Ordering::AcqRel);
+        state.release_all_held();
+        let events = state.drain_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            InputEvent::RawKey {
+                scancode: 0x1E,
+                pressed: false,
+                ..
+            }
+        )));
+        assert!(events.iter().any(|event| matches!(
+            event,
+            InputEvent::PointerButton {
+                button: PointerButton::Left,
+                pressed: false
+            }
+        )));
+        assert!(state.drain_events().is_empty());
+        assert!(state.pressed_keys.lock().unwrap().is_empty());
+        assert_eq!(state.pressed_buttons.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn set_active_false_releases_held_state_and_viewport_focus() {
+        let state = BridgeState::new(false);
+        state.set_active(true);
+        state.set_viewport_focused(true);
+        state.mark_key_pressed(0x1E);
+        state.set_active(false);
+        assert!(!state.active.load(Ordering::Acquire));
+        assert!(!state.viewport_focused());
+        let events = state.drain_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            InputEvent::RawKey {
+                scancode: 0x1E,
+                pressed: false,
+                ..
+            }
+        )));
+    }
+
+    fn message_only_window() -> HWND {
+        let class: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+        let class_ptr = windows::core::PCWSTR(class.as_ptr());
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class_ptr,
+                class_ptr,
+                WINDOW_STYLE(0),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("message-only window")
+    }
+
+    #[test]
+    fn subclass_gates_keyboard_on_viewport_focus_and_releases_on_focus_loss() {
+        let hwnd = message_only_window();
+        let state = BridgeState::new(true);
+        let bridge = RemoteInputBridge::attach(hwnd, state.clone()).expect("attach subclass");
+        let enter_down = LPARAM(((0x1Cisize) << 16) | 1);
+
+        // Sidebar/input focus: Enter stays local and is not forwarded.
+        let _ = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_RETURN.0 as usize)),
+                Some(enter_down),
+            )
+        };
+        assert!(
+            state.drain_events().is_empty(),
+            "keyboard must stay local when viewport is not focused"
+        );
+
+        // Viewport focus: Enter is forwarded as a remote raw key.
+        state.set_viewport_focused(true);
+        let _ = unsafe {
+            SendMessageW(
+                hwnd,
+                WM_KEYDOWN,
+                Some(WPARAM(VK_RETURN.0 as usize)),
+                Some(enter_down),
+            )
+        };
+        let events = state.drain_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            InputEvent::RawKey {
+                scancode: 0x1C,
+                pressed: true,
+                ..
+            }
+        )));
+
+        // Focus loss synthesizes the key-up so the remote host is not stuck.
+        let _ = unsafe { SendMessageW(hwnd, WM_KILLFOCUS, Some(WPARAM(0)), Some(LPARAM(0))) };
+        let events = state.drain_events();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            InputEvent::RawKey {
+                scancode: 0x1C,
+                pressed: false,
+                ..
+            }
+        )));
+        assert!(!state.viewport_focused());
+        drop(bridge);
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn subclass_guard_survives_wm_ncdestroy_and_drop() {
+        let hwnd = message_only_window();
+        {
+            let state = BridgeState::new(true);
+            let bridge = RemoteInputBridge::attach(hwnd, state).expect("attach subclass");
+            // First cleanup path: WM_NCDESTROY reclaims the hook box.
+            let _ = unsafe { SendMessageW(hwnd, WM_NCDESTROY, None, None) };
+            // Guard drop must not dereference the freed hook.
+            drop(bridge);
+        }
+        // Second cleanup path: guard drop before window destruction.
+        {
+            let state = BridgeState::new(true);
+            let bridge = RemoteInputBridge::attach(hwnd, state).expect("re-attach subclass");
+            drop(bridge);
+        }
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
 }

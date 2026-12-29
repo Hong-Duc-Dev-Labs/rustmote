@@ -12,6 +12,8 @@
 //!
 //! Pure functions keep the mapping testable without a live desktop.
 
+use std::collections::BTreeSet;
+
 use rustmote_core::{ImeEvent as CoreImeEvent, InputEvent as CoreInputEvent, Modifiers};
 use rustmote_proto::{
     EditorAction as ProtoEditorAction, ImeEvent as ProtoImeEvent, InputEvent as ProtoInputEvent,
@@ -23,6 +25,23 @@ use rustmote_proto::{
 pub const SIDEBAR_LOGICAL_WIDTH: f32 = 360.0;
 /// Logical height of the header strip (points at 96 DPI).
 pub const HEADER_LOGICAL_HEIGHT: f32 = 44.0;
+/// Footer height with the HUD hidden: 8pt padding top/bottom + status line
+/// (16pt) + hint line (16pt) + 4pt gap.
+pub const FOOTER_BASE_LOGICAL_HEIGHT: f32 = 52.0;
+/// Extra footer height when the 8-line telemetry HUD is visible: 8 * 16pt
+/// lines + one 4pt gap.
+pub const FOOTER_HUD_EXTRA_LOGICAL_HEIGHT: f32 = 132.0;
+
+/// Exact footer height (logical points) for the current HUD visibility,
+/// shared by the layout and pointer normalization.
+#[must_use]
+pub fn viewport_footer_height(hud_visible: bool) -> f32 {
+    if hud_visible {
+        FOOTER_BASE_LOGICAL_HEIGHT + FOOTER_HUD_EXTRA_LOGICAL_HEIGHT
+    } else {
+        FOOTER_BASE_LOGICAL_HEIGHT
+    }
+}
 
 /// Local viewer commands bound to hotkeys (never sent to the remote host).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,17 +56,6 @@ pub enum LocalCommand {
     ToggleHud,
     /// `Ctrl+Alt+Shift+R` or `ScrollLock`: toggle Raw Scancode mode.
     ToggleRawScancode,
-}
-
-/// Android navigation actions reachable from the viewer through `Alt+key`
-/// shortcuts (same HID mapping as Android's `GesturePlanner`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AndroidNav {
-    Back,
-    Home,
-    Recents,
-    Notifications,
-    QuickSettings,
 }
 
 const CTRL_ALT_1_SCAN: u32 = 0x02; // '1'
@@ -98,23 +106,6 @@ pub fn classify_local_hotkey(
         return Some(LocalCommand::ToggleRawScancode);
     }
     None
-}
-
-/// Android global navigation shortcut carried in a `RawKey` HID usage.
-/// Mirrors `GesturePlanner.globalActionFor` on the Android host.
-#[must_use]
-pub fn android_nav_action(hid_usage: u32, modifiers: ProtoModifiers) -> Option<AndroidNav> {
-    if !modifiers.alt || modifiers.ctrl || modifiers.meta {
-        return None;
-    }
-    match hid_usage {
-        0x50 => Some(AndroidNav::Back),          // Left arrow
-        0x0B => Some(AndroidNav::Home),          // H
-        0x15 => Some(AndroidNav::Recents),       // R
-        0x11 => Some(AndroidNav::Notifications), // N
-        0x14 => Some(AndroidNav::QuickSettings), // Q
-        _ => None,
-    }
 }
 
 /// Map a Win32 Set-1 scan code (bit 8 = E0 extended) to a USB HID Usage Page
@@ -271,8 +262,8 @@ fn to_proto_ime(event: &CoreImeEvent) -> ProtoImeEvent {
 pub struct InputRouter {
     raw_scancode: bool,
     pending: Vec<ProtoInputEvent>,
-    forwarded_events: u64,
-    suppressed_events: u64,
+    /// Scancodes whose press was forwarded and whose key-up is still owed.
+    held: BTreeSet<u32>,
 }
 
 impl InputRouter {
@@ -290,19 +281,21 @@ impl InputRouter {
         self.raw_scancode = enabled;
     }
 
-    #[must_use]
-    pub fn pending_len(&self) -> usize {
-        self.pending.len()
-    }
-
-    #[must_use]
-    pub fn forwarded_events(&self) -> u64 {
-        self.forwarded_events
-    }
-
-    #[must_use]
-    pub fn suppressed_events(&self) -> u64 {
-        self.suppressed_events
+    /// Forward synthetic key-ups for every key currently held remotely so
+    /// consuming a local hotkey (Ctrl/Alt + digit/arrow) never leaves modifiers
+    /// stuck down on the remote host.
+    fn release_held(&mut self) -> Vec<ProtoInputEvent> {
+        let mut out = Vec::new();
+        for scancode in std::mem::take(&mut self.held) {
+            if let Some(usage) = set1_to_hid(scancode) {
+                out.push(ProtoInputEvent::RawKey {
+                    scancode: usage,
+                    pressed: false,
+                    modifiers: ProtoModifiers::default(),
+                });
+            }
+        }
+        out
     }
 
     /// Route one captured core input event. Returns local viewer commands for
@@ -311,11 +304,8 @@ impl InputRouter {
         let mut commands = Vec::new();
         match event {
             CoreInputEvent::Ime(ime) => {
-                if self.raw_scancode {
-                    self.suppressed_events += 1;
-                } else {
+                if !self.raw_scancode {
                     self.pending.push(ProtoInputEvent::Ime(to_proto_ime(&ime)));
-                    self.forwarded_events += 1;
                 }
             }
             CoreInputEvent::RawKey {
@@ -323,50 +313,53 @@ impl InputRouter {
                 pressed,
                 modifiers,
             } => {
-                if pressed
-                    && let Some(command) = classify_local_hotkey(scancode, pressed, modifiers)
+                if pressed && let Some(command) = classify_local_hotkey(scancode, true, modifiers)
                 {
                     commands.push(command);
-                    self.suppressed_events += 1;
+                    // The hotkey's modifier presses were already forwarded in
+                    // earlier batches; synthesize their releases immediately.
+                    let released = self.release_held();
+                    self.pending.extend(released);
                     return commands;
                 }
                 let proto_modifiers = to_proto_modifiers(modifiers);
-                if !pressed && classify_local_hotkey(scancode, true, modifiers).is_some() {
-                    // Swallow the matching key-up of a consumed local hotkey.
-                    self.suppressed_events += 1;
-                    return commands;
-                }
-                match set1_to_hid(scancode) {
-                    Some(usage) => {
+                if !pressed {
+                    if !self.held.remove(&scancode) {
+                        // Untracked release (local hotkey modifier/digit, or a
+                        // key consumed locally): never forward stale ups.
+                        return commands;
+                    }
+                    if let Some(usage) = set1_to_hid(scancode) {
                         self.pending.push(ProtoInputEvent::RawKey {
                             scancode: usage,
-                            pressed,
+                            pressed: false,
                             modifiers: proto_modifiers,
                         });
-                        self.forwarded_events += 1;
                     }
-                    None => self.suppressed_events += 1,
+                    return commands;
+                }
+                if let Some(usage) = set1_to_hid(scancode) {
+                    self.pending.push(ProtoInputEvent::RawKey {
+                        scancode: usage,
+                        pressed: true,
+                        modifiers: proto_modifiers,
+                    });
+                    self.held.insert(scancode);
                 }
             }
             CoreInputEvent::PointerMoveNormalized { monitor_id, u, v } => {
                 let monitor_id = u8::try_from(monitor_id.0).unwrap_or(0);
-                if self.raw_scancode {
-                    // Pointer events are mode-independent; keep forwarding.
-                }
                 self.pending
                     .push(ProtoInputEvent::PointerMoveNormalized { monitor_id, u, v });
-                self.forwarded_events += 1;
             }
             CoreInputEvent::PointerButton { button, pressed } => {
                 self.pending.push(ProtoInputEvent::PointerButton {
                     button: to_proto_button(button),
                     pressed,
                 });
-                self.forwarded_events += 1;
             }
             CoreInputEvent::Scroll { dx, dy } => {
                 self.pending.push(ProtoInputEvent::Scroll { dx, dy });
-                self.forwarded_events += 1;
             }
             CoreInputEvent::Touch {
                 id,
@@ -382,7 +375,6 @@ impl InputRouter {
                     u,
                     v,
                 });
-                self.forwarded_events += 1;
             }
         }
         commands
@@ -402,6 +394,7 @@ impl InputRouter {
 /// Returns `None` when the pointer is outside the viewport or no video size is
 /// known.
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn normalize_viewport_point(
     client_w: f32,
     client_h: f32,
@@ -410,6 +403,7 @@ pub fn normalize_viewport_point(
     y: f32,
     src_w: u32,
     src_h: u32,
+    footer_logical_height: f32,
 ) -> Option<(f32, f32)> {
     if client_w <= 0.0
         || client_h <= 0.0
@@ -427,8 +421,13 @@ pub fn normalize_viewport_point(
     };
     let viewport_x = SIDEBAR_LOGICAL_WIDTH * scale;
     let viewport_y = HEADER_LOGICAL_HEIGHT * scale;
+    let footer = if footer_logical_height.is_finite() && footer_logical_height > 0.0 {
+        footer_logical_height * scale
+    } else {
+        0.0
+    };
     let viewport_w = client_w - viewport_x;
-    let viewport_h = client_h - viewport_y;
+    let viewport_h = client_h - viewport_y - footer;
     if viewport_w <= 1.0 || viewport_h <= 1.0 || x < viewport_x || y < viewport_y {
         return None;
     }
@@ -550,7 +549,7 @@ mod tests {
             pressed: true,
             modifiers: mods(true, false, false, false),
         });
-        // Alt+Left is an Android Back navigation shortcut (HID Left + alt).
+        // Alt+Left travels as HID Left with alt held.
         router.route(CoreInputEvent::RawKey {
             scancode: 0x100 | 0x4B,
             pressed: true,
@@ -588,10 +587,7 @@ mod tests {
             panic!("expected RawKey");
         };
         assert_eq!(scancode, 0x50);
-        assert_eq!(
-            android_nav_action(scancode, modifiers),
-            Some(AndroidNav::Back)
-        );
+        assert!(modifiers.alt);
     }
 
     #[test]
@@ -629,61 +625,140 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(router.suppressed_events(), 1);
     }
 
     #[test]
-    fn android_nav_shortcuts_match_hid_mapping() {
-        let alt = ProtoModifiers {
-            alt: true,
-            ..Default::default()
-        };
-        assert_eq!(android_nav_action(0x50, alt), Some(AndroidNav::Back));
-        assert_eq!(android_nav_action(0x0B, alt), Some(AndroidNav::Home));
-        assert_eq!(android_nav_action(0x15, alt), Some(AndroidNav::Recents));
+    fn local_hotkey_releases_previously_forwarded_modifiers() {
+        let mut router = InputRouter::new();
+        // Ctrl went down first and was forwarded to the remote host.
+        router.route(CoreInputEvent::RawKey {
+            scancode: 0x1D,
+            pressed: true,
+            modifiers: mods(true, false, false, false),
+        });
+        let first = router.take_batch();
+        assert_eq!(first.len(), 1);
+
+        // Ctrl+Alt+1 is a local monitor hotkey: it must not forward '1' and
+        // must synthesize the release for the already-forwarded Ctrl.
+        let commands = router.route(CoreInputEvent::RawKey {
+            scancode: 0x02,
+            pressed: true,
+            modifiers: mods(true, true, false, false),
+        });
+        assert_eq!(commands, vec![LocalCommand::SelectMonitorIndex(1)]);
+        let released = router.take_batch();
         assert_eq!(
-            android_nav_action(0x11, alt),
-            Some(AndroidNav::Notifications)
+            released,
+            vec![ProtoInputEvent::RawKey {
+                scancode: 0xE0,
+                pressed: false,
+                modifiers: ProtoModifiers::default(),
+            }]
         );
-        assert_eq!(
-            android_nav_action(0x14, alt),
-            Some(AndroidNav::QuickSettings)
-        );
-        // Alt+Left with Ctrl held is a local monitor hotkey, not Android Back.
-        let ctrl_alt = ProtoModifiers {
-            ctrl: true,
-            alt: true,
-            ..Default::default()
-        };
-        assert_eq!(android_nav_action(0x50, ctrl_alt), None);
-        assert_eq!(android_nav_action(0x50, ProtoModifiers::default()), None);
+
+        // Late physical key-up for the consumed modifier is not forwarded again.
+        router.route(CoreInputEvent::RawKey {
+            scancode: 0x1D,
+            pressed: false,
+            modifiers: mods(false, false, false, false),
+        });
+        assert!(router.take_batch().is_empty());
     }
 
     #[test]
     fn pointer_normalization_respects_sidebar_header_and_letterbox() {
         // 1400x800 client at 100%: viewport is (360, 44)..(1400, 800), 1040x756.
         // 16:9 source letterboxes with height 585? width 1040 => height 585.
-        let (u, v) = normalize_viewport_point(1400.0, 800.0, 96.0, 360.0, 44.0 + 85.5, 1920, 1080)
-            .expect("inside video");
+        let (u, v) = normalize_viewport_point(
+            1400.0,
+            800.0,
+            96.0,
+            360.0,
+            44.0 + 85.5,
+            1920,
+            1080,
+            0.0,
+        )
+        .expect("inside video");
         assert!(u.abs() < 1e-4, "left edge u={u}");
         assert!(v.abs() < 1e-4, "top edge v={v}");
-        let (u, v) =
-            normalize_viewport_point(1400.0, 800.0, 96.0, 1400.0, 800.0 - 85.5, 1920, 1080)
-                .expect("inside video");
+        let (u, v) = normalize_viewport_point(
+            1400.0,
+            800.0,
+            96.0,
+            1400.0,
+            800.0 - 85.5,
+            1920,
+            1080,
+            0.0,
+        )
+        .expect("inside video");
         assert!((u - 1.0).abs() < 1e-4, "right edge u={u}");
         assert!((v - 1.0).abs() < 1e-4, "bottom edge v={v}");
 
         // Sidebar and header are outside the remote viewport.
-        assert!(normalize_viewport_point(1400.0, 800.0, 96.0, 100.0, 400.0, 1920, 1080).is_none());
-        assert!(normalize_viewport_point(1400.0, 800.0, 96.0, 800.0, 20.0, 1920, 1080).is_none());
+        assert!(
+            normalize_viewport_point(1400.0, 800.0, 96.0, 100.0, 400.0, 1920, 1080, 0.0)
+                .is_none()
+        );
+        assert!(
+            normalize_viewport_point(1400.0, 800.0, 96.0, 800.0, 20.0, 1920, 1080, 0.0)
+                .is_none()
+        );
         // Unknown video size or degenerate window.
-        assert!(normalize_viewport_point(1400.0, 800.0, 96.0, 800.0, 400.0, 0, 0).is_none());
-        assert!(normalize_viewport_point(0.0, 0.0, 96.0, 0.0, 0.0, 1920, 1080).is_none());
+        assert!(normalize_viewport_point(1400.0, 800.0, 96.0, 800.0, 400.0, 0, 0, 0.0).is_none());
+        assert!(normalize_viewport_point(0.0, 0.0, 96.0, 0.0, 0.0, 1920, 1080, 0.0).is_none());
 
         // 150% DPI scales the sidebar/header.
-        let (u, _) = normalize_viewport_point(2000.0, 1300.0, 144.0, 540.0, 66.0, 1920, 1080)
-            .expect("inside at 150%");
+        let (u, _) =
+            normalize_viewport_point(2000.0, 1300.0, 144.0, 540.0, 66.0, 1920, 1080, 0.0)
+                .expect("inside at 150%");
         assert!(u.abs() < 1e-4);
+    }
+
+    #[test]
+    fn pointer_normalization_subtracts_hud_aware_footer() {
+        // HUD hidden footer = 52 logical points. The footer strip itself is
+        // outside the viewport; the image area ends above it.
+        let footer = viewport_footer_height(false);
+        assert!(footer > 0.0);
+        let inside_image = 44.0 + (800.0 - 44.0 - footer);
+        assert!(
+            normalize_viewport_point(
+                1400.0,
+                800.0,
+                96.0,
+                800.0,
+                inside_image - 0.5,
+                1920,
+                1080,
+                footer,
+            )
+            .is_some()
+        );
+        assert!(
+            normalize_viewport_point(
+                1400.0,
+                800.0,
+                96.0,
+                800.0,
+                inside_image + 1.0,
+                1920,
+                1080,
+                footer,
+            )
+            .is_none(),
+            "points in the footer must not map into video space"
+        );
+
+        // Toggling the HUD grows the footer and shifts the bottom edge up.
+        let hud_footer = viewport_footer_height(true);
+        assert!(hud_footer > footer);
+        assert!(
+            normalize_viewport_point(1400.0, 800.0, 96.0, 800.0, 800.0 - footer - 1.0, 1920, 1080, hud_footer)
+                .is_none()
+        );
     }
 
     #[test]

@@ -113,7 +113,7 @@ fn hw_decode_to_nsh_gpu_zero_copy_render_smoke() {
         let decoded = decoder.decode(unit, meta).expect("hardware decode");
         for frame in decoded {
             match &frame.handle {
-                NativeFrameHandle::D3d11SharedHandle(handle) => assert_ne!(*handle, 0),
+                NativeFrameHandle::D3d11SharedHandle(handle) => assert_ne!(handle.raw(), 0),
                 other => panic!("hardware decoder emitted {other:?}"),
             }
             shared.submit_decoded(frame.clone()).expect("submit frame");
