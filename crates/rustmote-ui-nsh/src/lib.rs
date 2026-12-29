@@ -379,7 +379,6 @@ pub fn SmokeViewportRoot() -> impl IntoElement {
 /// surface ladder, 1px translucent white hairlines, one restrained commit
 /// green and inverted warm-alabaster active pills.
 #[cfg(windows)]
-#[allow(dead_code)] // Complete Studio token palette; some tokens are reserved for future surfaces.
 mod ui {
     // Surface ladder
     pub const STAGE: u32 = 0x16171B;
@@ -387,13 +386,10 @@ mod ui {
     pub const TILE: u32 = 0x1C1C1E;
     pub const CTL: u32 = 0x2B2B2E;
     pub const CTL_HOVER: u32 = 0x38383C;
-    pub const FILL: u32 = 0x4C4C51;
 
-    // Hairlines & neutral overlays (RGBA: 0xRRGGBBAA)
+    // Hairlines (RGBA: 0xRRGGBBAA)
     pub const EDGE_RGBA: u32 = 0xFFFFFF14;
     pub const EDGE_HI_RGBA: u32 = 0xFFFFFF24;
-    pub const PICK_BG_RGBA: u32 = 0xFFFFFF12;
-    pub const PICK_LINE_RGBA: u32 = 0xFFFFFF2E;
 
     // Typography ink
     pub const INK: u32 = 0xF5F5F6;
@@ -404,6 +400,7 @@ mod ui {
     pub const COMMIT_HI: u32 = 0x52DD93;
     pub const ON_COMMIT: u32 = 0x091A10;
     pub const SEL: u32 = 0xF3F3EE;
+    pub const SEL_HOVER: u32 = 0xE5E5DF;
     pub const ON_SEL: u32 = 0x111111;
     pub const FOCUS: u32 = 0x378EF0;
 
@@ -414,15 +411,11 @@ mod ui {
     pub const WARN_SOFT: u32 = 0x2E2412;
     pub const BAD: u32 = 0xFF7378;
     pub const BAD_SOFT: u32 = 0x32181B;
-    pub const ON_BAD: u32 = 0x2A0506;
 
     // Windows 11 studio concentric radii
-    pub const R_FRAME: f32 = 14.0;
     pub const R_TILE: f32 = 8.0;
     pub const R_CTL: f32 = 6.0;
-    pub const R_BAR_CTL: f32 = 9.0;
 
-    pub const SANS: &str = crate::fonts::SANS;
     pub const MONO: &str = crate::fonts::MONO;
 }
 
@@ -802,7 +795,13 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                             }
                         })
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
+                        .hover(move |s| {
+                            if snapshot.get_untracked().minimize_to_tray {
+                                s.bg(rgb(ui::SEL_HOVER))
+                            } else {
+                                s.bg(rgb(ui::CTL_HOVER))
+                            }
+                        })
                         .on_press(move || {
                             let now = snapshot.get_untracked().minimize_to_tray;
                             tray_controller_toggle.set_minimize_to_tray(!now);
@@ -835,7 +834,9 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                 .gap_2()
                 .p_3()
                 .rounded(px(ui::R_CTL))
-                .bg(rgb(ui::CTL))
+                .bg(rgb(ui::TILE))
+                .border_1()
+                .border_color(rgba(ui::EDGE_RGBA))
                 .child(
                     view()
                         .flex_row()
@@ -1153,7 +1154,9 @@ fn approvals_section(controller: Arc<DesktopController>, snapshot: Signal<AppSna
                     .gap_2()
                     .p_3()
                     .rounded(px(ui::R_CTL))
-                    .bg(rgb(ui::CTL))
+                    .bg(rgb(ui::TILE))
+                    .border_1()
+                    .border_color(rgba(ui::EDGE_RGBA))
                     .child(
                         view()
                             .flex_row()
@@ -1268,8 +1271,10 @@ fn peers_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                     .gap_2()
                     .p_3()
                     .rounded(px(ui::R_CTL))
-                    .bg(rgb(ui::CTL))
-                    .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
+                    .bg(rgb(ui::TILE))
+                    .border_1()
+                    .border_color(rgba(ui::EDGE_RGBA))
+                    .hover(|s| s.border_color(rgba(ui::EDGE_HI_RGBA)))
                     .child(
                         view()
                             .flex_row()
@@ -1411,7 +1416,13 @@ fn perm_button(
                 rgb(ui::CTL)
             }
         })
-        .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
+        .hover(move |s| {
+            if peer.get_untracked().permissions & bit != 0 {
+                s.bg(rgb(ui::SEL_HOVER))
+            } else {
+                s.bg(rgb(ui::CTL_HOVER))
+            }
+        })
         .on_press(move || {
             let p = peer.get_untracked();
             let next = if p.permissions & bit != 0 {
@@ -1458,7 +1469,13 @@ fn toggle_chip(
                 rgb(ui::CTL)
             }
         })
-        .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
+        .hover(move |s| {
+            if active() {
+                s.bg(rgb(ui::SEL_HOVER))
+            } else {
+                s.bg(rgb(ui::CTL_HOVER))
+            }
+        })
         .on_press(move || on_press())
         .child(
             text(label)
@@ -1767,7 +1784,13 @@ fn monitor_button(
                 rgb(ui::CTL)
             }
         })
-        .hover(|s| s.bg(rgb(ui::CTL_HOVER)))
+        .hover(move |s| {
+            if monitor.get_untracked().is_primary {
+                s.bg(rgb(ui::SEL_HOVER))
+            } else {
+                s.bg(rgb(ui::CTL_HOVER))
+            }
+        })
         .on_press(move || {
             let info = monitor.get_untracked();
             controller.select_monitor(info.id);

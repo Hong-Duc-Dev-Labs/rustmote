@@ -32,14 +32,10 @@ object Studio {
     const val FRAME = 0xFF0D0D0E.toInt()
     const val TILE = 0xFF1C1C1E.toInt()
     const val CTL = 0xFF2B2B2E.toInt()
-    const val CTL_HI = 0xFF38383C.toInt()
-    const val FILL = 0xFF4C4C51.toInt()
 
     // Hairlines & neutral washes
     const val EDGE = 0x14FFFFFF
     const val EDGE_HI = 0x24FFFFFF
-    const val PICK_BG = 0x12FFFFFF
-    const val PICK_LINE = 0x2EFFFFFF
     const val OVERLAY = 0xEB0D0D0E.toInt()
 
     // Typography ink
@@ -48,11 +44,9 @@ object Studio {
 
     // Accents
     const val COMMIT = 0xFF32C879.toInt()
-    const val COMMIT_HI = 0xFF52DD93.toInt()
     const val ON_COMMIT = 0xFF091A10.toInt()
     const val SEL = 0xFFF3F3EE.toInt()
     const val ON_SEL = 0xFF111111.toInt()
-    const val FOCUS = 0xFF378EF0.toInt()
 
     // Semantic status
     const val GOOD = 0xFF3FBF73.toInt()
@@ -61,7 +55,6 @@ object Studio {
     const val WARN_SOFT = 0xFF2E2412.toInt()
     const val BAD = 0xFFFF7378.toInt()
     const val BAD_SOFT = 0xFF32181B.toInt()
-    const val ON_BAD = 0xFF2A0506.toInt()
 
     const val WEIGHT_REGULAR = 400
     const val WEIGHT_MEDIUM = 500

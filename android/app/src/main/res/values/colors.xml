@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="studio_frame">#0D0D0E</color>
-    <color name="studio_stage">#16171B</color>
     <color name="studio_commit">#32C879</color>
     <color name="studio_ink">#F5F5F6</color>
     <color name="studio_mute">#9B9BA1</color>
