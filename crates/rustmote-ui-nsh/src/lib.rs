@@ -2201,7 +2201,10 @@ fn viewer_section(
                         } else {
                             format!(
                                 "MON {}/{} · ACTIVE {}",
-                                state.viewer.selected_monitor,
+                                state
+                                    .viewer
+                                    .current_monitor()
+                                    .unwrap_or(state.viewer.active_monitor),
                                 state.viewer.monitors.len(),
                                 state.viewer.active_monitor
                             )
@@ -3068,11 +3071,9 @@ fn viewport_footer(controller: Arc<DesktopController>, snapshot: Signal<AppSnaps
                                             // `cycle_monitor` moves `selected_monitor`; `active_monitor`
                                             // only follows host Topology updates, so the badge must read
                                             // the selection (falling back to the active monitor).
-                                            let current = if viewer.selected_monitor != 0 {
-                                                viewer.selected_monitor
-                                            } else {
-                                                viewer.active_monitor
-                                            };
+                                            let current = viewer
+                                                .current_monitor()
+                                                .unwrap_or(viewer.active_monitor);
                                             let index = viewer
                                                 .monitors
                                                 .iter()

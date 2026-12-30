@@ -143,7 +143,10 @@ pub struct ViewerUi {
     pub sas: Option<u16>,
     pub monitors: Vec<MonitorUi>,
     pub active_monitor: u8,
-    pub selected_monitor: u8,
+    /// User-selected monitor wire id. `None` means no selection has been made
+    /// or the selection is no longer present in the current topology. Wire id
+    /// `0` is valid (e.g. `\\.\DISPLAY1`), so it cannot be a sentinel.
+    pub selected_monitor: Option<u8>,
     pub raw_scancode: bool,
     pub quality: StreamQuality,
     pub hud_visible: bool,
@@ -154,6 +157,23 @@ pub struct ViewerUi {
     pub open_monitor_windows: Vec<u8>,
     pub hud: Telemetry,
     pub viewport: ViewportMetrics,
+}
+
+impl ViewerUi {
+    /// The monitor the viewer is currently driving, if a topology is known.
+    /// Prefers the user's selection when it still exists; otherwise falls back
+    /// to the host's active monitor. Never treats wire id `0` as "unset".
+    #[must_use]
+    pub fn current_monitor(&self) -> Option<u8> {
+        self.selected_monitor
+            .filter(|id| self.monitors.iter().any(|monitor| monitor.id == *id))
+            .or_else(|| {
+                self.monitors
+                    .iter()
+                    .find(|monitor| monitor.id == self.active_monitor)
+                    .map(|monitor| monitor.id)
+            })
+    }
 }
 
 impl Default for ViewerUi {
@@ -169,7 +189,7 @@ impl Default for ViewerUi {
             sas: None,
             monitors: Vec::new(),
             active_monitor: 0,
-            selected_monitor: 0,
+            selected_monitor: None,
             raw_scancode: false,
             quality: StreamQuality::Full,
             hud_visible: false,
@@ -468,6 +488,8 @@ pub struct DesktopController {
     registry: Arc<ViewportRegistry>,
     telemetry: Arc<Mutex<Telemetry>>,
     adaptive: Mutex<AdaptiveBitrate>,
+    /// Broadcasts quality-preset changes to secondary monitor-window sessions.
+    quality_tx: tokio::sync::watch::Sender<StreamQuality>,
     viewer_generation: AtomicU64,
     viewer_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     router: Mutex<InputRouter>,
@@ -624,6 +646,7 @@ impl DesktopController {
         let vdd_status = rustmote_win_host::vdd::installer::status_badge(&probe_status);
         let startup_sweep = probe_status.is_ready().then(|| probe_backend.sweep_stale());
         let autostart_enabled = autostart::is_enabled();
+        let (quality_tx, _) = tokio::sync::watch::channel(StreamQuality::Full);
         let mut state = UiState {
             hosting: false,
             host_sessions: 0,
@@ -670,6 +693,7 @@ impl DesktopController {
             registry: Arc::new(ViewportRegistry::new()),
             telemetry: Arc::new(Mutex::new(Telemetry::new())),
             adaptive: Mutex::new(AdaptiveBitrate::default()),
+            quality_tx,
             viewer_generation: AtomicU64::new(0),
             viewer_cancel: Mutex::new(None),
             router: Mutex::new(InputRouter::new()),
@@ -1912,32 +1936,35 @@ impl DesktopController {
 
     // -- Monitor switching & multi-window --------------------------------
 
-    fn send_quality_selection(
+    /// Send a preset `SelectMonitor` + `BitrateHint` pair and re-anchor adaptive
+    /// state in one critical section. Adaptive ticks emit while holding the same
+    /// lock, so an old-ceiling hint can never be queued after the new preset.
+    fn send_quality_selection_and_reset(
         &self,
         monitor_id: u8,
         native_width: u32,
         native_height: u32,
         quality: StreamQuality,
     ) {
+        let path = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .path;
+        let mut adaptive = self.adaptive.lock().unwrap_or_else(|p| p.into_inner());
+        adaptive.reset(link_profile(path), quality, monitor_id);
         for msg in quality.control_messages(monitor_id, native_width, native_height) {
             let _ = self.send_viewer_control(msg);
         }
     }
 
     /// Re-anchor the adaptive controller to the current link profile, preset
-    /// and monitor. Called on session start, quality-preset changes and monitor
-    /// switches so AIMD state never carries across presets. The immediate
-    /// `SelectMonitor` + `BitrateHint` pair is still sent separately by the
-    /// callers via [`Self::send_quality_selection`].
+    /// and monitor. Used when a session starts or its topology changes.
     fn reset_adaptive(&self) {
         let (quality, monitor_id) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let viewer = &state.viewer;
-            let monitor_id = if viewer.selected_monitor != 0 {
-                viewer.selected_monitor
-            } else {
-                viewer.active_monitor
-            };
+            let monitor_id = viewer.current_monitor().unwrap_or(viewer.active_monitor);
             (viewer.quality, monitor_id)
         };
         let path = self
@@ -1997,16 +2024,15 @@ impl DesktopController {
             }
             state.viewer.quality = quality;
             let viewer = &state.viewer;
-            let monitor_id = if viewer.selected_monitor != 0 {
-                viewer.selected_monitor
-            } else {
-                viewer.active_monitor
-            };
-            let (width, height) = viewer
-                .monitors
-                .iter()
-                .find(|monitor| monitor.id == monitor_id)
-                .map(|monitor| (monitor.width, monitor.height))
+            let monitor_id = viewer.current_monitor();
+            let (width, height) = monitor_id
+                .and_then(|id| {
+                    viewer
+                        .monitors
+                        .iter()
+                        .find(|monitor| monitor.id == id)
+                        .map(|monitor| (monitor.width, monitor.height))
+                })
                 .unwrap_or((1920, 1080));
             (viewer.connected, monitor_id, width, height)
         };
@@ -2015,14 +2041,18 @@ impl DesktopController {
             quality.label(),
             quality.detail()
         ));
-        if connected && monitor_id != 0 {
-            self.send_quality_selection(monitor_id, width, height, quality);
-            self.reset_adaptive();
+        // Update every secondary monitor-window session; send_replace keeps
+        // the current value for sessions that subscribe later.
+        let _ = self.quality_tx.send_replace(quality);
+        if connected
+            && let Some(monitor_id) = monitor_id
+        {
+            self.send_quality_selection_and_reset(monitor_id, width, height, quality);
         }
     }
 
     pub fn select_monitor(&self, wire_id: u8) {
-        let (native_w, native_h, quality) = {
+        let (native_w, native_h, quality, already_selected, connected) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let (width, height) = state
                 .viewer
@@ -2031,17 +2061,33 @@ impl DesktopController {
                 .find(|monitor| monitor.id == wire_id)
                 .map(|monitor| (monitor.width, monitor.height))
                 .unwrap_or((1920, 1080));
-            (width, height, state.viewer.quality)
+            (
+                width,
+                height,
+                state.viewer.quality,
+                state.viewer.current_monitor() == Some(wire_id),
+                state.viewer.connected,
+            )
         };
+        if already_selected {
+            // Do not clear the viewport for an unchanged selection: the host
+            // treats it as a no-op and would not send a fresh IDR. Ask for one.
+            if connected {
+                let _ = self.send_viewer_control(ControlMsg::PliRequest {
+                    monitor_id: wire_id,
+                    last_good_frame_id: 0,
+                });
+            }
+            return;
+        }
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.viewer.selected_monitor = wire_id;
+            state.viewer.selected_monitor = Some(wire_id);
             state.viewer.status = format!("Switching to monitor {wire_id}");
         }
         self.registry.set_selected(wire_id);
         self.registry.main.clear();
-        self.send_quality_selection(wire_id, native_w, native_h, quality);
-        self.reset_adaptive();
+        self.send_quality_selection_and_reset(wire_id, native_w, native_h, quality);
         self.refresh_pointer_capture();
     }
 
@@ -2051,7 +2097,10 @@ impl DesktopController {
         if monitors.is_empty() {
             return;
         }
-        let current = state.viewer.selected_monitor;
+        let current = state
+            .viewer
+            .current_monitor()
+            .unwrap_or_else(|| monitors[0].id);
         let index = monitors
             .iter()
             .position(|monitor| monitor.id == current)
@@ -2938,7 +2987,6 @@ impl DesktopController {
         let mut pending_heartbeat: Option<(u64, Instant)> = None;
         let mut hb_seq = 0u64;
         let mut clip_seq = 0u64;
-        let mut selected_sent = false;
         let mut last_rx = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2967,7 +3015,6 @@ impl DesktopController {
                             let reply = self.handle_viewer_control(
                                 &route,
                                 is_main,
-                                &mut selected_sent,
                                 &mut pending_heartbeat,
                                 &clipboard,
                                 msg,
@@ -3108,6 +3155,13 @@ impl DesktopController {
             for id in closed {
                 self.registry.unregister_monitor(id);
             }
+            // The reconnect loop only restores the main surface; per-monitor
+            // windows do not survive a lost session. Reflect that in the toggle
+            // instead of leaving the UI claiming multi-window is still active.
+            {
+                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                state.viewer.multi_window = false;
+            }
             self.registry.main.clear();
         } else if let SurfaceRoute::Monitor { shared, .. } = &route {
             shared.clear();
@@ -3130,7 +3184,7 @@ impl DesktopController {
         peer_id: EndpointId,
         route: SurfaceRoute,
         monitor_id: u8,
-        max: (u16, u16),
+        mut max: (u16, u16),
         mut cancel: tokio::sync::watch::Receiver<bool>,
     ) {
         let endpoint = match self.ensure_endpoint_async().await {
@@ -3210,12 +3264,8 @@ impl DesktopController {
         );
         let mut pump = DatagramPump::start(SessionRole::Viewer, HostCapabilities::empty(), guard,
             dgrams.clone(), mpsc::unbounded_channel().0);
-        let quality = self
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .viewer
-            .quality;
+        let mut quality_rx = self.quality_tx.subscribe();
+        let quality = *quality_rx.borrow_and_update();
         let [select, bitrate] = quality.control_messages(
             monitor_id,
             u32::from(max.0.max(2)),
@@ -3295,6 +3345,23 @@ impl DesktopController {
             tokio::select! {
                 biased;
                 _ = wait_viewer_cancel(&mut cancel) => break,
+                Ok(()) = quality_rx.changed() => {
+                    let quality = *quality_rx.borrow_and_update();
+                    let mut send_failed = false;
+                    for msg in quality.control_messages(
+                        monitor_id,
+                        u32::from(max.0.max(2)),
+                        u32::from(max.1.max(2)),
+                    ) {
+                        if tx.send_control(&msg).await.is_err() {
+                            send_failed = true;
+                            break;
+                        }
+                    }
+                    if send_failed {
+                        break;
+                    }
+                }
                 ctrl = rx.recv_control() => match ctrl {
                     Ok(ControlMsg::Heartbeat { ts_us }) => {
                         if tx.send_control(&ControlMsg::HeartbeatAck { echo_ts_us: ts_us }).await.is_err() {
@@ -3303,7 +3370,30 @@ impl DesktopController {
                     }
                     Ok(ControlMsg::DisplayTopology { monitors, .. }) => {
                         // Verify this monitor still exists; close lazily if removed.
-                        if !monitors.iter().any(|m| m.monitor_id == monitor_id) {
+                        let Some(monitor) =
+                            monitors.iter().find(|m| m.monitor_id == monitor_id)
+                        else {
+                            break;
+                        };
+                        max = (
+                            u16::try_from(monitor.width.clamp(2, 16_384)).unwrap_or(16_384),
+                            u16::try_from(monitor.height.clamp(2, 16_384)).unwrap_or(16_384),
+                        );
+                        // A host topology change restarts the monitor pipeline
+                        // at its default bitrate; re-apply this window's preset.
+                        let quality = *quality_rx.borrow();
+                        let mut send_failed = false;
+                        for msg in quality.control_messages(
+                            monitor_id,
+                            u32::from(max.0.max(2)),
+                            u32::from(max.1.max(2)),
+                        ) {
+                            if tx.send_control(&msg).await.is_err() {
+                                send_failed = true;
+                                break;
+                            }
+                        }
+                        if send_failed {
                             break;
                         }
                     }
@@ -3370,7 +3460,6 @@ impl DesktopController {
         &self,
         route: &SurfaceRoute,
         is_main: bool,
-        selected_sent: &mut bool,
         pending_heartbeat: &mut Option<(u64, Instant)>,
         clipboard: &Arc<Mutex<ClipboardSync>>,
         msg: ControlMsg,
@@ -3405,47 +3494,26 @@ impl DesktopController {
                         is_primary: monitor.is_primary,
                     })
                     .collect();
-                // Preserve the user's monitor selection across reconnects: on the
-                // first topology of each attempt, prefer the previously selected
-                // monitor when it still exists in the new topology; otherwise
-                // follow the host's active monitor.
-                let (send_select, target_monitor) = {
+                // Preserve the user's monitor selection across reconnects and
+                // topology changes when that monitor still exists; otherwise
+                // follow the host's active monitor. Wire id 0 is valid, so the
+                // decision uses `Option<u8>` rather than a zero sentinel.
+                let target_monitor = {
                     let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     state.viewer.active_monitor = active_monitor_id;
                     state.viewer.monitors = monitor_uis;
-                    let target = if *selected_sent {
-                        0
-                    } else {
-                        let preferred = state.viewer.selected_monitor;
-                        if preferred != 0
-                            && state
-                                .viewer
-                                .monitors
-                                .iter()
-                                .any(|monitor| monitor.id == preferred)
-                        {
-                            preferred
-                        } else if state
-                            .viewer
-                            .monitors
-                            .iter()
-                            .any(|monitor| monitor.id == active_monitor_id)
-                        {
-                            active_monitor_id
-                        } else {
-                            0
-                        }
-                    };
-                    if target != 0 {
+                    let target = preferred_monitor(
+                        &state.viewer.monitors,
+                        active_monitor_id,
+                        state.viewer.selected_monitor,
+                    );
+                    if target.is_some() {
                         state.viewer.selected_monitor = target;
-                        *selected_sent = true;
-                        (true, target)
-                    } else {
-                        (false, 0)
                     }
+                    target
                 };
                 let _ = route;
-                if send_select {
+                if let Some(target_monitor) = target_monitor {
                     self.registry.set_selected(target_monitor);
                     let (width, height, quality) = {
                         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -3458,8 +3526,15 @@ impl DesktopController {
                             .unwrap_or((1920, 1080));
                         (width, height, state.viewer.quality)
                     };
-                    self.send_quality_selection(target_monitor, width, height, quality);
-                    self.reset_adaptive();
+                    // Re-apply on every topology: a host-side monitor hotplug
+                    // restarts its pipeline (losing bitrate and AIMD state), so
+                    // the preset selection/hint must be resent.
+                    self.send_quality_selection_and_reset(
+                        target_monitor,
+                        width,
+                        height,
+                        quality,
+                    );
                     self.refresh_pointer_capture();
                 }
                 None
@@ -4134,6 +4209,26 @@ fn initial_path(conn: &Connection) -> ConnectionPath {
     ConnectionPath::Detecting
 }
 
+/// Choose the monitor to drive for a topology update: keep the previous
+/// selection when it still exists, else follow the host active monitor, else
+/// the first monitor. Wire id `0` is a valid monitor, so never use zero as a
+/// sentinel.
+fn preferred_monitor(
+    monitors: &[MonitorUi],
+    active_monitor_id: u8,
+    previous: Option<u8>,
+) -> Option<u8> {
+    previous
+        .filter(|id| monitors.iter().any(|monitor| monitor.id == *id))
+        .or_else(|| {
+            monitors
+                .iter()
+                .find(|monitor| monitor.id == active_monitor_id)
+                .map(|monitor| monitor.id)
+        })
+        .or_else(|| monitors.first().map(|monitor| monitor.id))
+}
+
 fn resolve_wire_monitor(topology: &DisplayTopology, wire_id: u8) -> Option<MonitorId> {
     topology
         .monitors
@@ -4281,6 +4376,58 @@ mod tests {
         // must neither panic nor recreate an entry.
         unregister_host_session_online(&mut online, "peer-a");
         assert!(online.is_empty());
+    }
+
+    #[test]
+    fn preferred_monitor_accepts_wire_zero_and_preserves_selection() {
+        let monitor = |id: u8| MonitorUi {
+            id,
+            name: format!("Monitor {id}"),
+            width: 1920,
+            height: 1080,
+            is_primary: id == 0,
+        };
+        let monitors = vec![monitor(0), monitor(2)];
+
+        // Wire id 0 is a real monitor, not an "unset" sentinel.
+        assert_eq!(preferred_monitor(&monitors, 0, None), Some(0));
+        assert_eq!(preferred_monitor(&monitors, 2, None), Some(2));
+        // An existing user selection wins even over the host active monitor.
+        assert_eq!(preferred_monitor(&monitors, 2, Some(0)), Some(0));
+        // A stale selection falls back to the host active monitor.
+        assert_eq!(preferred_monitor(&monitors, 2, Some(9)), Some(2));
+        assert_eq!(preferred_monitor(&[], 0, Some(0)), None);
+    }
+
+    #[test]
+    fn viewer_current_monitor_uses_option_not_zero_sentinel() {
+        let mut viewer = ViewerUi::default();
+        viewer.monitors = vec![MonitorUi {
+            id: 0,
+            name: "Main".to_string(),
+            width: 1920,
+            height: 1080,
+            is_primary: true,
+        }];
+        viewer.active_monitor = 0;
+        assert_eq!(viewer.current_monitor(), Some(0));
+
+        viewer.monitors.push(MonitorUi {
+            id: 2,
+            name: "Side".to_string(),
+            width: 2560,
+            height: 1440,
+            is_primary: false,
+        });
+        viewer.selected_monitor = Some(2);
+        assert_eq!(viewer.current_monitor(), Some(2));
+
+        // Missing selection falls back to the active monitor.
+        viewer.selected_monitor = Some(9);
+        assert_eq!(viewer.current_monitor(), Some(0));
+
+        viewer.monitors.clear();
+        assert_eq!(viewer.current_monitor(), None);
     }
 
     #[test]

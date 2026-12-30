@@ -97,7 +97,7 @@ impl AdaptiveBitrate {
     /// Re-anchor to a new preset / monitor after the user changes quality or
     /// switches monitors. Resets throttle state so a later change emits
     /// promptly; the immediate `SelectMonitor` + `BitrateHint` pair is still
-    /// sent by the caller (`send_quality_selection`).
+    /// sent by the caller (`send_quality_selection_and_reset`).
     pub fn reset(&mut self, link: LinkProfile, quality: StreamQuality, monitor_id: u8) {
         *self = Self::new(link, quality, monitor_id);
     }
