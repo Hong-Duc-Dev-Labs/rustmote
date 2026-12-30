@@ -142,12 +142,14 @@ class ViewerScreen(
     private val ctrlButton = Button(activity)
     private val altButton = Button(activity)
     private val winButton = Button(activity)
+    private val qualityButton = Button(activity)
     private val imeBridge = AndroidImeBridge()
 
     private var monitors: List<MonitorInfo> = emptyList()
     private var activeMonitorId = 1
     private var inputMode = InputMode.DIRECT
     private var rawScancode = false
+    private var quality = StreamQuality.FULL
     private var zoom = 1f
     private var shown = false
     private var connected = false
@@ -302,6 +304,13 @@ class ViewerScreen(
         styleToolButton(altButton)
         styleToolButton(winButton)
         styleToolButton(rawButton)
+        styleToolButton(qualityButton)
+        updateQualityButton()
+        qualityButton.setOnClickListener {
+            quality = quality.next()
+            updateQualityButton()
+            if (connected) applyStreamQuality()
+        }
         modeButton.apply {
             text = "Touch"
             setOnClickListener {
@@ -338,7 +347,7 @@ class ViewerScreen(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(Studio.dp(activity, 8), Studio.dp(activity, 6), Studio.dp(activity, 8), Studio.dp(activity, 6))
         }
-        listOf<View>(modeButton, ctrlButton, altButton, winButton, rawButton, escButton, tabButton, kbdButton)
+        listOf<View>(modeButton, ctrlButton, altButton, winButton, rawButton, qualityButton, escButton, tabButton, kbdButton)
             .forEach { row.addView(it) }
         val scroll = HorizontalScrollView(activity).apply {
             background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
@@ -425,6 +434,28 @@ class ViewerScreen(
         }
     }
 
+    private fun applyStreamQuality() {
+        val monitor = monitors.firstOrNull { it.monitorId == activeMonitorId }
+        val selection = StreamQuality.selection(
+            quality,
+            monitor,
+            RustmoteBridge.displaySize(activity),
+        )
+        RustmoteBridge.sendSelectMonitor(
+            activeMonitorId,
+            selection.maxWidth,
+            selection.maxHeight,
+            selection.targetFps,
+        )
+        RustmoteBridge.sendBitrateHint(activeMonitorId, selection.targetBitrateKbps)
+    }
+
+    private fun updateQualityButton() {
+        qualityButton.text = quality.shortLabel
+        qualityButton.contentDescription = "Stream quality: ${quality.label}. Tap to change."
+        qualityButton.stateDescription = quality.label
+    }
+
     private fun styleToolButton(button: Button) {
         button.textSize = 12f
         button.isAllCaps = false
@@ -493,7 +524,7 @@ class ViewerScreen(
                     ?: monitors.firstOrNull()?.monitorId
                     ?: activeMonitorId
                 updateMonitorPill()
-                RustmoteBridge.sendSelectMonitor(activity, activeMonitorId)
+                applyStreamQuality()
             }
             is BridgeEvent.VideoConfig -> {
                 // Decoder was already reconfigured synchronously on the pump thread.
@@ -522,7 +553,7 @@ class ViewerScreen(
                     statusText.text = "Connected to $name"
                     windowStartNs = System.nanoTime()
                     framesInWindow.set(0)
-                    if (monitors.isEmpty()) RustmoteBridge.sendSelectMonitor(activity, activeMonitorId)
+                    if (monitors.isEmpty()) applyStreamQuality()
                 } else {
                     connected = false
                     statusText.text = "Disconnected"
@@ -581,7 +612,7 @@ class ViewerScreen(
         val next = monitors[(current + 1) % monitors.size]
         activeMonitorId = next.monitorId
         updateMonitorPill()
-        RustmoteBridge.sendSelectMonitor(activity, activeMonitorId)
+        applyStreamQuality()
         RustmoteBridge.sendPli(activeMonitorId, 0)
     }
 

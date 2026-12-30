@@ -1253,6 +1253,21 @@ impl AppBridge {
         })
     }
 
+    pub fn send_bitrate_hint(
+        &self,
+        monitor_id: u8,
+        target_kbps: u32,
+        rtt_us: u32,
+        loss_ppm: u32,
+    ) -> bool {
+        self.shared.send_control(ControlMsg::BitrateHint {
+            monitor_id,
+            target_kbps,
+            rtt_us,
+            loss_ppm,
+        })
+    }
+
     /// Request (or renegotiate) the host's virtual display for Extended Display.
     #[allow(clippy::too_many_arguments)]
     pub fn send_virtual_display_request(

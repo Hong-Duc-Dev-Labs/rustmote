@@ -216,17 +216,15 @@ object RustmoteBridge {
         runCatching { RustmoteNative.nativeHostCaptureStopped(session) }
     }
 
-    fun sendSelectMonitor(context: Context, monitorId: Int): Boolean {
-        val metrics = displayMetrics(context)
-        return call {
-            RustmoteNative.nativeSendSelectMonitor(
-                monitorId,
-                metrics.first,
-                metrics.second,
-                60,
-            )
-        } == 0
-    }
+    /** Pin the host encoder's target bitrate (quality preset / reselect). */
+    fun sendBitrateHint(
+        monitorId: Int,
+        targetKbps: Int,
+        rttUs: Int = 0,
+        lossPpm: Int = 0,
+    ): Boolean = call {
+        RustmoteNative.nativeSendBitrateHint(monitorId, targetKbps, rttUs, lossPpm)
+    } == 0
 
     /** Encodes a viewer input batch into the shared direct buffer and sends it. */
     fun sendInput(build: (InputEventEncoder) -> Unit): Boolean = synchronized(inputLock) {
@@ -268,7 +266,8 @@ object RustmoteBridge {
     private fun deviceName(): String =
         (Build.MODEL ?: "Android").takeIf { it.isNotBlank() } ?: "Android"
 
-    private fun displayMetrics(context: Context): Pair<Int, Int> {
+    /** Landscape-normalized `(longEdge, shortEdge)` of the display, in pixels. */
+    fun displaySize(context: Context): Pair<Int, Int> {
         val w: Int
         val h: Int
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {

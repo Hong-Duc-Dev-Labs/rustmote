@@ -49,6 +49,7 @@ use tokio::sync::{mpsc, oneshot};
 use crate::hud::{ConnectionPath, InputModeLabel, Telemetry, estimate_path};
 use crate::input_capture::{InputRouter, LocalCommand, viewport_footer_height};
 use crate::pairing_view::{qr_svg, validate_pin};
+use crate::quality::StreamQuality;
 use crate::viewport::{CursorShapeAssembler, MultiWindowPlan, ViewportMetrics, ViewportShared};
 use crate::win_ime_bridge::BridgeState;
 
@@ -138,6 +139,7 @@ pub struct ViewerUi {
     pub active_monitor: u8,
     pub selected_monitor: u8,
     pub raw_scancode: bool,
+    pub quality: StreamQuality,
     pub hud_visible: bool,
     pub multi_window: bool,
     pub pointer_capture: bool,
@@ -161,6 +163,7 @@ impl Default for ViewerUi {
             active_monitor: 0,
             selected_monitor: 0,
             raw_scancode: false,
+            quality: StreamQuality::Full,
             hud_visible: false,
             multi_window: false,
             pointer_capture: false,
@@ -1774,8 +1777,10 @@ impl DesktopController {
     fn begin_viewer_teardown_state(&self, peer_id: Option<String>) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let raw = state.viewer.raw_scancode;
+        let quality = state.viewer.quality;
         state.viewer = ViewerUi::default();
         state.viewer.raw_scancode = raw;
+        state.viewer.quality = quality;
         state.viewer.peer_id = peer_id.unwrap_or_default();
         self.telemetry
             .lock()
@@ -1816,8 +1821,10 @@ impl DesktopController {
         self.abort_viewer();
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let raw = state.viewer.raw_scancode;
+        let quality = state.viewer.quality;
         state.viewer = ViewerUi::default();
         state.viewer.raw_scancode = raw;
+        state.viewer.quality = quality;
         state.viewer.status = "Disconnected".to_string();
         state.log("Viewer disconnected");
     }
@@ -1832,21 +1839,62 @@ impl DesktopController {
 
     // -- Monitor switching & multi-window --------------------------------
 
+    fn send_quality_selection(
+        &self,
+        monitor_id: u8,
+        native_width: u32,
+        native_height: u32,
+        quality: StreamQuality,
+    ) {
+        for msg in quality.control_messages(monitor_id, native_width, native_height) {
+            let _ = self.send_viewer_control(msg);
+        }
+    }
+
+    /// Change the stream quality preset for the active viewer and renegotiate
+    /// the active monitor immediately when connected.
+    pub fn set_quality(&self, quality: StreamQuality) {
+        let (connected, monitor_id, width, height) = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.viewer.quality == quality {
+                return;
+            }
+            state.viewer.quality = quality;
+            let viewer = &state.viewer;
+            let monitor_id = if viewer.selected_monitor != 0 {
+                viewer.selected_monitor
+            } else {
+                viewer.active_monitor
+            };
+            let (width, height) = viewer
+                .monitors
+                .iter()
+                .find(|monitor| monitor.id == monitor_id)
+                .map(|monitor| (monitor.width, monitor.height))
+                .unwrap_or((1920, 1080));
+            (viewer.connected, monitor_id, width, height)
+        };
+        self.log(format!(
+            "Stream quality: {} ({})",
+            quality.label(),
+            quality.detail()
+        ));
+        if connected && monitor_id != 0 {
+            self.send_quality_selection(monitor_id, width, height, quality);
+        }
+    }
+
     pub fn select_monitor(&self, wire_id: u8) {
-        let (max_w, max_h) = {
+        let (native_w, native_h, quality) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state
+            let (width, height) = state
                 .viewer
                 .monitors
                 .iter()
                 .find(|monitor| monitor.id == wire_id)
-                .map(|monitor| {
-                    (
-                        monitor.width.clamp(2, 16_384) as u16,
-                        monitor.height.clamp(2, 16_384) as u16,
-                    )
-                })
-                .unwrap_or((1920, 1080))
+                .map(|monitor| (monitor.width, monitor.height))
+                .unwrap_or((1920, 1080));
+            (width, height, state.viewer.quality)
         };
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1855,12 +1903,7 @@ impl DesktopController {
         }
         self.registry.set_selected(wire_id);
         self.registry.main.clear();
-        let _ = self.send_viewer_control(ControlMsg::SelectMonitor {
-            monitor_id: wire_id,
-            max_width: max_w,
-            max_height: max_h,
-            target_fps: 60,
-        });
+        self.send_quality_selection(wire_id, native_w, native_h, quality);
         self.refresh_pointer_capture();
     }
 
@@ -2902,18 +2945,27 @@ impl DesktopController {
         );
         let mut pump = DatagramPump::start(SessionRole::Viewer, HostCapabilities::empty(), guard,
             dgrams.clone(), mpsc::unbounded_channel().0);
-        let select = ControlMsg::SelectMonitor {
+        let quality = self
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .viewer
+            .quality;
+        let [select, bitrate] = quality.control_messages(
             monitor_id,
-            max_width: max.0.max(2),
-            max_height: max.1.max(2),
-            target_fps: 60,
-        };
+            u32::from(max.0.max(2)),
+            u32::from(max.1.max(2)),
+        );
         let select_sent = tokio::select! {
             _ = wait_viewer_cancel(&mut cancel) => false,
             result = tx.send_control(&select) => result.is_ok(),
         };
         if !select_sent {
             conn.close(VarInt::from_u32(0), b"cancelled");
+            return;
+        }
+        if tx.send_control(&bitrate).await.is_err() {
+            conn.close(VarInt::from_u32(0), b"bitrate hint failed");
             return;
         }
         let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(4);
@@ -3109,27 +3161,18 @@ impl DesktopController {
                 let _ = route;
                 if send_select {
                     self.registry.set_selected(active_monitor_id);
-                    let (width, height) = {
+                    let (width, height, quality) = {
                         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                        state
+                        let (width, height) = state
                             .viewer
                             .monitors
                             .iter()
                             .find(|monitor| monitor.id == active_monitor_id)
-                            .map(|monitor| {
-                                (
-                                    monitor.width.clamp(2, 16_384) as u16,
-                                    monitor.height.clamp(2, 16_384) as u16,
-                                )
-                            })
-                            .unwrap_or((1920, 1080))
+                            .map(|monitor| (monitor.width, monitor.height))
+                            .unwrap_or((1920, 1080));
+                        (width, height, state.viewer.quality)
                     };
-                    let _ = self.send_viewer_control(ControlMsg::SelectMonitor {
-                        monitor_id: active_monitor_id,
-                        max_width: width,
-                        max_height: height,
-                        target_fps: 60,
-                    });
+                    self.send_quality_selection(active_monitor_id, width, height, quality);
                     self.refresh_pointer_capture();
                 }
                 None
@@ -3350,13 +3393,20 @@ impl DesktopController {
                                     match target {
                                         Some(monitor) => {
                                             let selection = StreamSelection::new(max_width, max_height, target_fps);
-                                            let result = pipelines.switch_monitor(
-                                                &viewer_key,
-                                                current_monitor.take(),
-                                                monitor,
-                                                selection,
-                                                sink.clone(),
-                                            );
+                                            // Same monitor means a selection change (quality preset):
+                                            // update in place so an identical selection stays a no-op
+                                            // instead of tearing down and restarting the pipeline.
+                                            let result = if current_monitor == Some(monitor) {
+                                                pipelines.set_selection(monitor, selection)
+                                            } else {
+                                                pipelines.switch_monitor(
+                                                    &viewer_key,
+                                                    current_monitor.take(),
+                                                    monitor,
+                                                    selection,
+                                                    sink.clone(),
+                                                )
+                                            };
                                             match result {
                                                 Ok(()) => {
                                                     current_monitor = Some(monitor);

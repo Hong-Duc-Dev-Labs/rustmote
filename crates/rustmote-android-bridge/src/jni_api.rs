@@ -672,6 +672,27 @@ pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendSelectM
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendBitrateHint(
+    _env: JNIEnv,
+    _class: JClass,
+    monitor_id: jint,
+    target_kbps: jint,
+    rtt_us: jint,
+    loss_ppm: jint,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let sent = bridge.send_bitrate_hint(
+            monitor_id.clamp(0, 255) as u8,
+            u32::try_from(target_kbps).unwrap_or(0).clamp(1, 1_000_000),
+            u32::try_from(rtt_us).unwrap_or(0).min(60_000_000),
+            u32::try_from(loss_ppm).unwrap_or(0).min(1_000_000),
+        );
+        if sent { Ok(0) } else { Err("no active session".to_string()) }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendPli(
     _env: JNIEnv,
     _class: JClass,

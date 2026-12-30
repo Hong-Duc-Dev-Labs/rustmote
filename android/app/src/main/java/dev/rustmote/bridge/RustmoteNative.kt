@@ -79,6 +79,12 @@ object RustmoteNative {
         maxHeight: Int,
         targetFps: Int,
     ): Int
+    @JvmStatic external fun nativeSendBitrateHint(
+        monitorId: Int,
+        targetKbps: Int,
+        rttUs: Int,
+        lossPpm: Int,
+    ): Int
     @JvmStatic external fun nativeSendPli(monitorId: Int, lastGoodFrameId: Int): Int
     @JvmStatic external fun nativeSendVirtualDisplayRequest(
         width: Int,

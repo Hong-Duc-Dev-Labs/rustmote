@@ -19,6 +19,7 @@ pub mod hud;
 #[cfg(windows)]
 pub mod input_capture;
 pub mod pairing_view;
+pub mod quality;
 #[cfg(windows)]
 pub mod viewport;
 #[cfg(windows)]
@@ -54,6 +55,8 @@ use app::{
     APP_TITLE, AppSnapshot, DesktopController, MonitorUi, PairingUi, PeerUi,
     take_monitor_window_context,
 };
+#[cfg(windows)]
+use crate::quality::StreamQuality;
 #[cfg(windows)]
 use input_capture::{
     HEADER_LOGICAL_HEIGHT, SIDEBAR_LOGICAL_WIDTH, viewport_footer_height,
@@ -2167,6 +2170,57 @@ fn viewer_section(
             |monitor| monitor.id,
             move |monitor, _index| monitor_button(monitor, monitor_controller.clone()),
         ))
+        .child(
+            view()
+                .flex_col()
+                .gap_1()
+                .child(chip_label("STREAM QUALITY", ui::MUTE))
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(toggle_chip(
+                            "Full",
+                            {
+                                let snapshot = snapshot;
+                                move || snapshot.get().viewer.quality == StreamQuality::Full
+                            },
+                            {
+                                let controller = controller.clone();
+                                move || controller.set_quality(StreamQuality::Full)
+                            },
+                        ))
+                        .child(toggle_chip(
+                            "Balanced",
+                            {
+                                let snapshot = snapshot;
+                                move || snapshot.get().viewer.quality == StreamQuality::Balanced
+                            },
+                            {
+                                let controller = controller.clone();
+                                move || controller.set_quality(StreamQuality::Balanced)
+                            },
+                        ))
+                        .child(toggle_chip(
+                            "Saver",
+                            {
+                                let snapshot = snapshot;
+                                move || snapshot.get().viewer.quality == StreamQuality::Saver
+                            },
+                            {
+                                let controller = controller.clone();
+                                move || controller.set_quality(StreamQuality::Saver)
+                            },
+                        ))
+                        .child(
+                            text(move || snapshot.get().viewer.quality.detail())
+                                .text_xs()
+                                .text_color(rgb(ui::MUTE)),
+                        ),
+                ),
+        )
         .child(
             view()
                 .flex_row()
