@@ -9,6 +9,7 @@
 
 #[cfg(windows)]
 pub mod app;
+pub mod adaptive;
 #[cfg(windows)]
 pub mod file_picker;
 pub mod fonts;

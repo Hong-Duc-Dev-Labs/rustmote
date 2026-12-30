@@ -46,6 +46,7 @@ use rustmote_win_host::{
 };
 use tokio::sync::{mpsc, oneshot};
 
+use crate::adaptive::{AdaptiveBitrate, link_profile};
 use crate::hud::{ConnectionPath, InputModeLabel, Telemetry, estimate_path};
 use crate::input_capture::{InputRouter, LocalCommand, viewport_footer_height};
 use crate::pairing_view::{qr_svg, validate_pin};
@@ -447,6 +448,7 @@ pub struct DesktopController {
     online: Mutex<HashMap<String, u32>>,
     registry: Arc<ViewportRegistry>,
     telemetry: Arc<Mutex<Telemetry>>,
+    adaptive: Mutex<AdaptiveBitrate>,
     viewer_generation: AtomicU64,
     viewer_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     router: Mutex<InputRouter>,
@@ -641,6 +643,7 @@ impl DesktopController {
             online: Mutex::new(HashMap::new()),
             registry: Arc::new(ViewportRegistry::new()),
             telemetry: Arc::new(Mutex::new(Telemetry::new())),
+            adaptive: Mutex::new(AdaptiveBitrate::default()),
             viewer_generation: AtomicU64::new(0),
             viewer_cancel: Mutex::new(None),
             router: Mutex::new(InputRouter::new()),
@@ -1851,6 +1854,69 @@ impl DesktopController {
         }
     }
 
+    /// Re-anchor the adaptive controller to the current link profile, preset
+    /// and monitor. Called on session start, quality-preset changes and monitor
+    /// switches so AIMD state never carries across presets. The immediate
+    /// `SelectMonitor` + `BitrateHint` pair is still sent separately by the
+    /// callers via [`Self::send_quality_selection`].
+    fn reset_adaptive(&self) {
+        let (quality, monitor_id) = {
+            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let viewer = &state.viewer;
+            let monitor_id = if viewer.selected_monitor != 0 {
+                viewer.selected_monitor
+            } else {
+                viewer.active_monitor
+            };
+            (viewer.quality, monitor_id)
+        };
+        let path = self
+            .telemetry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .path;
+        self.adaptive
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .reset(link_profile(path), quality, monitor_id);
+    }
+
+    /// Feed the adaptive bitrate controller one tick from live telemetry and
+    /// emit a throttled `BitrateHint` when the controller asks for one.
+    ///
+    /// RTT comes from the smoothed heartbeat round-trip (`Telemetry::rtt_ms`,
+    /// milliseconds, converted to µs). Loss uses the frame-loss ratio the
+    /// reassembler/decode path accumulates (`Telemetry::packet_loss_pct`,
+    /// converted to ppm). There is no queue-delay producer in the current
+    /// viewer, so `queue_delay_us` is passed as `0`.
+    fn tick_adaptive(&self, control_tx: &mpsc::UnboundedSender<ControlMsg>) {
+        let (rtt_us, loss_ppm) = {
+            let telemetry = self.telemetry.lock().unwrap_or_else(|p| p.into_inner());
+            let rtt_us = telemetry.rtt_ms.map_or(0u32, |ms| {
+                let us = ms * 1_000.0;
+                if us.is_finite() && us >= 0.0 {
+                    us.round() as u32
+                } else {
+                    0
+                }
+            });
+            let loss_ppm = ((telemetry.packet_loss_pct.clamp(0.0, 100.0) / 100.0)
+                * 1_000_000.0)
+                .round() as u32;
+            (rtt_us, loss_ppm)
+        };
+        let mut adaptive = self.adaptive.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(hint) = adaptive.on_feedback(Instant::now(), rtt_us, loss_ppm, 0) else {
+            return;
+        };
+        let _ = control_tx.send(ControlMsg::BitrateHint {
+            monitor_id: hint.monitor_id,
+            target_kbps: hint.target_kbps,
+            rtt_us: hint.rtt_us,
+            loss_ppm: hint.loss_ppm,
+        });
+    }
+
     /// Change the stream quality preset for the active viewer and renegotiate
     /// the active monitor immediately when connected.
     pub fn set_quality(&self, quality: StreamQuality) {
@@ -1881,6 +1947,7 @@ impl DesktopController {
         ));
         if connected && monitor_id != 0 {
             self.send_quality_selection(monitor_id, width, height, quality);
+            self.reset_adaptive();
         }
     }
 
@@ -1904,6 +1971,7 @@ impl DesktopController {
         self.registry.set_selected(wire_id);
         self.registry.main.clear();
         self.send_quality_selection(wire_id, native_w, native_h, quality);
+        self.reset_adaptive();
         self.refresh_pointer_capture();
     }
 
@@ -2557,6 +2625,7 @@ impl DesktopController {
             });
             telemetry.set_path(initial_path(&conn));
         }
+        self.reset_adaptive();
 
         // Decode worker thread owns the Media Foundation MFT / D3D11 device.
         let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(4);
@@ -2817,6 +2886,7 @@ impl DesktopController {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .refresh_rates(Instant::now());
+                        self.tick_adaptive(&control_tx);
                     }
                 }
             }
@@ -3173,6 +3243,7 @@ impl DesktopController {
                         (width, height, state.viewer.quality)
                     };
                     self.send_quality_selection(active_monitor_id, width, height, quality);
+                    self.reset_adaptive();
                     self.refresh_pointer_capture();
                 }
                 None

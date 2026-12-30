@@ -59,12 +59,28 @@ pub struct BitrateController {
 impl BitrateController {
     #[must_use]
     pub fn new(link: LinkProfile, max_fps: u16) -> Self {
+        Self::with_bounds(link, MIN_KBPS, link.max_kbps(), max_fps)
+    }
+
+    /// Full control over the operating envelope: the target stays within
+    /// `[min_kbps, max_kbps]` (with `max_kbps` never exceeding the link's own
+    /// ceiling) and FPS stays within `[15, max_fps]`. The viewer uses this to
+    /// cap AIMD at the active `StreamQuality` preset instead of the raw link
+    /// maximum.
+    #[must_use]
+    pub fn with_bounds(
+        link: LinkProfile,
+        min_kbps: u32,
+        max_kbps: u32,
+        max_fps: u16,
+    ) -> Self {
         let max_fps = max_fps.max(1);
-        let max_kbps = link.max_kbps();
-        let initial = link.initial_kbps().clamp(MIN_KBPS, max_kbps);
+        let max_kbps = max_kbps.clamp(MIN_KBPS, link.max_kbps());
+        let min_kbps = min_kbps.clamp(MIN_KBPS, max_kbps);
+        let initial = link.initial_kbps().clamp(min_kbps, max_kbps);
         Self {
             link,
-            min_kbps: MIN_KBPS,
+            min_kbps,
             max_kbps,
             min_fps: 15.min(max_fps),
             max_fps,
