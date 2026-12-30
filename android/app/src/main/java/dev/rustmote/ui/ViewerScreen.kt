@@ -153,6 +153,9 @@ class ViewerScreen(
     private var zoom = 1f
     private var shown = false
     private var connected = false
+    private var leaving = false
+    private val reconnectPolicy = ReconnectPolicy()
+    private var reconnectRunnable: Runnable? = null
     private val framesInWindow = AtomicInteger(0)
     private var windowStartNs = System.nanoTime()
 
@@ -478,6 +481,10 @@ class ViewerScreen(
 
     fun onShown() {
         shown = true
+        leaving = false
+        connected = false
+        removeReconnectCallback()
+        reconnectPolicy.start()
         root.removeCallbacks(statsTicker)
         root.postDelayed(statsTicker, 1000L)
         // VideoConfig and frames are both consumed on the bridge pump thread,
@@ -499,13 +506,18 @@ class ViewerScreen(
         videoFrame.scaleX = 1f
         videoFrame.scaleY = 1f
         root.post { updateVideoLayout() }
-        RustmoteBridge.connect(hostEndpointId)
+        if (!RustmoteBridge.connect(hostEndpointId)) {
+            scheduleReconnect()
+        }
     }
 
     fun onHidden() {
+        leaving = true
         transferPanel.pause()
         audioControls.pause()
         shown = false
+        removeReconnectCallback()
+        reconnectPolicy.cancel()
         root.removeCallbacks(statsTicker)
         if (RustmoteBridge.videoConsumer != null) RustmoteBridge.videoConsumer = null
         if (RustmoteBridge.videoConfigConsumer != null) RustmoteBridge.videoConfigConsumer = null
@@ -514,9 +526,52 @@ class ViewerScreen(
         RustmoteBridge.disconnect()
     }
 
+    private fun removeReconnectCallback() {
+        reconnectRunnable?.let { root.removeCallbacks(it) }
+        reconnectRunnable = null
+    }
+
+    /** Schedules the next automatic reconnect while the viewer stays open. */
+    private fun scheduleReconnect() {
+        if (!shown || leaving || connected) return
+        if (reconnectPolicy.hasPendingRetry) return
+        val delay = reconnectPolicy.scheduleNext()
+        if (delay == null) {
+            if (!reconnectPolicy.isStopped) {
+                statusText.text =
+                    "Disconnected — reconnect failed after ${reconnectPolicy.maxAttempts} attempts"
+            }
+            return
+        }
+        removeReconnectCallback()
+        val attempt = reconnectPolicy.attemptsMade
+        val delayLabel = if (delay % 1_000L == 0L) {
+            "${delay / 1_000L}s"
+        } else {
+            "%.1fs".format(delay / 1_000.0)
+        }
+        statusText.text = "Reconnecting in $delayLabel (attempt $attempt)…"
+        val runnable = Runnable {
+            reconnectRunnable = null
+            runReconnectAttempt()
+        }
+        reconnectRunnable = runnable
+        root.postDelayed(runnable, delay)
+    }
+
+    private fun runReconnectAttempt() {
+        if (!shown || leaving || connected) return
+        reconnectPolicy.onAttemptStarted()
+        val attempt = reconnectPolicy.attemptsMade
+        statusText.text = "Reconnecting (attempt $attempt)…"
+        if (!RustmoteBridge.connect(hostEndpointId)) {
+            scheduleReconnect()
+        }
+    }
+
     /** Called on the UI thread for events routed by MainActivity. */
     fun onEvent(event: BridgeEvent) {
-        if (!shown) return
+        if (!shown || leaving) return
         when (event) {
             is BridgeEvent.Topology -> {
                 monitors = event.monitors
@@ -549,6 +604,8 @@ class ViewerScreen(
             is BridgeEvent.Session -> {
                 if (event.kind == SessionKind.CONNECTED) {
                     connected = true
+                    removeReconnectCallback()
+                    reconnectPolicy.onConnected()
                     val name = event.detail.ifBlank { "PC" }
                     statusText.text = "Connected to $name"
                     windowStartNs = System.nanoTime()
@@ -556,20 +613,30 @@ class ViewerScreen(
                     if (monitors.isEmpty()) applyStreamQuality()
                 } else {
                     connected = false
-                    statusText.text = "Disconnected"
                     cursorOverlay.hideCursor()
+                    scheduleReconnect()
                 }
             }
             is BridgeEvent.State -> {
-                statusText.text = when (event.state) {
-                    BridgeState.CONNECTING -> "Connecting…"
-                    BridgeState.CONNECTED -> "Connected"
-                    BridgeState.DISCONNECTED -> "Disconnected"
-                    BridgeState.ERROR -> "Error: ${event.detail}"
-                    else -> event.detail
+                when (event.state) {
+                    BridgeState.CONNECTING -> {
+                        statusText.text = if (!connected && reconnectPolicy.attemptsMade > 0) {
+                            "Reconnecting (attempt ${reconnectPolicy.attemptsMade})…"
+                        } else {
+                            "Connecting…"
+                        }
+                    }
+                    BridgeState.CONNECTED -> statusText.text = "Connected"
+                    BridgeState.DISCONNECTED -> scheduleReconnect()
+                    BridgeState.ERROR -> statusText.text = "Error: ${event.detail}"
+                    else -> statusText.text = event.detail
                 }
             }
-            is BridgeEvent.Error -> statusText.text = "Error: ${event.detail}"
+            is BridgeEvent.Error -> {
+                if (!reconnectPolicy.hasPendingRetry) {
+                    statusText.text = "Error: ${event.detail}"
+                }
+            }
             else -> Unit
         }
         statusDot.background = Studio.rounded(
