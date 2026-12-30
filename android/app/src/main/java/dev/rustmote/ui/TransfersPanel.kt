@@ -3,8 +3,11 @@ package dev.rustmote.ui
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT as WRAP
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import dev.rustmote.android.R
 import dev.rustmote.bridge.RustmoteBridge
 import dev.rustmote.bridge.TransferRow
 
@@ -17,8 +20,15 @@ import dev.rustmote.bridge.TransferRow
  * viewport; the Host screen passes `false` so the strip sits inside a TILE card
  * instead of nesting a second OVERLAY surface in it.
  */
-class TransfersPanel(private val activity: MainActivity, overlay: Boolean = true) :
-    LinearLayout(activity) {
+class TransfersPanel(
+    private val activity: MainActivity,
+    overlay: Boolean = true,
+    private val showHeader: Boolean = true,
+    private val hideWhenEmpty: Boolean = false,
+) : LinearLayout(activity) {
+    /** Called when rows appear or disappear so the host window can re-fit the video. */
+    var onContentChanged: (() -> Unit)? = null
+
     private val send = Studio.compactButton(activity, "Send file") { activity.pickFileForTransfer() }
     private val summary = TextView(activity).apply {
         setTextColor(Studio.MUTE)
@@ -52,14 +62,17 @@ class TransfersPanel(private val activity: MainActivity, overlay: Boolean = true
         // taps so touching its labels/padding can never become a remote mouse
         // click. Inside the host card the same behaviour is harmless.
         isClickable = true
-        val header = LinearLayout(activity).apply {
-            orientation = HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        if (showHeader) {
+            val header = LinearLayout(activity).apply {
+                orientation = HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            header.addView(summary, LayoutParams(0, WRAP, 1f))
+            header.addView(send)
+            addView(header)
         }
-        header.addView(summary, LayoutParams(0, WRAP, 1f))
-        header.addView(send)
-        addView(header)
         addView(rows)
+        if (hideWhenEmpty) visibility = View.GONE
     }
 
     override fun onAttachedToWindow() {
@@ -95,6 +108,10 @@ class TransfersPanel(private val activity: MainActivity, overlay: Boolean = true
                 rows.removeAllViews()
                 shown = emptyList()
             }
+            if (hideWhenEmpty && visibility != View.GONE) {
+                visibility = View.GONE
+                onContentChanged?.invoke()
+            }
             return
         }
         val signature = visible.map { it.id to it.state }
@@ -110,10 +127,14 @@ class TransfersPanel(private val activity: MainActivity, overlay: Boolean = true
         }
         shown = visible
         rows.visibility = View.VISIBLE
+        visibility = View.VISIBLE
+        // Row height changes with the state (a confirmation grows actions),
+        // so tell the host window to re-fit the video around the panel.
+        onContentChanged?.invoke()
     }
 
     /** One transfer line: name + state on top, progress and actions below. */
-    private class TransferRowView(activity: MainActivity, var transfer: TransferRow) :
+    private class TransferRowView(private val activity: MainActivity, var transfer: TransferRow) :
         LinearLayout(activity) {
         private val label = TextView(activity).apply {
             textSize = 11.5f
@@ -126,16 +147,27 @@ class TransfersPanel(private val activity: MainActivity, overlay: Boolean = true
             typeface = Studio.mono(activity, Studio.WEIGHT_SEMIBOLD)
             fontFeatureSettings = "tnum"
         }
-        private val accept = Studio.compactButton(activity, "Accept") { decide(true) }
-        private val decline = Studio.compactButton(activity, "Decline") { decide(false) }
-        private val cancel = Studio.compactButton(activity, "Cancel") { cancel() }
-        private val badge = TextView(activity).apply {
-            textSize = 10.5f
-            typeface = Studio.mono(activity, Studio.WEIGHT_SEMIBOLD)
-            fontFeatureSettings = "tnum"
-            setTextColor(Studio.MUTE)
-            setPadding(Studio.dp(activity, 8), 0, 0, 0)
-        }
+        private val accept = actionIcon(R.drawable.ic_k_check, Studio.GOOD) { decide(true) }
+        private val decline = actionIcon(R.drawable.ic_k_close, Studio.MUTE) { decide(false) }
+        private val cancel = actionIcon(R.drawable.ic_k_close, Studio.BAD) { cancel() }
+
+        private fun dp(value: Int): Int =
+            (value * activity.resources.displayMetrics.density).toInt()
+
+        private fun actionIcon(icon: Int, tint: Int, onClick: () -> Unit): ImageButton =
+            ImageButton(activity).apply {
+                setImageResource(icon)
+                setColorFilter(tint)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                setPadding(dp(12), dp(12), dp(12), dp(12))
+                minimumWidth = 0
+                minimumHeight = 0
+                background = Studio.rippled(activity, Studio.CTL, 999f)
+                layoutParams = LayoutParams(dp(48), dp(48)).apply {
+                    marginStart = dp(2)
+                }
+                setOnClickListener { onClick() }
+            }
 
         init {
             orientation = HORIZONTAL
@@ -147,7 +179,6 @@ class TransfersPanel(private val activity: MainActivity, overlay: Boolean = true
                 addView(detail)
             }
             addView(text, LayoutParams(0, WRAP, 1f))
-            addView(badge)
             addView(accept)
             addView(decline)
             addView(cancel)
@@ -163,19 +194,17 @@ class TransfersPanel(private val activity: MainActivity, overlay: Boolean = true
             // A decision pending shows only Accept/Decline; Cancel belongs to a
             // running transfer, so the two actions are never confused.
             val confirming = next.needsDecision
-            accept.text = if (confirming) "Accept" else ""
             accept.contentDescription = "Accept file ${next.name}"
             decline.contentDescription = "Decline file ${next.name}"
             cancel.contentDescription = "Cancel transfer of ${next.name}"
             accept.visibility = if (confirming) VISIBLE else GONE
             decline.visibility = if (confirming) VISIBLE else GONE
             cancel.visibility = if (confirming || next.finished) GONE else VISIBLE
-            badge.text = when (next.state) {
-                TransferRow.FAILED -> "failed"
-                TransferRow.COMPLETE -> "saved"
-                else -> ""
+            if (next.state == TransferRow.FAILED) {
+                detail.setTextColor(Studio.BAD)
+            } else {
+                detail.setTextColor(Studio.MUTE)
             }
-            badge.setTextColor(if (next.state == TransferRow.FAILED) Studio.BAD else Studio.MUTE)
         }
 
         private fun decide(grant: Boolean) {

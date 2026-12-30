@@ -4,28 +4,58 @@ import android.Manifest
 import android.app.Activity
 import android.view.Gravity
 import android.view.View
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.Toast
+import dev.rustmote.android.R
 import dev.rustmote.bridge.RustmoteNative
 import dev.rustmote.host.ScreenCaptureService
 import dev.rustmote.media.AudioEngine
 import dev.rustmote.media.AudioState
+import kotlin.math.roundToInt
 
-/** Session-bound buttons for both the host panel and the two viewer surfaces. */
-class AudioControls(private val activity: Activity, private val host: Boolean) : LinearLayout(activity) {
+/**
+ * Session-bound controls for the host panel and the two viewer surfaces.
+ *
+ * [iconsOnly] is the phone-friendly variant: 48dp icon buttons instead of
+ * text labels, so the viewer's action bar keeps the status line readable on a
+ * narrow screen. The host panel keeps the wider text chips.
+ */
+class AudioControls(
+    private val activity: Activity,
+    private val host: Boolean,
+    private val iconsOnly: Boolean = false,
+) : LinearLayout(activity) {
     companion object { const val REQUEST_MIC = 603 }
 
     private var requested = 0L
     private val engine = if (!host) AudioEngine(activity.applicationContext) else null
-    private val speaker = Studio.compactButton(activity, "Speaker") { toggle(false) }
-    private val mic = Studio.compactButton(activity, "Mic off") { toggle(true) }
+    private val speakerText = Studio.compactButton(activity, "Speaker") { toggle(false) }
+    private val micText = Studio.compactButton(activity, "Mic off") { toggle(true) }
+    private val speakerIcon = iconButton(R.drawable.ic_k_volume) { toggle(false) }
+    private val micIcon = iconButton(R.drawable.ic_k_mic_off) { toggle(true) }
     private val refresh = object : Runnable {
         override fun run() {
             val state = AudioState(RustmoteNative.nativeAudioState())
             visibility = if (state.available && state.host == host) View.VISIBLE else View.GONE
-            speaker.text = if (state.speaker) "Sound on" else "Muted"
-            mic.text = if (state.microphone) "Mic live" else "Mic off"
-            mic.setTextColor(if (state.microphone) Studio.BAD else Studio.INK)
+            if (iconsOnly) {
+                speakerIcon.setImageResource(
+                    if (state.speaker) R.drawable.ic_k_volume else R.drawable.ic_k_volume_off,
+                )
+                speakerIcon.setColorFilter(if (state.speaker) Studio.INK else Studio.MUTE)
+                speakerIcon.contentDescription =
+                    if (state.speaker) "Speaker on, tap to mute" else "Speaker muted, tap to unmute"
+                micIcon.setImageResource(
+                    if (state.microphone) R.drawable.ic_k_mic else R.drawable.ic_k_mic_off,
+                )
+                micIcon.setColorFilter(if (state.microphone) Studio.BAD else Studio.MUTE)
+                micIcon.contentDescription =
+                    if (state.microphone) "Microphone live, tap to mute" else "Microphone off, tap to talk"
+            } else {
+                speakerText.text = if (state.speaker) "Sound on" else "Muted"
+                micText.text = if (state.microphone) "Mic live" else "Mic off"
+                micText.setTextColor(if (state.microphone) Studio.BAD else Studio.INK)
+            }
             postDelayed(this, 200)
         }
     }
@@ -33,9 +63,32 @@ class AudioControls(private val activity: Activity, private val host: Boolean) :
     init {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        addView(speaker)
-        addView(mic)
+        if (iconsOnly) {
+            speakerIcon.background = Studio.rippled(activity, Studio.CTL, 999f)
+            micIcon.background = Studio.rippled(activity, Studio.CTL, 999f)
+            addView(speakerIcon)
+            addView(micIcon)
+        } else {
+            addView(speakerText)
+            addView(micText)
+        }
     }
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).roundToInt()
+
+    private fun iconButton(icon: Int, onClick: () -> Unit): ImageButton =
+        ImageButton(activity).apply {
+            setImageResource(icon)
+            setColorFilter(Studio.INK)
+            scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            minimumWidth = 0
+            minimumHeight = 0
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                marginEnd = dp(4)
+            }
+            setOnClickListener { onClick() }
+        }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()

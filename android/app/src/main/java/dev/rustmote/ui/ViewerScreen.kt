@@ -15,11 +15,16 @@ import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
+import android.text.TextUtils
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import dev.rustmote.android.R
+import kotlin.math.roundToInt
 import dev.rustmote.android.AndroidImeBridge
 import dev.rustmote.android.AndroidRemoteEvent
 import dev.rustmote.bridge.BridgeEvent
@@ -111,13 +116,27 @@ class ViewerScreen(
     private enum class InputMode { DIRECT, TRACKPAD }
 
     val root: FrameLayout
+    private val videoFrame = FrameLayout(activity)
     private val viewport: ViewerViewportSurface
     private val cursorOverlay = CursorOverlayView(activity)
     private val statusText = TextView(activity)
     private val statusDot = View(activity)
-    val audioControls = AudioControls(activity, host = false)
-    val transferPanel = TransfersPanel(activity)
+
+    /** Icon-only on the phone: 48dp buttons keep the status line readable. */
+    val audioControls = AudioControls(activity, host = false, iconsOnly = true)
+    val transferPanel = TransfersPanel(
+        activity,
+        overlay = true,
+        showHeader = false,
+        hideWhenEmpty = true,
+    )
     private val monitorPill = Button(activity)
+    private var topDock: View? = null
+    private var bottomBar: View? = null
+
+    /** Video width / height from the last VideoConfig; 0 until the stream sends one. */
+    @Volatile
+    private var videoAspect = 0f
     private val modeButton = Button(activity)
     private val rawButton = Button(activity)
     private val ctrlButton = Button(activity)
@@ -158,6 +177,7 @@ class ViewerScreen(
         override fun run() {
             if (!shown) return
             maybeUpdateStats()
+            updateVideoLayout()
             root.postDelayed(this, 1000L)
         }
     }
@@ -173,8 +193,9 @@ class ViewerScreen(
 
         Studio.applyWindow(activity)
         root = FrameLayout(activity).apply { setBackgroundColor(Color.BLACK) }
-        root.addView(viewport, FrameLayout.LayoutParams(MATCH, MATCH))
-        root.addView(cursorOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
+        videoFrame.addView(viewport, FrameLayout.LayoutParams(MATCH, MATCH))
+        videoFrame.addView(cursorOverlay, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(videoFrame, FrameLayout.LayoutParams(MATCH, MATCH))
 
         // Floating HUD status pill.
         statusText.apply {
@@ -182,7 +203,8 @@ class ViewerScreen(
             textSize = 11f
             typeface = Studio.mono(activity, Studio.WEIGHT_SEMIBOLD)
             fontFeatureSettings = "tnum"
-            maxLines = 2
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             text = "Connecting to $hostEndpointId…"
             // Connection, clipboard and error transitions are announced once,
             // politely, so TalkBack never interrupts an active session.
@@ -194,52 +216,84 @@ class ViewerScreen(
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            minimumHeight = Studio.dp(activity, 36)
+            minimumWidth = 0
+            minimumHeight = Studio.dp(activity, 48)
             stateListAnimator = null
-            setPadding(Studio.dp(activity, 12), Studio.dp(activity, 4), Studio.dp(activity, 12), Studio.dp(activity, 4))
+            setPadding(Studio.dp(activity, 12), Studio.dp(activity, 8), Studio.dp(activity, 12), Studio.dp(activity, 8))
             setTextColor(Studio.INK)
             typeface = Studio.mono(activity, Studio.WEIGHT_SEMIBOLD)
             fontFeatureSettings = "tnum"
-            background = Studio.rounded(activity, Studio.CTL, 9f, Studio.EDGE, 1f)
+            background = Studio.rippled(activity, Studio.CTL, 999f)
+            contentDescription = "Switch monitor"
             setOnClickListener { cycleMonitor() }
         }
-        val homeButton = smallButton("Home") { activity.leaveViewer() }
-        val topBar = LinearLayout(activity).apply {
+        val homeButton = iconButton(R.drawable.ic_k_home, "Disconnect and go home") {
+            activity.leaveViewer()
+        }
+        val sendButton = iconButton(R.drawable.ic_k_send, "Send file") {
+            activity.pickFileForTransfer()
+        }
+        // Two compact rows (actions, then a one-line status): the phone keeps
+        // its action bar readable without letting the status text wrap away,
+        // and the video keeps the rest of the screen.
+        val actionRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
-            setPadding(Studio.dp(activity, 12), Studio.dp(activity, 8), Studio.dp(activity, 8), Studio.dp(activity, 8))
-            // Consume touches so a tap on the bar never reaches the viewport
-            // below and remote-clicks the PC.
-            isClickable = true
         }
+        actionRow.addView(homeButton)
+        actionRow.addView(
+            monitorPill,
+            LinearLayout.LayoutParams(WRAP, Studio.dp(activity, 48)).apply {
+                marginEnd = Studio.dp(activity, 4)
+            },
+        )
+        actionRow.addView(audioControls)
+        actionRow.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+        actionRow.addView(sendButton)
+
         statusDot.background = Studio.rounded(activity, Studio.MUTE, 4f)
         statusDot.layoutParams = LinearLayout.LayoutParams(Studio.dp(activity, 8), Studio.dp(activity, 8)).apply {
             marginEnd = Studio.dp(activity, 8)
         }
-        topBar.addView(statusDot)
-        topBar.addView(statusText, LinearLayout.LayoutParams(0, WRAP, 1f))
-        topBar.addView(audioControls)
-        topBar.addView(monitorPill)
-        topBar.addView(homeButton)
+        val statusRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(Studio.dp(activity, 8), 0, Studio.dp(activity, 8), Studio.dp(activity, 2))
+        }
+        statusRow.addView(statusDot)
+        statusRow.addView(statusText, LinearLayout.LayoutParams(0, WRAP, 1f))
+
+        val topBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
+            setPadding(Studio.dp(activity, 6), Studio.dp(activity, 6), Studio.dp(activity, 6), Studio.dp(activity, 6))
+            // Consume touches so a tap on the bar never reaches the video
+            // below and remote-clicks the PC.
+            isClickable = true
+        }
+        topBar.addView(actionRow, LinearLayout.LayoutParams(MATCH, WRAP))
+        topBar.addView(statusRow, LinearLayout.LayoutParams(MATCH, WRAP))
+
         // A real vertical stack: the bar and the transfer panel size
         // themselves, so no hardcoded offset can overlap them at any font scale.
-        val topDock = LinearLayout(activity).apply {
+        val dock = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
         }
-        topDock.addView(topBar)
-        topDock.addView(
+        dock.addView(topBar)
+        dock.addView(
             transferPanel,
             LinearLayout.LayoutParams(MATCH, WRAP).apply {
-                topMargin = Studio.dp(activity, 8)
+                topMargin = Studio.dp(activity, 6)
             },
         )
+        dock.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateVideoLayout() }
+        topDock = dock
         root.addView(
-            topDock,
+            dock,
             FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP).apply {
-                marginStart = Studio.dp(activity, 12)
-                marginEnd = Studio.dp(activity, 12)
-                topMargin = Studio.dp(activity, 10)
+                marginStart = Studio.dp(activity, 10)
+                marginEnd = Studio.dp(activity, 10)
+                topMargin = Studio.dp(activity, 8)
             },
         )
 
@@ -255,8 +309,8 @@ class ViewerScreen(
                 modeButton.text = if (inputMode == InputMode.DIRECT) "Touch" else "Trackpad"
                 if (inputMode == InputMode.DIRECT && zoom != 1f) {
                     zoom = 1f
-                    viewport.scaleX = 1f
-                    viewport.scaleY = 1f
+                    videoFrame.scaleX = 1f
+                    videoFrame.scaleY = 1f
                 }
             }
         }
@@ -289,22 +343,86 @@ class ViewerScreen(
         val scroll = HorizontalScrollView(activity).apply {
             background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
             isHorizontalScrollBarEnabled = false
+            // The bar floats over the video: consume taps on its padding too.
+            isClickable = true
             addView(row)
         }
+        bottomBar = scroll
         root.addView(
             scroll,
             FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply {
-                marginStart = Studio.dp(activity, 12)
-                marginEnd = Studio.dp(activity, 12)
-                bottomMargin = Studio.dp(activity, 14)
+                marginStart = Studio.dp(activity, 10)
+                marginEnd = Studio.dp(activity, 10)
+                bottomMargin = Studio.dp(activity, 10)
                 gravity = Gravity.BOTTOM
             },
         )
         Studio.applySystemBarPadding(root)
-        // Touch coordinates must be normalized against the padded viewport
-        // itself; listening on `root` would include the status/nav/IME padding
-        // and shift every Direct Touch click vertically.
+        // Touch coordinates must be normalized against the video view itself;
+        // listening on `root` would include the bars and the system padding.
         viewport.setOnTouchListener(::onTouch)
+        root.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateVideoLayout() }
+        transferPanel.onContentChanged = { root.post { updateVideoLayout() } }
+    }
+
+    private fun dp(value: Int): Int = (value * activity.resources.displayMetrics.density).roundToInt()
+
+    private fun iconButton(icon: Int, description: String, onClick: () -> Unit): ImageButton =
+        ImageButton(activity).apply {
+            setImageResource(icon)
+            setColorFilter(Studio.INK)
+            contentDescription = description
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(12), dp(12), dp(12), dp(12))
+            minimumWidth = 0
+            minimumHeight = 0
+            background = Studio.rippled(activity, Studio.CTL, 999f)
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+                marginEnd = dp(4)
+            }
+            setOnClickListener { onClick() }
+        }
+
+    /**
+     * Letterbox the zero-copy surface to the stream's aspect ratio inside the
+     * free area between the top dock and the bottom toolbar. A `MATCH_PARENT`
+     * SurfaceView would be filled edge to edge by MediaCodec and squash the
+     * remote desktop on a tall phone screen.
+     */
+    private fun updateVideoLayout() {
+        val width = root.width
+        val height = root.height
+        if (width <= 0 || height <= 0) return
+        val padTop = root.paddingTop
+        val padLeft = root.paddingLeft
+        val contentW = width - root.paddingLeft - root.paddingRight
+        val topEdge = ((topDock?.takeIf { it.height > 0 }?.bottom ?: padTop) - padTop) + dp(6)
+        val bottomEdge = ((bottomBar?.takeIf { it.height > 0 }?.top ?: (height - root.paddingBottom)) - padTop) - dp(4)
+        val areaH = (bottomEdge - topEdge).coerceAtLeast(1)
+        val aspect = if (videoAspect > 0f) videoAspect else contentW.toFloat() / areaH
+        val videoW: Int
+        val videoH: Int
+        if (contentW.toFloat() / areaH > aspect) {
+            videoH = areaH
+            videoW = (areaH * aspect).toInt()
+        } else {
+            videoW = contentW
+            videoH = (contentW / aspect).toInt()
+        }
+        val left = (contentW - videoW) / 2
+        val top = topEdge + (areaH - videoH) / 2
+        val lp = videoFrame.layoutParams as? FrameLayout.LayoutParams
+            ?: FrameLayout.LayoutParams(videoW, videoH)
+        if (lp.width != videoW || lp.height != videoH ||
+            lp.leftMargin != left || lp.topMargin != top
+        ) {
+            lp.width = videoW
+            lp.height = videoH
+            lp.gravity = Gravity.TOP or Gravity.START
+            lp.leftMargin = left
+            lp.topMargin = top
+            videoFrame.layoutParams = lp
+        }
     }
 
     private fun styleToolButton(button: Button) {
@@ -345,6 +463,11 @@ class ViewerScreen(
             )
         }
         statusText.text = "Connecting to $hostEndpointId…"
+        videoAspect = 0f
+        zoom = 1f
+        videoFrame.scaleX = 1f
+        videoFrame.scaleY = 1f
+        root.post { updateVideoLayout() }
         RustmoteBridge.connect(hostEndpointId)
     }
 
@@ -374,6 +497,10 @@ class ViewerScreen(
             }
             is BridgeEvent.VideoConfig -> {
                 // Decoder was already reconfigured synchronously on the pump thread.
+                if (event.width > 0 && event.height > 0) {
+                    videoAspect = event.width.toFloat() / event.height.toFloat()
+                    root.post { updateVideoLayout() }
+                }
                 statusText.text = if (event.width > 0) {
                     "gen ${event.streamGen} · ${event.width}x${event.height}"
                 } else {
@@ -608,8 +735,8 @@ class ViewerScreen(
                                 val ratio = (distance / twoStartDistance).coerceIn(0.85f, 1.18f)
                                 if (abs(ratio - 1f) > 0.03f) {
                                     zoom = (zoom * ratio).coerceIn(1f, 3f)
-                                    viewport.scaleX = zoom
-                                    viewport.scaleY = zoom
+                                    videoFrame.scaleX = zoom
+                                    videoFrame.scaleY = zoom
                                 }
                             }
                         }
