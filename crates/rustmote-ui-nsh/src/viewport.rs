@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use nsh_gpu::{GpuContext, GpuFrame, GpuRenderer, GpuWaker, wgpu};
@@ -549,6 +549,27 @@ struct ViewportInner {
     frame_serial: u64,
     cursor: CursorOverlayState,
     metrics: ViewportMetrics,
+    last_upload_at: Option<Instant>,
+    /// Consecutive frames arriving fast enough to need vsync-paced rendering.
+    fast_frames: u32,
+}
+
+/// A frame interval at or below this is treated as active video (≥25 Hz).
+/// Slower streams render once per decoded frame instead of waking every
+/// display refresh.
+const FAST_FRAME_INTERVAL: Duration = Duration::from_millis(40);
+const FAST_FRAME_THRESHOLD: u32 = 2;
+const FAST_FRAME_CAP: u32 = 4;
+
+fn note_upload_timing(now: Instant, last: &mut Option<Instant>, fast: &mut u32) {
+    if let Some(prev) = *last {
+        if now.saturating_duration_since(prev) <= FAST_FRAME_INTERVAL {
+            *fast = (*fast + 1).min(FAST_FRAME_CAP);
+        } else {
+            *fast = fast.saturating_sub(2);
+        }
+    }
+    *last = Some(now);
 }
 
 /// Shared frame/cursor slot between the viewer decode thread and one or more
@@ -574,6 +595,8 @@ impl ViewportShared {
                 frame_serial: 0,
                 cursor: CursorOverlayState::default(),
                 metrics: ViewportMetrics::default(),
+                last_upload_at: None,
+                fast_frames: 0,
             }),
             waker: Mutex::new(None),
             gpu_done: Arc::new(AtomicU64::new(0)),
@@ -627,8 +650,25 @@ impl ViewportShared {
             inner.metrics.frames_submitted += 1;
             inner.metrics.last_source_size = (upload.width(), upload.height());
             inner.frame = Some(upload);
+            let ViewportInner {
+                last_upload_at,
+                fast_frames,
+                ..
+            } = &mut *inner;
+            note_upload_timing(Instant::now(), last_upload_at, fast_frames);
         }
         self.wake();
+    }
+
+    /// Whether frames are arriving fast enough that the renderer should keep
+    /// the display clock ticking instead of waiting for each per-frame wake.
+    #[must_use]
+    pub fn is_animating(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .fast_frames
+            >= FAST_FRAME_THRESHOLD
     }
 
     pub fn set_cursor_shape(&self, shape: CursorShape) -> CursorRgba {
@@ -663,6 +703,8 @@ impl ViewportShared {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.frame = None;
         inner.cursor = CursorOverlayState::default();
+        inner.last_upload_at = None;
+        inner.fast_frames = 0;
         drop(inner);
         self.wake();
     }
@@ -1334,6 +1376,10 @@ impl ViewportRenderer {
 }
 
 impl GpuRenderer for ViewportRenderer {
+    fn animating(&self) -> bool {
+        self.shared.is_animating()
+    }
+
     fn prepare(&mut self, cx: &GpuContext<'_>) {
         if let Ok(mut waker) = self.shared.waker.lock() {
             *waker = Some(cx.waker());
@@ -1572,6 +1618,35 @@ mod tests {
         ];
         px.resize((w * h * 4) as usize, 0);
         CursorShape::new(2, w, h, w * 4, 1, 1, px).unwrap()
+    }
+
+    #[test]
+    fn fast_frame_cadence_enables_vsync_animation_and_idle_disables_it() {
+        let start = Instant::now();
+        let mut last = None;
+        let mut fast = 0u32;
+        note_upload_timing(start, &mut last, &mut fast);
+        assert_eq!(fast, 0);
+
+        // Three 60 Hz frames are enough to keep the display clock ticking.
+        for i in 1..=3u32 {
+            note_upload_timing(
+                start + Duration::from_millis(u64::from(i) * 16),
+                &mut last,
+                &mut fast,
+            );
+        }
+        assert!(fast >= FAST_FRAME_THRESHOLD);
+
+        // A static screen only sends repeat frames at ~10 Hz: stop animating.
+        for i in 4..=6u32 {
+            note_upload_timing(
+                start + Duration::from_millis(u64::from(i) * 100),
+                &mut last,
+                &mut fast,
+            );
+        }
+        assert!(fast < FAST_FRAME_THRESHOLD);
     }
 
     #[test]

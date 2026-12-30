@@ -108,6 +108,13 @@ struct RateSample {
     bytes: u64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LossSample {
+    at: Instant,
+    decoded: u32,
+    lost: u32,
+}
+
 /// Live viewer telemetry accumulated from control/datagram/decode paths.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Telemetry {
@@ -128,6 +135,7 @@ pub struct Telemetry {
     pub frames_lost: u64,
     rtt_samples: VecDeque<f32>,
     samples: VecDeque<RateSample>,
+    loss_samples: VecDeque<LossSample>,
 }
 
 impl Default for Telemetry {
@@ -157,6 +165,7 @@ impl Telemetry {
             frames_lost: 0,
             rtt_samples: VecDeque::with_capacity(RTT_SAMPLES),
             samples: VecDeque::with_capacity(256),
+            loss_samples: VecDeque::with_capacity(128),
         }
     }
 
@@ -204,7 +213,18 @@ impl Telemetry {
 
     /// Record a decoded frame and its decode time.
     pub fn on_frame_decoded(&mut self, decode_ms: Option<f32>, resolution: (u32, u32)) {
+        self.on_frame_decoded_at(Instant::now(), decode_ms, resolution);
+    }
+
+    /// Clock-injected [`Self::on_frame_decoded`] for deterministic tests.
+    pub fn on_frame_decoded_at(
+        &mut self,
+        now: Instant,
+        decode_ms: Option<f32>,
+        resolution: (u32, u32),
+    ) {
         self.frames_decoded += 1;
+        self.record_loss_sample(now, 1, 0);
         if let Some(ms) = decode_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
             self.decode_ms = Some(ms);
         }
@@ -231,9 +251,47 @@ impl Telemetry {
 
     /// Record frames lost to unrecoverable loss / stale epoch drops.
     pub fn on_frames_lost(&mut self, lost: u64) {
+        self.on_frames_lost_at(Instant::now(), lost);
+    }
+
+    /// Clock-injected [`Self::on_frames_lost`] for deterministic tests.
+    pub fn on_frames_lost_at(&mut self, now: Instant, lost: u64) {
+        if lost == 0 {
+            return;
+        }
         self.frames_lost = self.frames_lost.saturating_add(lost);
-        let total = self.frames_decoded.saturating_add(self.frames_lost).max(1);
-        self.packet_loss_pct = (self.frames_lost as f32 / total as f32) * 100.0;
+        let lost = u32::try_from(lost).unwrap_or(u32::MAX);
+        self.record_loss_sample(now, 0, lost);
+    }
+
+    fn record_loss_sample(&mut self, now: Instant, decoded: u32, lost: u32) {
+        self.loss_samples.push_back(LossSample {
+            at: now,
+            decoded,
+            lost,
+        });
+        if self.loss_samples.len() > 600 {
+            self.loss_samples.pop_front();
+        }
+        self.update_packet_loss(now);
+    }
+
+    fn update_packet_loss(&mut self, now: Instant) {
+        while self
+            .loss_samples
+            .front()
+            .is_some_and(|sample| now.saturating_duration_since(sample.at) > RATE_WINDOW)
+        {
+            self.loss_samples.pop_front();
+        }
+        let decoded: u64 = self.loss_samples.iter().map(|s| u64::from(s.decoded)).sum();
+        let lost: u64 = self.loss_samples.iter().map(|s| u64::from(s.lost)).sum();
+        let total = decoded.saturating_add(lost);
+        self.packet_loss_pct = if total == 0 {
+            0.0
+        } else {
+            (lost as f32 / total as f32) * 100.0
+        };
     }
 
     /// Recompute FPS and bitrate over the trailing [`RATE_WINDOW`].
@@ -242,6 +300,7 @@ impl Telemetry {
     }
 
     fn prune_and_rate(&mut self, now: Instant) {
+        self.update_packet_loss(now);
         while self
             .samples
             .front()
@@ -332,6 +391,28 @@ mod tests {
         telemetry.apply_viewport(43, 0);
         assert_eq!(telemetry.frames_rendered, 43);
         assert_eq!(telemetry.render_ms, Some(1.5));
+    }
+
+    #[test]
+    fn packet_loss_is_windowed_and_recovers_when_loss_stops() {
+        let mut telemetry = Telemetry::new();
+        let start = Instant::now();
+        // Initial burst: 1 decoded, 4 lost in the first second.
+        telemetry.on_frame_decoded_at(start, Some(1.0), (1440, 3040));
+        telemetry.on_frames_lost_at(start, 4);
+        assert!((telemetry.packet_loss_pct - 80.0).abs() < 0.01);
+        // Steady decoding grows the denominator; the ratio is not frozen.
+        for i in 1..=5u32 {
+            telemetry.on_frame_decoded_at(
+                start + Duration::from_millis(u64::from(i) * 20),
+                Some(1.0),
+                (1440, 3040),
+            );
+        }
+        assert!(telemetry.packet_loss_pct < 41.0, "loss={}", telemetry.packet_loss_pct);
+        // After one loss-free window the loss rate returns to zero.
+        telemetry.refresh_rates(start + Duration::from_millis(1500));
+        assert_eq!(telemetry.packet_loss_pct, 0.0);
     }
 
     #[test]

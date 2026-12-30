@@ -2960,7 +2960,9 @@ impl DesktopController {
         self.reset_adaptive();
 
         // Decode worker thread owns the Media Foundation MFT / D3D11 device.
-        let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(4);
+        // Room for an initial IDR burst so startup never drops reference
+        // frames while the decoder negotiates its first output format.
+        let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(32);
         let flush_pending = Arc::new(AtomicBool::new(false));
         let decode_flush = flush_pending.clone();
         let decode_route = route.clone();
@@ -3396,7 +3398,7 @@ impl DesktopController {
             conn.close(VarInt::from_u32(0), b"bitrate hint failed");
             return;
         }
-        let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(4);
+        let (decode_tx, decode_rx) = std::sync::mpsc::sync_channel::<DecodeJob>(32);
         let flush_pending = Arc::new(AtomicBool::new(false));
         let decode_flush = flush_pending.clone();
         let decode_route = route.clone();
