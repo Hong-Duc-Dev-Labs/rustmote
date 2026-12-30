@@ -3,6 +3,7 @@ package dev.rustmote.ui
 import android.Manifest
 import android.app.Activity
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.widget.ImageButton
 import android.widget.LinearLayout
@@ -87,7 +88,10 @@ class AudioControls(
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
                 marginEnd = dp(4)
             }
-            setOnClickListener { onClick() }
+            setOnClickListener {
+                performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onClick()
+            }
         }
 
     override fun onAttachedToWindow() {

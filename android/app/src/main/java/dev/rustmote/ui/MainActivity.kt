@@ -2,11 +2,14 @@ package dev.rustmote.ui
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.text.InputType
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -40,6 +43,8 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
     private var homeConnectModeButton: Button? = null
     private var homeHostCard: ViewGroup? = null
     private var homeConnectCard: ViewGroup? = null
+    private var homePairedCard: ViewGroup? = null
+    private var homePairedId: TextView? = null
     private var hostScreen: HostScreen? = null
     private var viewerScreen: ViewerScreen? = null
     private var viewerShown = false
@@ -327,6 +332,35 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
             },
         )
 
+        // Paired-host quick connect: the single most common action sits at the
+        // top as a one-tap Connect, instead of being buried among pairing inputs.
+        val pairedCard = Studio.card(this@MainActivity).apply { visibility = View.GONE }
+        pairedCard.addView(
+            LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                addView(Studio.statusDot(this@MainActivity, Studio.GOOD, 8))
+                addView(
+                    Studio.monoLabel(this@MainActivity, "Paired host", Studio.INK, 12f, bold = true).apply {
+                        setPadding(Studio.dp(this@MainActivity, 8), 0, 0, 0)
+                    },
+                )
+            },
+        )
+        homePairedId = Studio.monoLabel(this@MainActivity, "", Studio.INK, 14f, bold = true).apply {
+            setPadding(0, Studio.dp(this@MainActivity, 10), 0, Studio.dp(this@MainActivity, 2))
+        }
+        pairedCard.addView(homePairedId)
+        val pairedConnect = Studio.primaryButton(this@MainActivity, "Connect") {}
+        pairedConnect.setOnClickListener {
+            haptic(pairedConnect)
+            val id = RustmoteBridge.pairedHostId(this@MainActivity)
+            if (id.isEmpty()) toast("Pair a host first") else showViewer(id)
+        }
+        pairedCard.addView(pairedConnect, Studio.wideParams(this@MainActivity, 10, 2))
+        content.addView(pairedCard, Studio.wideParams(this@MainActivity, 0, 10))
+        homePairedCard = pairedCard
+
         // Hero status card.
         val hero = Studio.card(this@MainActivity)
         hero.addView(
@@ -345,13 +379,21 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
             },
         )
         hero.addView(
-            Studio.monoLabel(
-                this@MainActivity,
-                "Device endpoint",
-                Studio.MUTE,
-                11f,
-            ).apply {
-                setPadding(0, Studio.dp(this@MainActivity, 14), 0, Studio.dp(this@MainActivity, 4))
+            LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                addView(
+                    Studio.monoLabel(this@MainActivity, "Device endpoint", Studio.MUTE, 11f).apply {
+                        setPadding(0, Studio.dp(this@MainActivity, 14), 0, Studio.dp(this@MainActivity, 4))
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                val copyButton = Studio.compactButton(this@MainActivity, "Copy", false) {}
+                copyButton.setOnClickListener {
+                    haptic(copyButton)
+                    copyEndpoint()
+                }
+                addView(copyButton)
             },
         )
         homeEndpoint = TextView(this@MainActivity).apply {
@@ -474,17 +516,6 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 Studio.wideParams(this@MainActivity, 3, 3),
             )
             addView(
-                Studio.secondaryButton(this@MainActivity, "Connect to paired host") {
-                    val id = homeHostId?.text?.toString()?.trim().orEmpty()
-                    if (id.isEmpty()) {
-                        toast("Enter or pair a host endpoint ID first")
-                    } else {
-                        showViewer(id)
-                    }
-                },
-                Studio.wideParams(this@MainActivity, 8, 3),
-            )
-            addView(
                 Studio.monoLabel(this@MainActivity, "Or paste QR payload", Studio.MUTE, 11f).apply {
                     setPadding(0, Studio.dp(this@MainActivity, 14), 0, 0)
                 },
@@ -547,6 +578,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                         if (revoked) {
                             RustmoteBridge.clearPairedHost(this@MainActivity)
                             homeHostId?.setText("")
+                            updatePairedCard()
                             toast("Forgot paired host and revoked its access")
                         } else {
                             toast("Forget failed: ${RustmoteBridge.lastError}")
@@ -599,6 +631,31 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         if (homeHostId != null && homeHostId?.text.isNullOrEmpty()) {
             homeHostId?.setText(RustmoteBridge.pairedHostId(this))
         }
+        updatePairedCard()
+    }
+
+    private fun updatePairedCard() {
+        val paired = RustmoteBridge.pairedHostId(this)
+        val card = homePairedCard ?: return
+        card.visibility = if (paired.isNotEmpty()) View.VISIBLE else View.GONE
+        homePairedId?.text = paired
+    }
+
+    private fun haptic(view: View) {
+        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    private fun copyEndpoint() {
+        val value = RustmoteBridge.endpointId()
+        if (value.isEmpty()) {
+            toast("Endpoint not ready")
+            return
+        }
+        runCatching {
+            getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("Rustmote endpoint", value))
+        }
+        toast("Endpoint copied")
     }
 
     private fun setHomeStatus(message: String) {
@@ -671,6 +728,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                     } else {
                         toast("Pairing approved")
                     }
+                    updatePairedCard()
                 } else if (awaitingPairResult) {
                     awaitingPairResult = false
                     toast("Pairing failed: ${event.detail}")

@@ -7,6 +7,7 @@ import android.graphics.Color
 import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -18,7 +19,6 @@ import android.view.inputmethod.InputMethodManager
 import android.text.TextUtils
 import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -143,6 +143,7 @@ class ViewerScreen(
     private val altButton = Button(activity)
     private val winButton = Button(activity)
     private val qualityButton = Button(activity)
+    private val moreButton = Button(activity)
     private val imeBridge = AndroidImeBridge()
 
     private var monitors: List<MonitorInfo> = emptyList()
@@ -230,7 +231,7 @@ class ViewerScreen(
             fontFeatureSettings = "tnum"
             background = Studio.rippled(activity, Studio.CTL, 999f)
             contentDescription = "Switch monitor"
-            setOnClickListener { cycleMonitor() }
+            setOnClickListener { hapticTap(monitorPill); cycleMonitor() }
         }
         val homeButton = iconButton(R.drawable.ic_k_home, "Disconnect and go home") {
             activity.leaveViewer()
@@ -308,60 +309,96 @@ class ViewerScreen(
         styleToolButton(winButton)
         styleToolButton(rawButton)
         styleToolButton(qualityButton)
+        styleToolButton(moreButton)
+        updateModeButton()
         updateQualityButton()
+        refreshModifierLabels()
+
+        // Sticky toggles: each tap latches the state and gives a tick of haptic
+        // confirmation so the change is felt, not just seen.
         qualityButton.setOnClickListener {
+            hapticTap(qualityButton)
             quality = quality.next()
             updateQualityButton()
             if (connected) applyStreamQuality()
         }
-        modeButton.apply {
-            text = "Touch"
-            setOnClickListener {
-                inputMode = if (inputMode == InputMode.DIRECT) InputMode.TRACKPAD else InputMode.DIRECT
-                modeButton.text = if (inputMode == InputMode.DIRECT) "Touch" else "Trackpad"
-                if (inputMode == InputMode.DIRECT && zoom != 1f) {
-                    zoom = 1f
-                    videoFrame.scaleX = 1f
-                    videoFrame.scaleY = 1f
-                }
+        modeButton.setOnClickListener {
+            hapticTap(modeButton)
+            inputMode = if (inputMode == InputMode.DIRECT) InputMode.TRACKPAD else InputMode.DIRECT
+            updateModeButton()
+            if (inputMode == InputMode.DIRECT && zoom != 1f) {
+                zoom = 1f
+                videoFrame.scaleX = 1f
+                videoFrame.scaleY = 1f
             }
         }
-        ctrlButton.apply {
-            text = "Ctrl"
-            setOnClickListener { imeBridge.ctrlSticky = !imeBridge.ctrlSticky; refreshModifierLabels() }
+        ctrlButton.setOnClickListener {
+            hapticTap(ctrlButton)
+            imeBridge.ctrlSticky = !imeBridge.ctrlSticky
+            refreshModifierLabels()
         }
-        altButton.apply {
-            text = "Alt"
-            setOnClickListener { imeBridge.altSticky = !imeBridge.altSticky; refreshModifierLabels() }
+        altButton.setOnClickListener {
+            hapticTap(altButton)
+            imeBridge.altSticky = !imeBridge.altSticky
+            refreshModifierLabels()
         }
-        winButton.apply {
-            text = "Win"
-            setOnClickListener { imeBridge.metaSticky = !imeBridge.metaSticky; refreshModifierLabels() }
+        winButton.setOnClickListener {
+            hapticTap(winButton)
+            imeBridge.metaSticky = !imeBridge.metaSticky
+            refreshModifierLabels()
         }
-        rawButton.apply {
-            text = "Raw"
-            setOnClickListener { rawScancode = !rawScancode; refreshModifierLabels() }
+        rawButton.setOnClickListener {
+            hapticTap(rawButton)
+            rawScancode = !rawScancode
+            refreshModifierLabels()
         }
-        val escButton = smallButton("Esc") { sendRawKey(HidUsage.ESCAPE, false, false, false, false) }
-        val tabButton = smallButton("Tab") { sendRawKey(HidUsage.TAB, false, false, false, false) }
-        val kbdButton = smallButton("Kbd") { showKeyboard() }
-        val row = LinearLayout(activity).apply {
+
+        // Secondary row: Esc, Tab and Raw are the least-used controls, hidden
+        // behind "More" so the video keeps maximum height the rest of the time.
+        val secondaryRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(Studio.dp(activity, 8), Studio.dp(activity, 6), Studio.dp(activity, 8), Studio.dp(activity, 6))
+            visibility = View.GONE
+            setPadding(Studio.dp(activity, 4), 0, Studio.dp(activity, 4), Studio.dp(activity, 4))
         }
-        listOf<View>(modeButton, ctrlButton, altButton, winButton, rawButton, qualityButton, escButton, tabButton, kbdButton)
-            .forEach { row.addView(it) }
-        val scroll = HorizontalScrollView(activity).apply {
+        val escButton = dockButton("Esc") { sendRawKey(HidUsage.ESCAPE, false, false, false, false) }
+        val tabButton = dockButton("Tab") { sendRawKey(HidUsage.TAB, false, false, false, false) }
+        val kbdButton = dockButton("Kbd") { showKeyboard() }
+        listOf(escButton, tabButton, rawButton).forEach { secondaryRow.addView(it) }
+        moreButton.text = "More"
+        moreButton.setOnClickListener {
+            hapticTap(moreButton)
+            val reveal = secondaryRow.visibility != View.VISIBLE
+            secondaryRow.visibility = if (reveal) View.VISIBLE else View.GONE
+            updateMoreButton(reveal)
+        }
+        updateMoreButton(false)
+
+        // Primary row: the controls used most on a phone, all reachable without
+        // horizontal scrolling. Equal weights split the row so every button is
+        // a full-height 48dp target.
+        val primaryRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(Studio.dp(activity, 4), Studio.dp(activity, 4), Studio.dp(activity, 4), Studio.dp(activity, 4))
+        }
+        listOf(modeButton, ctrlButton, altButton, winButton, qualityButton, kbdButton, moreButton)
+            .forEach { primaryRow.addView(it) }
+
+        // A real vertical dock: its measured height drives updateVideoLayout(),
+        // so the letterboxed video fits above the dock in both collapsed and
+        // expanded states, in portrait and landscape.
+        val bottomDock = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
             background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
-            isHorizontalScrollBarEnabled = false
             // The bar floats over the video: consume taps on its padding too.
             isClickable = true
-            addView(row)
         }
-        bottomBar = scroll
+        bottomDock.addView(primaryRow)
+        bottomDock.addView(secondaryRow)
+        bottomBar = bottomDock
         root.addView(
-            scroll,
+            bottomDock,
             FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply {
                 marginStart = Studio.dp(activity, 10)
                 marginEnd = Studio.dp(activity, 10)
@@ -369,6 +406,7 @@ class ViewerScreen(
                 gravity = Gravity.BOTTOM
             },
         )
+        bottomDock.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> updateVideoLayout() }
         Studio.applySystemBarPadding(root)
         // Touch coordinates must be normalized against the video view itself;
         // listening on `root` would include the bars and the system padding.
@@ -392,7 +430,7 @@ class ViewerScreen(
             layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
                 marginEnd = dp(4)
             }
-            setOnClickListener { onClick() }
+            setOnClickListener { hapticTap(this); onClick() }
         }
 
     /**
@@ -457,27 +495,71 @@ class ViewerScreen(
         qualityButton.text = quality.shortLabel
         qualityButton.contentDescription = "Stream quality: ${quality.label}. Tap to change."
         qualityButton.stateDescription = quality.label
+        val reduced = quality != StreamQuality.FULL
+        qualityButton.setTextColor(if (reduced) Studio.WARN else Studio.INK)
+        qualityButton.background = Studio.rippled(
+            activity,
+            if (reduced) Studio.WARN_SOFT else Studio.CTL,
+            9f,
+        )
+    }
+
+    /**
+     * The input-mode chip always announces which mode is live; the non-default
+     * trackpad mode also inverts to a selected pill so the difference from
+     * touch is unmistakable even when the label is clipped on a narrow row.
+     */
+    private fun updateModeButton() {
+        val trackpad = inputMode == InputMode.TRACKPAD
+        modeButton.text = if (trackpad) "Trackpad" else "Touch"
+        modeButton.isSelected = trackpad
+        modeButton.stateDescription = if (trackpad) "Trackpad" else "Touch"
+        modeButton.contentDescription =
+            "Input mode: ${if (trackpad) "Trackpad" else "Touch"}, tap to switch to ${if (trackpad) "Touch" else "Trackpad"}"
+        modeButton.setTextColor(if (trackpad) Studio.ON_SEL else Studio.INK)
+        modeButton.background = Studio.rippled(
+            activity,
+            if (trackpad) Studio.SEL else Studio.CTL,
+            9f,
+        )
+    }
+
+    private fun updateMoreButton(expanded: Boolean) {
+        moreButton.text = if (expanded) "Less" else "More"
+        moreButton.isSelected = expanded
+        moreButton.stateDescription = if (expanded) "expanded" else "collapsed"
+        moreButton.contentDescription = "More controls, ${if (expanded) "expanded" else "collapsed"}"
     }
 
     private fun styleToolButton(button: Button) {
-        button.textSize = 12f
+        button.textSize = 11f
         button.isAllCaps = false
+        button.maxLines = 1
+        button.ellipsize = TextUtils.TruncateAt.END
         button.minWidth = 0
         button.minimumWidth = 0
-        button.minimumHeight = Studio.dp(activity, 36)
+        button.minimumHeight = Studio.dp(activity, 48)
         button.stateListAnimator = null
-        button.setPadding(Studio.dp(activity, 12), Studio.dp(activity, 4), Studio.dp(activity, 12), Studio.dp(activity, 4))
+        button.setPadding(Studio.dp(activity, 3), 0, Studio.dp(activity, 3), 0)
         button.setTextColor(Studio.INK)
         button.typeface = Studio.sans(activity, Studio.WEIGHT_SEMIBOLD)
         button.background = Studio.rippled(activity, Studio.CTL, 9f)
+        // Every dock control is a 48dp-tall target that splits the row evenly.
+        button.layoutParams = LinearLayout.LayoutParams(0, Studio.dp(activity, 48), 1f)
     }
 
-    private fun smallButton(label: String, onClick: () -> Unit): Button =
+    /** Dock key/action button: 48dp target, haptic tap, evenly weighted. */
+    private fun dockButton(label: String, onClick: () -> Unit): Button =
         Button(activity).apply {
             text = label
             styleToolButton(this)
-            setOnClickListener { onClick() }
+            setOnClickListener { hapticTap(this); onClick() }
         }
+
+    /** Tick of platform haptic feedback on control taps (no-op if disabled). */
+    private fun hapticTap(view: View) {
+        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
 
     fun onShown() {
         shown = true
@@ -663,11 +745,14 @@ class ViewerScreen(
 
     private fun updateMonitorPill() {
         val index = monitors.indexOfFirst { it.monitorId == activeMonitorId }
-        monitorPill.text = if (monitors.isEmpty() || index < 0) {
+        val label = if (monitors.isEmpty() || index < 0) {
             "MON $activeMonitorId"
         } else {
             "MON ${index + 1}/${monitors.size}"
         }
+        monitorPill.text = label
+        monitorPill.stateDescription = label
+        monitorPill.contentDescription = "Switch monitor, current $label"
     }
 
     private fun cycleMonitor() {
