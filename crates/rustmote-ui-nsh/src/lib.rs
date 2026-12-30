@@ -56,7 +56,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use app::{
-    APP_TITLE, AppSnapshot, DesktopController, MonitorUi, PairingUi, PeerUi,
+    APP_TITLE, AppSnapshot, DesktopController, HostSessionUi, MonitorUi, PairingUi, PeerUi,
     take_monitor_window_context,
 };
 #[cfg(windows)]
@@ -1255,6 +1255,13 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                         ),
                 ),
         )
+        .child(when(
+            move || !snapshot.get().host_session_list.is_empty(),
+            {
+                let sessions = controller.clone();
+                move || host_sessions_list(sessions.clone(), snapshot)
+            },
+        ))
         // Extended Display (SudoVDA) status card
         .child(
             view()
@@ -2509,6 +2516,119 @@ fn transfer_progress(info: &TransferInfo) -> f32 {
     (info.bytes as f32 / info.total as f32).clamp(0.0, 1.0)
 }
 
+/// Live host viewer list: one row per accepted host connection (main viewer
+/// or secondary monitor window) with session-local input pause and kick.
+#[cfg(windows)]
+fn host_sessions_list(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot>) -> View {
+    view()
+        .flex_col()
+        .gap_1()
+        .child(
+            text("Active viewers")
+                .text_size(px(ui::T_MICRO))
+                .font_weight(FontWeight::SEMIBOLD)
+                .font_family(ui::MONO)
+                .letter_spacing(px(0.3))
+                .text_color(rgb(ui::MUTE)),
+        )
+        .child(each(
+            move || snapshot.get().host_session_list,
+            |session| session.id,
+            move |session, _| host_session_row(controller.clone(), session),
+        ))
+}
+
+#[cfg(windows)]
+fn host_session_row(controller: Arc<DesktopController>, session: ReadSignal<HostSessionUi>) -> View {
+    let pause = controller.clone();
+    let resume = controller.clone();
+    let kick = controller;
+    view()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded(px(ui::R_CTL))
+        .bg(rgb(ui::CTL))
+        .border_1()
+        .border_color(rgba(ui::EDGE_RGBA))
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    view().flex_1().overflow_hidden().child(
+                        text(move || session.get().peer_name.clone())
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(ui::INK)),
+                    ),
+                )
+                .child(
+                    text(move || {
+                        session
+                            .get()
+                            .monitor_id
+                            .map_or_else(|| "MON —".to_string(), |id| format!("MON {id}"))
+                    })
+                    .flex_shrink_0()
+                    .text_size(px(ui::T_MICRO))
+                    .font_family(ui::MONO)
+                    .text_color(rgb(ui::MUTE)),
+                ),
+        )
+        .child(
+            text(move || {
+                let s = session.get();
+                let mut detail = format!(
+                    "{} · {}s",
+                    short_endpoint(&s.peer_id),
+                    s.connected_secs
+                );
+                if !s.has_control {
+                    detail.push_str(" · view only");
+                }
+                if s.input_blocked {
+                    detail.push_str(" · input paused");
+                }
+                detail
+            })
+            .text_size(px(ui::T_MICRO))
+            .font_family(ui::MONO)
+            .tabular_nums()
+            .text_color(rgb(ui::MUTE)),
+        )
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .flex_wrap()
+                .child(when(
+                    move || session.get().has_control && !session.get().input_blocked,
+                    move || {
+                        let pause = pause.clone();
+                        action_button("Pause input", false, move || {
+                            pause.set_host_session_input_blocked(session.get_untracked().id, true);
+                        })
+                    },
+                ))
+                .child(when(
+                    move || session.get().has_control && session.get().input_blocked,
+                    move || {
+                        let resume = resume.clone();
+                        action_button("Resume input", false, move || {
+                            resume.set_host_session_input_blocked(session.get_untracked().id, false);
+                        })
+                    },
+                ))
+                .child(ghost_button("Disconnect", ui::BAD, ui::BAD_SOFT, move || {
+                    kick.disconnect_host_session(session.get_untracked().id);
+                })),
+        )
+}
+
 /// One compact transfer row: name, direction, progress and the actions the
 /// current state allows.
 #[cfg(windows)]
@@ -3358,6 +3478,7 @@ mod tests {
             device_name: String::new(),
             hosting: false,
             host_sessions: 0,
+            host_session_list: Vec::new(),
             host_status: String::new(),
             pairing: None,
             pending_approvals: Vec::new(),

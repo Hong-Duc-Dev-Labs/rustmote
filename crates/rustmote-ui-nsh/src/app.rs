@@ -79,6 +79,18 @@ pub struct PeerUi {
     pub last_seen_us: u64,
 }
 
+/// One live inbound host connection (viewer main or secondary monitor window).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostSessionUi {
+    pub id: u64,
+    pub peer_id: String,
+    pub peer_name: String,
+    pub monitor_id: Option<u8>,
+    pub has_control: bool,
+    pub input_blocked: bool,
+    pub connected_secs: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioUi {
     pub id: u64,
@@ -211,6 +223,7 @@ pub struct AppSnapshot {
     pub device_name: String,
     pub hosting: bool,
     pub host_sessions: u32,
+    pub host_session_list: Vec<HostSessionUi>,
     pub host_status: String,
     pub pairing: Option<PairingUi>,
     pub pending_approvals: Vec<PendingApprovalUi>,
@@ -259,6 +272,20 @@ impl UiState {
     }
 }
 
+struct ActiveHostSession {
+    peer_id: String,
+    peer_name: String,
+    connected_at: Instant,
+    monitor_id: Arc<Mutex<Option<u8>>>,
+    /// Signals the session loop to close this connection (kick).
+    cancel: tokio::sync::watch::Sender<bool>,
+    /// Set by `disconnect_host_session` so the kicked connection closes with a
+    /// permanent rejection code instead of looking like a transient loss.
+    kicked: Arc<AtomicBool>,
+    /// Session-local input gate; pauses input without changing the peer ACL.
+    input_blocked: tokio::sync::watch::Sender<bool>,
+}
+
 struct HostRuntime {
     router: Arc<Router>,
     pairing: Arc<PairingHost>,
@@ -280,6 +307,7 @@ struct ViewerIo {
 /// early returns and `stop_host()` clearing the shared maps).
 struct HostSessionGuard<'a> {
     controller: &'a DesktopController,
+    session_id: u64,
     peer_key: String,
     peer_name: String,
 }
@@ -294,11 +322,12 @@ impl Drop for HostSessionGuard<'_> {
                 .unwrap_or_else(|p| p.into_inner());
             unregister_host_session_online(&mut online, &self.peer_key);
         }
-        let mut state = self
-            .controller
-            .state
+        self.controller
+            .active_host_sessions
             .lock()
-            .unwrap_or_else(|p| p.into_inner());
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.session_id);
+        let mut state = self.controller.state.lock().unwrap_or_else(|p| p.into_inner());
         state.host_sessions = state.host_sessions.saturating_sub(1);
         if state.host_sessions == 0 && state.hosting {
             state.host_status = "Hosting (no active viewers)".to_string();
@@ -485,6 +514,7 @@ pub struct DesktopController {
     viewer_io: Mutex<Option<ViewerIo>>,
     approvals: Mutex<Vec<PendingApproval>>,
     online: Mutex<HashMap<String, u32>>,
+    active_host_sessions: Mutex<BTreeMap<u64, ActiveHostSession>>,
     registry: Arc<ViewportRegistry>,
     telemetry: Arc<Mutex<Telemetry>>,
     adaptive: Mutex<AdaptiveBitrate>,
@@ -690,6 +720,7 @@ impl DesktopController {
             viewer_io: Mutex::new(None),
             approvals: Mutex::new(Vec::new()),
             online: Mutex::new(HashMap::new()),
+            active_host_sessions: Mutex::new(BTreeMap::new()),
             registry: Arc::new(ViewportRegistry::new()),
             telemetry: Arc::new(Mutex::new(Telemetry::new())),
             adaptive: Mutex::new(AdaptiveBitrate::default()),
@@ -763,6 +794,35 @@ impl DesktopController {
                 seconds_left: req.expires_at.saturating_duration_since(now).as_secs() + 1,
             })
         };
+        let host_session_list = {
+            let sessions = self
+                .active_host_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            sessions
+                .iter()
+                .map(|(&id, session)| {
+                    let has_control = peers
+                        .iter()
+                        .any(|peer| {
+                            peer.endpoint_id == session.peer_id
+                                && peer.permissions & PeerPermissions::CONTROL_INPUT.bits() != 0
+                        });
+                    HostSessionUi {
+                        id,
+                        peer_id: session.peer_id.clone(),
+                        peer_name: session.peer_name.clone(),
+                        monitor_id: *session
+                            .monitor_id
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()),
+                        has_control,
+                        input_blocked: *session.input_blocked.borrow(),
+                        connected_secs: session.connected_at.elapsed().as_secs(),
+                    }
+                })
+                .collect()
+        };
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut viewer = state.viewer.clone();
         viewer.open_monitor_windows = self.registry.monitor_ids();
@@ -802,6 +862,7 @@ impl DesktopController {
             device_name: DEFAULT_DEVICE_NAME.to_string(),
             hosting: state.hosting,
             host_sessions: state.host_sessions,
+            host_session_list,
             host_status: state.host_status.clone(),
             pairing: state.pairing.clone(),
             pending_approvals,
@@ -1315,6 +1376,16 @@ impl DesktopController {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         {
+            let mut sessions = self
+                .active_host_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            for session in sessions.values() {
+                let _ = session.cancel.send(true);
+            }
+            sessions.clear();
+        }
+        {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.hosting = false;
             state.host_sessions = 0;
@@ -1323,6 +1394,48 @@ impl DesktopController {
             state.log("Host mode stopped; active sessions closed");
         }
         Some(host.router)
+    }
+
+    /// Close one active inbound viewer connection. The session loop observes
+    /// its cancel watch and tears down the transport, pipeline subscription and
+    /// input state; the row disappears from the snapshot when the guard drops.
+    /// The connection is closed with `CLOSE_DECLINED` so the kicked viewer's
+    /// auto-reconnect treats it as a deliberate rejection and stays stopped.
+    pub fn disconnect_host_session(&self, id: u64) {
+        let peer_name = {
+            let sessions = self
+                .active_host_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(session) = sessions.get(&id) else {
+                return;
+            };
+            session.kicked.store(true, Ordering::Release);
+            let _ = session.cancel.send(true);
+            session.peer_name.clone()
+        };
+        self.log(format!("Disconnecting viewer: {peer_name}"));
+    }
+
+    /// Pause or resume input injection for one live host connection. Pausing
+    /// releases held keys/buttons immediately and keeps the peer ACL intact;
+    /// clipboard and video keep flowing.
+    pub fn set_host_session_input_blocked(&self, id: u64, blocked: bool) {
+        let peer_name = {
+            let sessions = self
+                .active_host_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let Some(session) = sessions.get(&id) else {
+                return;
+            };
+            let _ = session.input_blocked.send_replace(blocked);
+            session.peer_name.clone()
+        };
+        self.log(format!(
+            "Input {} for viewer {peer_name}",
+            if blocked { "paused" } else { "resumed" }
+        ));
     }
 
     pub fn toggle_host(self: &Arc<Self>) {
@@ -3582,6 +3695,7 @@ impl DesktopController {
         let initial_permissions = session.peer.permissions;
         let permission_guard = session.permission_guard();
         let connection_id = session.io.connection().stable_id();
+        let session_id = connection_id as u64;
         let peer_key = session
             .peer
             .peer_id()
@@ -3621,6 +3735,7 @@ impl DesktopController {
         if initial_permissions.contains(PeerPermissions::CLIPBOARD) {
             let _ = input.start_clipboard_watcher();
         }
+        let connection = session.io.connection().clone();
         let (mut tx, mut rx, dgrams) = session.io.into_split();
         let (control_tx, mut control_rx) = mpsc::unbounded_channel();
         let _transfer = self.transfers.attach(
@@ -3633,6 +3748,10 @@ impl DesktopController {
         let mut pump = DatagramPump::start(SessionRole::Host, session.peer_capabilities,
             permission_guard.clone(), dgrams.clone(), control_tx);
         let _devices = self.attach_audio(&pump.audio);
+        let (session_cancel_tx, mut session_cancel_rx) = tokio::sync::watch::channel(false);
+        let (session_block_tx, mut session_block_rx) = tokio::sync::watch::channel(false);
+        let session_monitor = Arc::new(Mutex::new(None));
+        let session_kicked = Arc::new(AtomicBool::new(false));
         register_host_session_online(
             &mut self.online.lock().unwrap_or_else(|p| p.into_inner()),
             &peer_key,
@@ -3645,9 +3764,25 @@ impl DesktopController {
         }
         let _session_guard = HostSessionGuard {
             controller: self,
+            session_id,
             peer_key: peer_key.clone(),
             peer_name: peer_name.clone(),
         };
+        self.active_host_sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                session_id,
+                ActiveHostSession {
+                    peer_id: peer_key.clone(),
+                    peer_name: peer_name.clone(),
+                    connected_at: Instant::now(),
+                    monitor_id: Arc::clone(&session_monitor),
+                    cancel: session_cancel_tx,
+                    kicked: Arc::clone(&session_kicked),
+                    input_blocked: session_block_tx,
+                },
+            );
         // Each accepted connection (main window or one per monitor window)
         // owns its own subscriptions; closing one never tears down another.
         let viewer_key = viewer_key_for_connection(&peer_key, connection_id);
@@ -3665,6 +3800,14 @@ impl DesktopController {
         loop {
             tokio::select! {
                 biased;
+                _ = wait_viewer_cancel(&mut session_cancel_rx) => break,
+                Ok(()) = session_block_rx.changed() => {
+                    let blocked = { *session_block_rx.borrow_and_update() };
+                    let perms = permission_guard
+                        .current_permissions()
+                        .unwrap_or(PeerPermissions::NONE);
+                    let _ = input.set_permissions(effective_input_permissions(perms, blocked));
+                }
                 ctrl = rx.recv_control() => {
                     match ctrl {
                         Ok(msg) => {
@@ -3676,6 +3819,11 @@ impl DesktopController {
                                 continue;
                             }
                             if pump.audio.handle_control(&msg) { continue; }
+                            if matches!(msg, ControlMsg::InputBatch { .. })
+                                && *session_block_rx.borrow()
+                            {
+                                continue;
+                            }
                             if let Err(err) = permission_guard.check_control_permission(&msg) {
                                 self.log(format!("Host denied {peer_name}: {err}"));
                                 match &msg {
@@ -3713,7 +3861,8 @@ impl DesktopController {
                                 continue;
                             }
                             if let Some(perms) = permission_guard.current_permissions() {
-                                let _ = input.set_permissions(perms);
+                                let blocked = *session_block_rx.borrow();
+                                let _ = input.set_permissions(effective_input_permissions(perms, blocked));
                                 if perms.contains(PeerPermissions::CLIPBOARD) {
                                     let _ = input.start_clipboard_watcher();
                                 }
@@ -3772,6 +3921,10 @@ impl DesktopController {
                                             match result {
                                                 Ok(()) => {
                                                     current_monitor = Some(monitor);
+                                                    *session_monitor
+                                                        .lock()
+                                                        .unwrap_or_else(|p| p.into_inner()) =
+                                                        Some(monitor_id);
                                                 }
                                                 Err(err) => self.log(format!("Host stream start failed: {err}")),
                                             }
@@ -3965,7 +4118,8 @@ impl DesktopController {
                         break;
                     }
                     if let Some(perms) = permission_guard.current_permissions() {
-                        let _ = input.set_permissions(perms);
+                        let blocked = *session_block_rx.borrow();
+                        let _ = input.set_permissions(effective_input_permissions(perms, blocked));
                         if !perms.contains(PeerPermissions::EXTENDED_DISPLAY)
                             && owns_virtual_display == Some(owner_connection)
                         {
@@ -4031,6 +4185,12 @@ impl DesktopController {
                     }
                 }
             }
+        }
+        if session_kicked.load(Ordering::Acquire) {
+            let _ = connection.close(
+                VarInt::from_u32(CLOSE_DECLINED),
+                b"rustmote: disconnected by host",
+            );
         }
         let _ = input.disconnect();
         if owns_virtual_display == Some(owner_connection) {
@@ -4127,6 +4287,17 @@ impl DatagramSink for SessionDatagramsSink {
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
+
+/// Permissions used by the host input controller for one session. Pausing
+/// input removes only `CONTROL_INPUT`, so revoking it releases held keys while
+/// clipboard/video/audio permissions stay untouched.
+fn effective_input_permissions(permissions: PeerPermissions, input_blocked: bool) -> PeerPermissions {
+    let mut effective = permissions;
+    if input_blocked {
+        effective.remove(PeerPermissions::CONTROL_INPUT);
+    }
+    effective
+}
 
 /// Resolve once this viewer attempt is cancelled (cooperative teardown).
 async fn wait_viewer_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
@@ -4376,6 +4547,27 @@ mod tests {
         // must neither panic nor recreate an entry.
         unregister_host_session_online(&mut online, "peer-a");
         assert!(online.is_empty());
+    }
+
+    #[test]
+    fn input_pause_removes_only_control_permission() {
+        let all = PeerPermissions::VIEW_SCREEN
+            | PeerPermissions::CONTROL_INPUT
+            | PeerPermissions::EXTENDED_DISPLAY
+            | PeerPermissions::CLIPBOARD
+            | PeerPermissions::AUDIO
+            | PeerPermissions::FILE_TRANSFER;
+        assert_eq!(effective_input_permissions(all, false), all);
+        let paused = effective_input_permissions(all, true);
+        assert!(!paused.contains(PeerPermissions::CONTROL_INPUT));
+        assert!(paused.contains(PeerPermissions::VIEW_SCREEN));
+        assert!(paused.contains(PeerPermissions::CLIPBOARD));
+        assert!(paused.contains(PeerPermissions::EXTENDED_DISPLAY));
+        assert!(paused.contains(PeerPermissions::AUDIO));
+        assert!(paused.contains(PeerPermissions::FILE_TRANSFER));
+
+        let view_only = PeerPermissions::VIEW_SCREEN;
+        assert_eq!(effective_input_permissions(view_only, true), view_only);
     }
 
     #[test]
