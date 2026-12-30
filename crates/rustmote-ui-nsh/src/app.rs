@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use iroh::endpoint::{Connection, VarInt};
+use iroh::endpoint::{Connection, ConnectionError, VarInt};
 use iroh::protocol::Router;
 use iroh::{EndpointId, SecretKey, TransportAddr};
 use rustmote_core::{
@@ -36,6 +36,7 @@ use rustmote_transport::{
 use rustmote_transport::file_transfer::{
     DirectorySink, FileSession, ReceivePolicy, TransferHub, TransferInfo,
 };
+use rustmote_transport::session::{CLOSE_DECLINED, CLOSE_NOT_PAIRED, CLOSE_REVOKED};
 use rustmote_transport::session_audio::{self, DatagramPump, SessionAudio};
 use rustmote_win_host::audio::WindowsAudio;
 use rustmote_win_host::{
@@ -47,10 +48,12 @@ use rustmote_win_host::{
 use tokio::sync::{mpsc, oneshot};
 
 use crate::adaptive::{AdaptiveBitrate, link_profile};
+use crate::autostart;
 use crate::hud::{ConnectionPath, InputModeLabel, Telemetry, estimate_path};
 use crate::input_capture::{InputRouter, LocalCommand, viewport_footer_height};
 use crate::pairing_view::{qr_svg, validate_pin};
 use crate::quality::StreamQuality;
+use crate::reconnect::{ReconnectPolicy, reconnect_status};
 use crate::viewport::{CursorShapeAssembler, MultiWindowPlan, ViewportMetrics, ViewportShared};
 use crate::win_ime_bridge::BridgeState;
 
@@ -132,6 +135,8 @@ pub struct MonitorUi {
 pub struct ViewerUi {
     pub connecting: bool,
     pub connected: bool,
+    pub reconnecting: bool,
+    pub reconnect_attempt: u32,
     pub peer_id: String,
     pub peer_name: String,
     pub status: String,
@@ -156,6 +161,8 @@ impl Default for ViewerUi {
         Self {
             connecting: false,
             connected: false,
+            reconnecting: false,
+            reconnect_attempt: 0,
             peer_id: String::new(),
             peer_name: String::new(),
             status: "Idle".to_string(),
@@ -197,6 +204,7 @@ pub struct AppSnapshot {
     pub viewer: ViewerUi,
     pub logs: Vec<String>,
     pub minimize_to_tray: bool,
+    pub autostart_enabled: bool,
     pub input_mode_label: &'static str,
     pub vdd_status: String,
     pub vdd_side: &'static str,
@@ -425,6 +433,16 @@ enum DecodeJob {
     Flush,
 }
 
+/// Outcome of one viewer connection attempt, driving auto-reconnect.
+enum ViewerAttemptOutcome {
+    /// Deliberately cancelled (watch fired) or superseded by a newer attempt.
+    Stopped,
+    /// Failed in a way that must not be retried (auth/permission rejection).
+    Permanent(String),
+    /// Failed transiently or the session ended unexpectedly; retry with backoff.
+    Transient(String),
+}
+
 /// Central desktop controller shared by the UI, input pump and session tasks.
 pub struct DesktopController {
     runtime: tokio::runtime::Runtime,
@@ -441,6 +459,7 @@ pub struct DesktopController {
     acl: Arc<RwLock<AclStore>>,
     endpoint: tokio::sync::Mutex<Option<Arc<RustmoteEndpoint>>>,
     state: Mutex<UiState>,
+    autostart: Mutex<bool>,
     host: Mutex<Option<HostRuntime>>,
     viewer_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     viewer_io: Mutex<Option<ViewerIo>>,
@@ -604,6 +623,7 @@ impl DesktopController {
         let probe_status = rustmote_win_host::vdd::installer::detect_status(&probe_backend);
         let vdd_status = rustmote_win_host::vdd::installer::status_badge(&probe_status);
         let startup_sweep = probe_status.is_ready().then(|| probe_backend.sweep_stale());
+        let autostart_enabled = autostart::is_enabled();
         let mut state = UiState {
             hosting: false,
             host_sessions: 0,
@@ -614,6 +634,11 @@ impl DesktopController {
             minimize_to_tray: false,
         };
         state.log(format!("Device endpoint: {}", short_id(&endpoint_id)));
+        state.log(if autostart_enabled {
+            "Start at Windows login is enabled (HKCU Run value present)"
+        } else {
+            "Start at Windows login is disabled"
+        });
         if let Some(Ok(count)) = startup_sweep
             && count > 0
         {
@@ -636,6 +661,7 @@ impl DesktopController {
             acl: Arc::new(RwLock::new(acl)),
             endpoint: tokio::sync::Mutex::new(None),
             state: Mutex::new(state),
+            autostart: Mutex::new(autostart_enabled),
             host: Mutex::new(None),
             viewer_task: Mutex::new(None),
             viewer_io: Mutex::new(None),
@@ -769,6 +795,7 @@ impl DesktopController {
             viewer,
             logs: state.logs.clone(),
             minimize_to_tray: state.minimize_to_tray,
+            autostart_enabled: *self.autostart.lock().unwrap_or_else(|p| p.into_inner()),
             input_mode_label,
             vdd_status,
             vdd_side,
@@ -1753,6 +1780,8 @@ impl DesktopController {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.viewer.connecting = false;
             state.viewer.connected = false;
+            state.viewer.reconnecting = false;
+            state.viewer.reconnect_attempt = 0;
             state.viewer.status = reason.clone();
             state.log(reason);
         }
@@ -1760,6 +1789,47 @@ impl DesktopController {
         self.bridge.set_pointer_capture(false, 0, (0, 0));
         self.bridge
             .set_footer_logical_height(viewport_footer_height(false));
+    }
+
+    /// Surface the pending reconnect in the UI (status + attempt/delay) and
+    /// deactivate input capture while waiting. A stale generation is ignored so
+    /// a superseding attempt's state is never overwritten by the old task.
+    fn set_reconnecting_state(&self, generation: u64, attempt: u32, delay: Duration, reason: &str) {
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !self.is_current_viewer(generation) {
+                return;
+            }
+            state.viewer.connecting = false;
+            state.viewer.connected = false;
+            state.viewer.reconnecting = true;
+            state.viewer.reconnect_attempt = attempt;
+            state.viewer.status = reconnect_status(attempt, delay);
+            state.log(reason);
+        }
+        self.bridge.set_active(false);
+        self.bridge.set_pointer_capture(false, 0, (0, 0));
+        self.bridge
+            .set_footer_logical_height(viewport_footer_height(false));
+    }
+
+    /// Classify a failed dial/handshake: a superseded attempt is `Stopped`; a
+    /// connection the host closed with a permanent auth/permission code is
+    /// `Permanent`; everything else is `Transient` and should retry.
+    fn fail_outcome(
+        &self,
+        generation: u64,
+        conn: Option<&Connection>,
+        reason: String,
+    ) -> ViewerAttemptOutcome {
+        if !self.is_current_viewer(generation) {
+            return ViewerAttemptOutcome::Stopped;
+        }
+        if conn.is_some_and(is_permanent_rejection) {
+            ViewerAttemptOutcome::Permanent(reason)
+        } else {
+            ViewerAttemptOutcome::Transient(reason)
+        }
     }
 
     fn store_paired_peer(&self, peer: PairedPeer) -> Result<(), String> {
@@ -2366,6 +2436,29 @@ impl DesktopController {
             .minimize_to_tray = enabled;
     }
 
+    /// Current "start at login" state, reflecting the real HKCU Run value.
+    #[must_use]
+    pub fn autostart_enabled(&self) -> bool {
+        *self.autostart.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Enable or disable the HKCU Run entry. The in-memory flag only moves on
+    /// a successful registry write/delete, so the UI never claims a state the
+    /// registry does not have; failures are logged, never panicking.
+    pub fn set_autostart(&self, enabled: bool) {
+        match autostart::set_enabled(enabled) {
+            Ok(()) => {
+                *self.autostart.lock().unwrap_or_else(|p| p.into_inner()) = enabled;
+                self.log(if enabled {
+                    "Start at Windows login enabled"
+                } else {
+                    "Start at Windows login disabled"
+                });
+            }
+            Err(err) => self.log(format!("Start at login failed: {err}")),
+        }
+    }
+
     fn refresh_pointer_capture(&self) {
         let enabled = self
             .state
@@ -2465,6 +2558,10 @@ impl DesktopController {
 
     // -- Viewer connection -------------------------------------------------
 
+    /// Drive viewer auto-reconnect: retry a failed dial/handshake or an
+    /// unexpectedly-ended session against the same paired host with exponential
+    /// backoff, until the attempt is cancelled, superseded, or permanently
+    /// rejected (not paired / revoked / declined).
     async fn run_viewer_connection(
         self: Arc<Self>,
         peer_id: EndpointId,
@@ -2473,15 +2570,67 @@ impl DesktopController {
         generation: u64,
         mut cancel: tokio::sync::watch::Receiver<bool>,
     ) {
+        let mut policy = ReconnectPolicy::new();
+        loop {
+            // Bail before dialling if this attempt was cancelled or superseded
+            // while the previous one unwound.
+            if !self.is_current_viewer(generation) || *cancel.borrow() {
+                return;
+            }
+            let outcome = self
+                .attempt_viewer_connection(
+                    peer_id,
+                    host_name.clone(),
+                    route.clone(),
+                    generation,
+                    &mut cancel,
+                    &mut policy,
+                )
+                .await;
+            match outcome {
+                ViewerAttemptOutcome::Stopped => return,
+                ViewerAttemptOutcome::Permanent(reason) => {
+                    self.viewer_failed_if_current(generation, reason);
+                    return;
+                }
+                ViewerAttemptOutcome::Transient(reason) => {
+                    if !self.is_current_viewer(generation) || *cancel.borrow() {
+                        return;
+                    }
+                    let delay = policy.next_delay();
+                    let attempt = policy.attempt();
+                    self.set_reconnecting_state(generation, attempt, delay, &reason);
+                    // Interruptible backoff: a manual disconnect/cancel or a
+                    // superseding attempt wakes this immediately.
+                    tokio::select! {
+                        _ = wait_viewer_cancel(&mut cancel) => return,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// One viewer connection attempt: dial → handshake → session loop. Returns
+    /// an outcome for the reconnect driver above.
+    #[allow(clippy::too_many_lines)]
+    async fn attempt_viewer_connection(
+        self: &Arc<Self>,
+        peer_id: EndpointId,
+        host_name: String,
+        route: SurfaceRoute,
+        generation: u64,
+        cancel: &mut tokio::sync::watch::Receiver<bool>,
+        policy: &mut ReconnectPolicy,
+    ) -> ViewerAttemptOutcome {
         let endpoint = match self.ensure_endpoint_async().await {
             Ok(endpoint) => endpoint,
             Err(err) => {
-                self.viewer_failed_if_current(generation, format!("bind endpoint: {err}"));
-                return;
+                return self.fail_outcome(generation, None, format!("bind endpoint: {err}"));
             }
         };
         let dial = tokio::select! {
-            _ = wait_viewer_cancel(&mut cancel) => return,
+            _ = wait_viewer_cancel(&mut *cancel) => return ViewerAttemptOutcome::Stopped,
             result = tokio::time::timeout(
                 DIAL_TIMEOUT,
                 endpoint
@@ -2492,30 +2641,31 @@ impl DesktopController {
         let conn = match dial {
             Ok(Ok(conn)) => conn,
             Ok(Err(err)) => {
-                self.viewer_failed_if_current(generation, format!("session connect: {err}"));
-                return;
+                return self.fail_outcome(generation, None, format!("session connect: {err}"));
             }
             Err(_) => {
-                self.viewer_failed_if_current(
+                return self.fail_outcome(
                     generation,
+                    None,
                     "session connect timed out".to_string(),
                 );
-                return;
             }
         };
         let mut io = tokio::select! {
-            _ = wait_viewer_cancel(&mut cancel) => {
+            _ = wait_viewer_cancel(&mut *cancel) => {
                 conn.close(VarInt::from_u32(0), b"cancelled");
-                return;
+                return ViewerAttemptOutcome::Stopped;
             }
             result = SessionIo::open_client(conn.clone()) => match result {
                 Ok(io) => io,
                 Err(err) => {
-                    self.viewer_failed_if_current(
+                    let outcome = self.fail_outcome(
                         generation,
+                        Some(&conn),
                         format!("open control stream: {err}"),
                     );
-                    return;
+                    conn.close(VarInt::from_u32(0), b"open failed");
+                    return outcome;
                 }
             },
         };
@@ -2526,42 +2676,52 @@ impl DesktopController {
             capabilities: HostCapabilities::PRIMARY,
         };
         if let Err(err) = io.send_control(&hello).await {
-            self.viewer_failed_if_current(generation, format!("send hello: {err}"));
+            let outcome =
+                self.fail_outcome(generation, Some(&conn), format!("send hello: {err}"));
             conn.close(VarInt::from_u32(0), b"hello failed");
-            return;
+            return outcome;
         }
         let host_capabilities = tokio::select! {
-            _ = wait_viewer_cancel(&mut cancel) => {
+            _ = wait_viewer_cancel(&mut *cancel) => {
                 conn.close(VarInt::from_u32(0), b"cancelled");
-                return;
+                return ViewerAttemptOutcome::Stopped;
             }
             result = tokio::time::timeout(HANDSHAKE_TIMEOUT, io.recv_control()) => match result {
                 Ok(Ok(ControlMsg::Hello { device_name, capabilities, .. })) => {
                     (device_name, capabilities)
                 }
                 Ok(Ok(_)) => {
-                    self.viewer_failed_if_current(generation, "host did not send Hello".to_string());
+                    let outcome = self.fail_outcome(
+                        generation,
+                        Some(&conn),
+                        "host did not send Hello".to_string(),
+                    );
                     conn.close(VarInt::from_u32(0), b"bad hello");
-                    return;
+                    return outcome;
                 }
                 Ok(Err(err)) => {
-                    self.viewer_failed_if_current(generation, format!("session handshake: {err}"));
+                    let outcome = self.fail_outcome(
+                        generation,
+                        Some(&conn),
+                        format!("session handshake: {err}"),
+                    );
                     conn.close(VarInt::from_u32(0), b"handshake failed");
-                    return;
+                    return outcome;
                 }
                 Err(_) => {
-                    self.viewer_failed_if_current(
+                    let outcome = self.fail_outcome(
                         generation,
+                        Some(&conn),
                         "session handshake timed out".to_string(),
                     );
                     conn.close(VarInt::from_u32(0), b"handshake timeout");
-                    return;
+                    return outcome;
                 }
             },
         };
         if !self.is_current_viewer(generation) {
             conn.close(VarInt::from_u32(0), b"superseded");
-            return;
+            return ViewerAttemptOutcome::Stopped;
         }
         let (remote_name, capabilities) = host_capabilities;
         let final_name = if remote_name.trim().is_empty() {
@@ -2597,13 +2757,20 @@ impl DesktopController {
             .await
             .is_err()
         {
+            let outcome = self.fail_outcome(
+                generation,
+                Some(&conn),
+                "send input mode failed".to_string(),
+            );
             conn.close(VarInt::from_u32(0), b"input mode failed");
-            return;
+            return outcome;
         }
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             state.viewer.connecting = false;
             state.viewer.connected = true;
+            state.viewer.reconnecting = false;
+            state.viewer.reconnect_attempt = 0;
             state.viewer.peer_id = peer_id.to_string();
             state.viewer.peer_name = final_name.clone();
             state.viewer.host_capabilities = capabilities.bits();
@@ -2611,6 +2778,9 @@ impl DesktopController {
             state.viewer.sas = None;
             state.log(format!("Session established with {final_name}"));
         }
+        // A successful connection resets the backoff so the next loss starts
+        // over at the base delay rather than resuming a stale sequence.
+        policy.reset();
         *self.viewer_io.lock().unwrap_or_else(|p| p.into_inner()) = Some(ViewerIo {
             control_tx: control_tx.clone(),
         });
@@ -2772,11 +2942,18 @@ impl DesktopController {
         let mut last_rx = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // `ended_by_cancel` marks a deliberate disconnect (watch fired) so the
+        // cleanup can distinguish it from an unexpected loss that should retry.
+        let mut ended_by_cancel = false;
+        let mut loss_reason: Option<String> = None;
 
         loop {
             tokio::select! {
                 biased;
-                _ = wait_viewer_cancel(&mut cancel) => break,
+                _ = wait_viewer_cancel(&mut *cancel) => {
+                    ended_by_cancel = true;
+                    break;
+                }
                 Some(msg) = control_rx.recv() => {
                     if tx.send_control(&msg).await.is_err() {
                         break;
@@ -2864,6 +3041,7 @@ impl DesktopController {
                     if last_rx.elapsed() > HEARTBEAT_DEAD {
                         if is_main {
                             self.log("Session heartbeat timed out");
+                            loss_reason = Some("Session heartbeat timed out".to_string());
                         }
                         break;
                     }
@@ -2894,6 +3072,10 @@ impl DesktopController {
 
         drop(control_tx);
         drop(decode_tx);
+        // Classify BEFORE closing: a deliberate local close would overwrite the
+        // remote's application close code, losing the "not paired/revoked/
+        // declined" signal that suppresses reconnects.
+        let permanent = is_permanent_rejection(&conn);
         conn.close(VarInt::from_u32(0), b"closed");
         if let Some(join) = decode_thread {
             let _ = tokio::task::spawn_blocking(move || {
@@ -2901,9 +3083,13 @@ impl DesktopController {
             })
             .await;
         }
-        // A superseded session must never clear the next session's UI state.
+        // A superseded or deliberately-cancelled session must never clear the
+        // next session's UI state or schedule a reconnect.
         if !self.is_current_viewer(generation) {
-            return;
+            return ViewerAttemptOutcome::Stopped;
+        }
+        if ended_by_cancel {
+            return ViewerAttemptOutcome::Stopped;
         }
         if is_main {
             *self.viewer_io.lock().unwrap_or_else(|p| p.into_inner()) = None;
@@ -2915,8 +3101,8 @@ impl DesktopController {
                 let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                 state.viewer.connected = false;
                 state.viewer.connecting = false;
-                state.viewer.status = "Disconnected".to_string();
-                state.log("Viewer session ended");
+                // The reconnect driver sets the reconnecting status next; do not
+                // overwrite it with a plain "Disconnected" here.
             }
             let closed = self.close_all_monitor_windows();
             for id in closed {
@@ -2925,6 +3111,15 @@ impl DesktopController {
             self.registry.main.clear();
         } else if let SurfaceRoute::Monitor { shared, .. } = &route {
             shared.clear();
+        }
+        if permanent {
+            ViewerAttemptOutcome::Permanent(
+                "Host rejected the session (not paired, revoked, or declined)".to_string(),
+            )
+        } else {
+            ViewerAttemptOutcome::Transient(
+                loss_reason.unwrap_or_else(|| "Viewer connection lost".to_string()),
+            )
         }
     }
 
@@ -3210,39 +3405,60 @@ impl DesktopController {
                         is_primary: monitor.is_primary,
                     })
                     .collect();
-                let send_select = {
+                // Preserve the user's monitor selection across reconnects: on the
+                // first topology of each attempt, prefer the previously selected
+                // monitor when it still exists in the new topology; otherwise
+                // follow the host's active monitor.
+                let (send_select, target_monitor) = {
                     let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                     state.viewer.active_monitor = active_monitor_id;
                     state.viewer.monitors = monitor_uis;
-                    if !*selected_sent
-                        && state
+                    let target = if *selected_sent {
+                        0
+                    } else {
+                        let preferred = state.viewer.selected_monitor;
+                        if preferred != 0
+                            && state
+                                .viewer
+                                .monitors
+                                .iter()
+                                .any(|monitor| monitor.id == preferred)
+                        {
+                            preferred
+                        } else if state
                             .viewer
                             .monitors
                             .iter()
                             .any(|monitor| monitor.id == active_monitor_id)
-                    {
-                        state.viewer.selected_monitor = active_monitor_id;
+                        {
+                            active_monitor_id
+                        } else {
+                            0
+                        }
+                    };
+                    if target != 0 {
+                        state.viewer.selected_monitor = target;
                         *selected_sent = true;
-                        true
+                        (true, target)
                     } else {
-                        false
+                        (false, 0)
                     }
                 };
                 let _ = route;
                 if send_select {
-                    self.registry.set_selected(active_monitor_id);
+                    self.registry.set_selected(target_monitor);
                     let (width, height, quality) = {
                         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
                         let (width, height) = state
                             .viewer
                             .monitors
                             .iter()
-                            .find(|monitor| monitor.id == active_monitor_id)
+                            .find(|monitor| monitor.id == target_monitor)
                             .map(|monitor| (monitor.width, monitor.height))
                             .unwrap_or((1920, 1080));
                         (width, height, state.viewer.quality)
                     };
-                    self.send_quality_selection(active_monitor_id, width, height, quality);
+                    self.send_quality_selection(target_monitor, width, height, quality);
                     self.reset_adaptive();
                     self.refresh_pointer_capture();
                 }
@@ -3846,6 +4062,22 @@ async fn wait_viewer_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
         if cancel.changed().await.is_err() {
             return;
         }
+    }
+}
+
+/// Whether a closed connection carries a permanent auth/permission rejection
+/// code (`not paired`, `revoked`, `declined`). These must never auto-reconnect;
+/// every other close reason — network loss, idle timeout, transport reset — is
+/// transient and retryable.
+fn is_permanent_rejection(conn: &Connection) -> bool {
+    match conn.close_reason() {
+        Some(ConnectionError::ApplicationClosed(reason)) => {
+            let code = reason.error_code;
+            code == VarInt::from_u32(CLOSE_NOT_PAIRED)
+                || code == VarInt::from_u32(CLOSE_REVOKED)
+                || code == VarInt::from_u32(CLOSE_DECLINED)
+        }
+        _ => false,
     }
 }
 

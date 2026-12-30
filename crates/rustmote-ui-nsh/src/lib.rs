@@ -11,6 +11,8 @@
 pub mod app;
 pub mod adaptive;
 #[cfg(windows)]
+pub mod autostart;
+#[cfg(windows)]
 pub mod file_picker;
 pub mod fonts;
 pub mod gpu_spike;
@@ -21,6 +23,7 @@ pub mod hud;
 pub mod input_capture;
 pub mod pairing_view;
 pub mod quality;
+pub mod reconnect;
 #[cfg(windows)]
 pub mod viewport;
 #[cfg(windows)]
@@ -1078,6 +1081,7 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
     let tray_controller = controller.clone();
     let tray_controller_off = controller.clone();
     let tray_controller_toggle = controller.clone();
+    let autostart_toggle = controller.clone();
     let vdd_install_controller = controller.clone();
     let vdd_remove_controller = controller.clone();
     let vdd_side_controller = controller.clone();
@@ -1198,6 +1202,51 @@ fn host_section(controller: Arc<DesktopController>, snapshot: Signal<AppSnapshot
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || {
                                 if snapshot.get().minimize_to_tray {
+                                    rgb(ui::ON_SEL)
+                                } else {
+                                    rgb(ui::MUTE)
+                                }
+                            }),
+                        ),
+                )
+                .child(
+                    view()
+                        .px_3()
+                        .py_1()
+                        .rounded_full()
+                        .bg(move || {
+                            if snapshot.get().autostart_enabled {
+                                rgb(ui::SEL)
+                            } else {
+                                rgb(ui::CTL)
+                            }
+                        })
+                        .cursor_pointer()
+                        .hover(move |s| {
+                            s.bg(move || {
+                                if snapshot.get().autostart_enabled {
+                                    rgb(ui::SEL_HOVER)
+                                } else {
+                                    rgb(ui::CTL_HOVER)
+                                }
+                            })
+                        })
+                        .on_press(move || {
+                            let now = snapshot.get_untracked().autostart_enabled;
+                            autostart_toggle.set_autostart(!now);
+                        })
+                        .child(
+                            text(move || {
+                                if snapshot.get().autostart_enabled {
+                                    "Start at login · On".to_string()
+                                } else {
+                                    "Start at login · Off".to_string()
+                                }
+                            })
+                            .text_size(px(ui::T_CAP))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || {
+                                if snapshot.get().autostart_enabled {
                                     rgb(ui::ON_SEL)
                                 } else {
                                     rgb(ui::MUTE)
@@ -1987,7 +2036,7 @@ fn viewer_section(
                             let viewer = &snapshot.get().viewer;
                             if viewer.connected {
                                 rgb(ui::GOOD)
-                            } else if viewer.connecting {
+                            } else if viewer.connecting || viewer.reconnecting {
                                 rgb(ui::WARN)
                             } else {
                                 rgb(ui::MUTE)
@@ -2013,7 +2062,7 @@ fn viewer_section(
                         let viewer = &snapshot.get().viewer;
                         if viewer.connected {
                             rgb(ui::GOOD)
-                        } else if viewer.connecting {
+                        } else if viewer.connecting || viewer.reconnecting {
                             rgb(ui::WARN)
                         } else {
                             rgb(ui::MUTE)
@@ -2739,7 +2788,9 @@ fn stage_overlay(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                                 .h(px(8.0))
                                 .rounded_full()
                                 .bg(move || {
-                                    if snapshot.get().viewer.connecting {
+                                    if snapshot.get().viewer.connecting
+                                        || snapshot.get().viewer.reconnecting
+                                    {
                                         rgb(ui::WARN)
                                     } else {
                                         rgb(ui::MUTE)
@@ -2748,8 +2799,11 @@ fn stage_overlay(controller: Arc<DesktopController>, snapshot: Signal<AppSnapsho
                         )
                         .child(
                             text(move || {
-                                if snapshot.get().viewer.connecting {
+                                let viewer = &snapshot.get().viewer;
+                                if viewer.connecting {
                                     "Connecting…".to_string()
+                                } else if viewer.reconnecting {
+                                    "Reconnecting…".to_string()
                                 } else {
                                     "No active session".to_string()
                                 }
@@ -3316,6 +3370,7 @@ mod tests {
             viewer: app::ViewerUi::default(),
             logs: Vec::new(),
             minimize_to_tray: false,
+            autostart_enabled: false,
             input_mode_label: "",
             vdd_status: String::new(),
             vdd_side: "Right",

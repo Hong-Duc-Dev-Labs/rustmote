@@ -11,7 +11,7 @@ fn main() -> std::process::ExitCode {
     if std::env::args().any(|a| a == "--spike") {
         return run_windows_spike();
     }
-    run_gui()
+    run_gui(rustmote_ui_nsh::autostart::is_autostart_arg())
 }
 
 #[cfg(target_os = "windows")]
@@ -121,8 +121,13 @@ unsafe extern "system" fn tray_close_proc(
 
 /// Runs the Rustmote Windows desktop app: unified Host + Viewer UI, Win32
 /// input bridge, tray icon, 8 ms input pump and the `nsh` message loop.
+///
+/// `autostart` is true when the process was launched with `--autostart` (the
+/// HKCU Run value): the Host starts immediately and the main window stays
+/// hidden in the notification area so a paired phone can reach the PC right
+/// after login.
 #[cfg(target_os = "windows")]
-fn run_gui() -> std::process::ExitCode {
+fn run_gui(autostart: bool) -> std::process::ExitCode {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
@@ -133,7 +138,7 @@ fn run_gui() -> std::process::ExitCode {
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MSG, TranslateMessage,
+        DispatchMessageW, GetMessageW, MSG, SW_HIDE, ShowWindow, TranslateMessage,
     };
 
     // SAFETY: process setup before any window exists (per-monitor DPI and OLE
@@ -186,6 +191,20 @@ fn run_gui() -> std::process::ExitCode {
     };
     let close_guard = TrayCloseGuard::attach(view.hwnd(), controller.clone());
     view.show();
+
+    if autostart {
+        // Start the Host immediately so a paired phone can reach the PC right
+        // after login, and keep the main window hidden in the notification
+        // area. A failure is logged, never fatal: the tray icon stays usable.
+        if let Err(err) = controller.start_host() {
+            eprintln!("Rustmote autostart host failed: {err}");
+        }
+        // SAFETY: valid top-level window handle; SW_HIDE boots straight to the
+        // notification area without a visible main window.
+        unsafe {
+            let _ = ShowWindow(view.hwnd(), SW_HIDE);
+        }
+    }
 
     // 8 ms input pump: drains EVKey/IMM32/raw keys/pointer events from the
     // subclass and forwards coalesced InputBatch/control updates.
