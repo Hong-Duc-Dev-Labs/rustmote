@@ -786,7 +786,15 @@ class ViewerScreen(
                 } else {
                     connected = false
                     cursorOverlay.hideCursor()
-                    scheduleReconnect()
+                    if (event.detail.isNotBlank()) {
+                        // Permanent host rejection (not paired/revoked/declined):
+                        // stop retrying and keep the reason visible.
+                        removeReconnectCallback()
+                        reconnectPolicy.cancel()
+                        statusText.text = event.detail
+                    } else {
+                        scheduleReconnect()
+                    }
                 }
             }
             is BridgeEvent.State -> {
@@ -798,7 +806,7 @@ class ViewerScreen(
                             "Connecting…"
                         }
                     }
-                    BridgeState.CONNECTED -> statusText.text = "Connected"
+                    BridgeState.CONNECTED -> if (!connected) statusText.text = "Connected"
                     BridgeState.DISCONNECTED -> scheduleReconnect()
                     BridgeState.ERROR -> statusText.text = "Error: ${event.detail}"
                     else -> statusText.text = event.detail

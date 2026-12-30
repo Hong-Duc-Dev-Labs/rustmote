@@ -12,12 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use iroh::endpoint::{Connection, VarInt};
+use iroh::endpoint::{Connection, ConnectionError, VarInt};
 use iroh::protocol::Router;
 use iroh::{EndpointId, SecretKey, TransportAddr};
 use rustmote_core::{PeerPermissions, SessionRole};
 use rustmote_transport::file_transfer::{DirectorySink, ReceivePolicy, TransferHub};
-use rustmote_transport::session::CLOSE_DECLINED;
+use rustmote_transport::session::{CLOSE_DECLINED, CLOSE_NOT_PAIRED, CLOSE_REVOKED};
 use rustmote_transport::session_audio::{DatagramPump, SessionAudio};
 use rustmote_media::{
     FrameReassembler, PushOutcome, ReassemblerConfig, VideoPacketizer, nal_unit_type, split_annex_b,
@@ -1875,6 +1875,32 @@ pub fn handle_viewer_datagram(
     }
 }
 
+/// Human-readable reason for a permanent auth/permission close code.
+///
+/// Only permanent codes are mapped to a non-empty session-disconnect detail;
+/// transient transport losses keep the empty detail so the Android viewer
+/// retries them with backoff.
+fn permanent_close_detail(code: VarInt) -> Option<&'static str> {
+    if code == VarInt::from_u32(CLOSE_NOT_PAIRED) {
+        Some("Host rejected the session: this device is not paired")
+    } else if code == VarInt::from_u32(CLOSE_REVOKED) {
+        Some("Host revoked access for this device")
+    } else if code == VarInt::from_u32(CLOSE_DECLINED) {
+        Some("Host declined or ended the session")
+    } else {
+        None
+    }
+}
+
+fn permanent_close_reason(conn: &Connection) -> Option<&'static str> {
+    match conn.close_reason() {
+        Some(ConnectionError::ApplicationClosed(reason)) => {
+            permanent_close_detail(reason.error_code)
+        }
+        _ => None,
+    }
+}
+
 async fn run_viewer_session(
     shared: Arc<Shared>,
     endpoint: Arc<RustmoteEndpoint>,
@@ -1890,6 +1916,15 @@ async fn run_viewer_session(
             state: STATE_DISCONNECTED,
             detail,
         });
+    };
+    let reject = |shared: &Shared, detail: &str| {
+        // A non-empty Session detail tells the Android viewer this close is a
+        // permanent rejection, so ReconnectPolicy stops instead of retrying.
+        shared.push(Event::Session {
+            kind: SESSION_DISCONNECTED,
+            detail: detail.to_string(),
+        });
+        fail(shared, detail.to_string());
     };
 
     let addr = endpoint.peer_addr(peer_id, None, &shared.viewer_hints(&peer_id));
@@ -1912,7 +1947,11 @@ async fn run_viewer_session(
     let mut io = match SessionIo::open_client(conn.clone()).await {
         Ok(io) => io,
         Err(err) => {
-            fail(&shared, format!("open control stream: {err}"));
+            if let Some(reason) = permanent_close_reason(&conn) {
+                reject(&shared, reason);
+            } else {
+                fail(&shared, format!("open control stream: {err}"));
+            }
             return;
         }
     };
@@ -1923,7 +1962,11 @@ async fn run_viewer_session(
         capabilities: HostCapabilities::PRIMARY,
     };
     if let Err(err) = io.send_control(&hello).await {
-        fail(&shared, format!("send hello: {err}"));
+        if let Some(reason) = permanent_close_reason(&conn) {
+            reject(&shared, reason);
+        } else {
+            fail(&shared, format!("send hello: {err}"));
+        }
         return;
     }
     let (peer_name, host_caps) = match timeout(HANDSHAKE_READ_TIMEOUT, io.recv_control()).await {
@@ -1937,11 +1980,19 @@ async fn run_viewer_session(
             return;
         }
         Ok(Err(err)) => {
-            fail(&shared, format!("session handshake: {err}"));
+            if let Some(reason) = permanent_close_reason(&conn) {
+                reject(&shared, reason);
+            } else {
+                fail(&shared, format!("session handshake: {err}"));
+            }
             return;
         }
         Err(_) => {
-            fail(&shared, "session handshake timed out".to_string());
+            if let Some(reason) = permanent_close_reason(&conn) {
+                reject(&shared, reason);
+            } else {
+                fail(&shared, "session handshake timed out".to_string());
+            }
             return;
         }
     };
@@ -2034,12 +2085,15 @@ async fn run_viewer_session(
         }
     }
 
+    // Classify BEFORE closing: our own close would overwrite the remote
+    // application close code that suppresses auto-reconnect.
+    let permanent = permanent_close_reason(&conn);
     let was_active = shared.clear_outgoing(session_id);
     conn_tx.close(VarInt::from_u32(0), b"closed");
     if was_active {
         shared.push(Event::Session {
             kind: SESSION_DISCONNECTED,
-            detail: String::new(),
+            detail: permanent.unwrap_or_default().to_string(),
         });
         shared.push(Event::State {
             state: STATE_DISCONNECTED,
@@ -2095,6 +2149,24 @@ mod tests {
             pos += EVENT_RECORD_OVERHEAD + len;
         }
         false
+    }
+
+    #[test]
+    fn permanent_close_codes_map_to_stable_reconnect_stop_reasons() {
+        for (code, expected) in [
+            (
+                CLOSE_NOT_PAIRED,
+                "Host rejected the session: this device is not paired",
+            ),
+            (CLOSE_REVOKED, "Host revoked access for this device"),
+            (CLOSE_DECLINED, "Host declined or ended the session"),
+        ] {
+            assert_eq!(
+                permanent_close_detail(VarInt::from_u32(code)),
+                Some(expected)
+            );
+        }
+        assert_eq!(permanent_close_detail(VarInt::from_u32(0)), None);
     }
 
     #[test]
