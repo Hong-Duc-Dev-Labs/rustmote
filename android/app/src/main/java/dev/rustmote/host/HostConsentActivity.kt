@@ -143,6 +143,7 @@ class HostConsentActivity : Activity() {
             )
             .putExtra(ScreenCaptureService.EXTRA_MAX_WIDTH, request.maxWidth)
             .putExtra(ScreenCaptureService.EXTRA_MAX_HEIGHT, request.maxHeight)
+            .putExtra(ScreenCaptureService.EXTRA_BITRATE_KBPS, HostEventBus.pendingBitrateKbps)
         startForegroundService(serviceIntent)
         finish()
     }

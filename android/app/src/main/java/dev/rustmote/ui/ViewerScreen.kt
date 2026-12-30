@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
+import android.os.Build
 import android.os.SystemClock
 import android.text.InputType
 import android.view.Gravity
@@ -148,6 +149,7 @@ class ViewerScreen(
 
     private var monitors: List<MonitorInfo> = emptyList()
     private var activeMonitorId = 1
+    private var hasMonitorSelection = false
     private var inputMode = InputMode.DIRECT
     private var rawScancode = false
     private var quality = StreamQuality.FULL
@@ -364,7 +366,9 @@ class ViewerScreen(
         val escButton = dockButton("Esc") { sendRawKey(HidUsage.ESCAPE, false, false, false, false) }
         val tabButton = dockButton("Tab") { sendRawKey(HidUsage.TAB, false, false, false, false) }
         val kbdButton = dockButton("Kbd") { showKeyboard() }
-        listOf(escButton, tabButton, rawButton).forEach { secondaryRow.addView(it) }
+        // Win is less frequently used than Ctrl/Alt: keep it in the secondary
+        // tier so six primary buttons stay >=48dp wide even on 320dp phones.
+        listOf(escButton, tabButton, winButton, rawButton).forEach { secondaryRow.addView(it) }
         moreButton.text = "More"
         moreButton.setOnClickListener {
             hapticTap(moreButton)
@@ -382,7 +386,7 @@ class ViewerScreen(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(Studio.dp(activity, 4), Studio.dp(activity, 4), Studio.dp(activity, 4), Studio.dp(activity, 4))
         }
-        listOf(modeButton, ctrlButton, altButton, winButton, qualityButton, kbdButton, moreButton)
+        listOf(modeButton, ctrlButton, altButton, qualityButton, kbdButton, moreButton)
             .forEach { primaryRow.addView(it) }
 
         // A real vertical dock: its measured height drives updateVideoLayout(),
@@ -494,7 +498,7 @@ class ViewerScreen(
     private fun updateQualityButton() {
         qualityButton.text = quality.shortLabel
         qualityButton.contentDescription = "Stream quality: ${quality.label}. Tap to change."
-        qualityButton.stateDescription = quality.label
+        setStateDescription(qualityButton, quality.label)
         val reduced = quality != StreamQuality.FULL
         qualityButton.setTextColor(if (reduced) Studio.WARN else Studio.INK)
         qualityButton.background = Studio.rippled(
@@ -513,7 +517,7 @@ class ViewerScreen(
         val trackpad = inputMode == InputMode.TRACKPAD
         modeButton.text = if (trackpad) "Trackpad" else "Touch"
         modeButton.isSelected = trackpad
-        modeButton.stateDescription = if (trackpad) "Trackpad" else "Touch"
+        setStateDescription(modeButton, if (trackpad) "Trackpad" else "Touch")
         modeButton.contentDescription =
             "Input mode: ${if (trackpad) "Trackpad" else "Touch"}, tap to switch to ${if (trackpad) "Touch" else "Trackpad"}"
         modeButton.setTextColor(if (trackpad) Studio.ON_SEL else Studio.INK)
@@ -527,8 +531,16 @@ class ViewerScreen(
     private fun updateMoreButton(expanded: Boolean) {
         moreButton.text = if (expanded) "Less" else "More"
         moreButton.isSelected = expanded
-        moreButton.stateDescription = if (expanded) "expanded" else "collapsed"
+        setStateDescription(moreButton, if (expanded) "expanded" else "collapsed")
         moreButton.contentDescription = "More controls, ${if (expanded) "expanded" else "collapsed"}"
+    }
+
+    /** `View.setStateDescription` is API 30+; on older supported APIs the
+     *  contentDescription/isSelected pair above still carries the state. */
+    private fun setStateDescription(view: View, description: CharSequence?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            view.stateDescription = description
+        }
     }
 
     private fun styleToolButton(button: Button) {
@@ -657,9 +669,15 @@ class ViewerScreen(
         when (event) {
             is BridgeEvent.Topology -> {
                 monitors = event.monitors
-                activeMonitorId = monitors.firstOrNull { it.monitorId == event.activeMonitorId }?.monitorId
-                    ?: monitors.firstOrNull()?.monitorId
-                    ?: activeMonitorId
+                // Preserve the user's monitor across auto-reconnect when it
+                // still exists in the new topology; otherwise follow the host.
+                activeMonitorId = MonitorChoice.resolve(
+                    previous = activeMonitorId,
+                    active = event.activeMonitorId,
+                    hasSelection = hasMonitorSelection,
+                    monitors = monitors,
+                )
+                if (monitors.isNotEmpty()) hasMonitorSelection = true
                 updateMonitorPill()
                 applyStreamQuality()
             }
@@ -751,7 +769,7 @@ class ViewerScreen(
             "MON ${index + 1}/${monitors.size}"
         }
         monitorPill.text = label
-        monitorPill.stateDescription = label
+        setStateDescription(monitorPill, label)
         monitorPill.contentDescription = "Switch monitor, current $label"
     }
 
@@ -763,6 +781,7 @@ class ViewerScreen(
         val current = monitors.indexOfFirst { it.monitorId == activeMonitorId }.coerceAtLeast(0)
         val next = monitors[(current + 1) % monitors.size]
         activeMonitorId = next.monitorId
+        hasMonitorSelection = true
         updateMonitorPill()
         applyStreamQuality()
         RustmoteBridge.sendPli(activeMonitorId, 0)
@@ -826,7 +845,7 @@ class ViewerScreen(
     private fun styleActive(button: Button, label: String, active: Boolean) {
         button.text = if (active) "$label ·" else label
         button.isSelected = active
-        button.stateDescription = if (active) "on" else "off"
+        setStateDescription(button, if (active) "on" else "off")
         button.contentDescription = "$label modifier, ${if (active) "on" else "off"}"
         button.setTextColor(if (active) Studio.ON_SEL else Studio.INK)
         button.background = Studio.rippled(

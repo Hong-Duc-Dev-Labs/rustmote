@@ -69,6 +69,10 @@ object HostEventBus : RustmoteBridge.Listener {
     @Volatile
     var pendingCapture: BridgeEvent.CaptureRequest? = null
 
+    /** Latest BitrateHint from the viewer; survives until capture starts or the session ends. */
+    @Volatile
+    var pendingBitrateKbps: Int = 0
+
     @Volatile
     var lastError: String = ""
 
@@ -113,7 +117,11 @@ object HostEventBus : RustmoteBridge.Listener {
                 if (imeEvents.isNotEmpty()) ime?.onImeEvents(imeEvents)
             }
             is BridgeEvent.Pli -> ScreenCaptureService.requestSyncFrame()
-            is BridgeEvent.Bitrate -> ScreenCaptureService.setBitrate(event.targetKbps)
+            is BridgeEvent.Bitrate -> {
+                val kbps = CaptureGeometry.clampBitrate(event.targetKbps)
+                pendingBitrateKbps = kbps
+                ScreenCaptureService.setBitrate(kbps)
+            }
             is BridgeEvent.Session -> {
                 val connected = SessionGate.onSession(event.kind)
                 if (connected) {
@@ -123,6 +131,7 @@ object HostEventBus : RustmoteBridge.Listener {
                     pendingSession = 0L
                     if (context != null) HostRequestNotifier.cancel(context)
                     pendingCapture = null
+                    pendingBitrateKbps = 0
                     ScreenCaptureService.stopCapture()
                     val dropInput = Runnable {
                         accessibility?.onSessionDisconnected()

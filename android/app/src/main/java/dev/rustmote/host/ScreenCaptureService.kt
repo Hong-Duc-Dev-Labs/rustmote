@@ -58,6 +58,7 @@ class ScreenCaptureService : Service() {
         const val EXTRA_FPS = "fps"
         const val EXTRA_MAX_WIDTH = "max_width"
         const val EXTRA_MAX_HEIGHT = "max_height"
+        const val EXTRA_BITRATE_KBPS = "bitrate_kbps"
         private const val CHANNEL_ID = "rustmote_capture"
         private const val NOTIFICATION_ID = 1002
         private const val RECONFIGURE_DEBOUNCE_MS = 180L
@@ -197,6 +198,9 @@ class ScreenCaptureService : Service() {
             val newMaxWidth = intent.getIntExtra(EXTRA_MAX_WIDTH, maxWidth)
             val newMaxHeight = intent.getIntExtra(EXTRA_MAX_HEIGHT, maxHeight)
             val newFps = intent.getIntExtra(EXTRA_FPS, fps).coerceIn(1, 120)
+            intent.getIntExtra(EXTRA_BITRATE_KBPS, 0)
+                .takeIf { it > 0 }
+                ?.let(::applyBitrateOnMain)
             if (newMaxWidth != maxWidth || newMaxHeight != maxHeight || newFps != fps) {
                 maxWidth = newMaxWidth
                 maxHeight = newMaxHeight
@@ -229,6 +233,10 @@ class ScreenCaptureService : Service() {
         fps = intent.getIntExtra(EXTRA_FPS, CaptureGeometry.DEFAULT_FPS).coerceIn(1, 120)
         maxWidth = intent.getIntExtra(EXTRA_MAX_WIDTH, 0)
         maxHeight = intent.getIntExtra(EXTRA_MAX_HEIGHT, 0)
+        bitrateKbps = intent.getIntExtra(EXTRA_BITRATE_KBPS, 0)
+            .takeIf { it > 0 }
+            ?.let(CaptureGeometry::clampBitrate)
+            ?: CaptureGeometry.DEFAULT_BITRATE_KBPS
 
         // Android 14-16: foreground service type MUST be active before
         // getMediaProjection(), and the notification must exist first.
