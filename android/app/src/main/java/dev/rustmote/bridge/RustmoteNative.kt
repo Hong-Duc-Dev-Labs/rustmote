@@ -86,6 +86,8 @@ object RustmoteNative {
         lossPpm: Int,
     ): Int
     @JvmStatic external fun nativeSendPli(monitorId: Int, lastGoodFrameId: Int): Int
+    @JvmStatic external fun nativeSendClipboardText(text: String): Int
+    @JvmStatic external fun nativeDisconnectHostSession(): Int
     @JvmStatic external fun nativeSendVirtualDisplayRequest(
         width: Int,
         height: Int,

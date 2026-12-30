@@ -11,6 +11,7 @@ import dev.rustmote.bridge.RustmoteBridge
 import dev.rustmote.bridge.SessionKind
 import dev.rustmote.bridge.RustmoteNative
 import dev.rustmote.media.AudioState
+import dev.rustmote.ui.ClipboardText
 
 /** Tracks foreground activities for Android 14+ background FGS launch checks. */
 object AppVisibility {
@@ -73,6 +74,10 @@ object HostEventBus : RustmoteBridge.Listener {
     @Volatile
     var pendingBitrateKbps: Int = 0
 
+    /** Host-side input gate toggled from HostScreen; video/clipboard keep flowing. */
+    @Volatile
+    var inputPaused: Boolean = false
+
     @Volatile
     var lastError: String = ""
 
@@ -84,6 +89,16 @@ object HostEventBus : RustmoteBridge.Listener {
         if (attached) return
         appContext = context.applicationContext
         attached = true
+    }
+
+    /** Pause/resume remote control for the active host session. */
+    fun setHostInputPaused(paused: Boolean) {
+        inputPaused = paused
+        if (paused) {
+            // Release any in-flight touch/key gesture immediately so a paused
+            // viewer cannot leave a finger or pointer stuck down.
+            accessibility?.onSessionDisconnected()
+        }
     }
 
     override fun onBridgeEvent(event: BridgeEvent) {
@@ -108,8 +123,13 @@ object HostEventBus : RustmoteBridge.Listener {
                     if (Looper.myLooper() == Looper.getMainLooper()) launch.run() else mainHandler.post(launch)
                 }
             }
+            is BridgeEvent.Clipboard -> {
+                val ctx = context ?: return
+                if (!captureActive) return
+                mainHandler.post { ClipboardText.write(ctx, event.text) }
+            }
             is BridgeEvent.InputBatch -> {
-                if (!SessionGate.allowsInput() || !captureActive ||
+                if (!SessionGate.allowsInput() || inputPaused || !captureActive ||
                     !AudioState(RustmoteNative.nativeAudioState()).ownsProjection(captureSession)) return
                 val pointerEvents = event.events.filter { it !is InputEvent.Ime }
                 if (pointerEvents.isNotEmpty()) accessibility?.onInputEvents(pointerEvents)
@@ -125,8 +145,10 @@ object HostEventBus : RustmoteBridge.Listener {
             is BridgeEvent.Session -> {
                 val connected = SessionGate.onSession(event.kind)
                 if (connected) {
+                    inputPaused = false
                     reportCurrentDisplay()
                 } else {
+                    inputPaused = false
                     captureSession = 0L
                     pendingSession = 0L
                     if (context != null) HostRequestNotifier.cancel(context)

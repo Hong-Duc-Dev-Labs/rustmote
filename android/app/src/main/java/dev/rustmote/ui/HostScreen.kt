@@ -42,8 +42,17 @@ class HostScreen(private val activity: MainActivity) {
     private val pinText = TextView(activity)
     private val permsText = TextView(activity)
     private val capturePrompt = LinearLayout(activity)
+    private val sessionCard = LinearLayout(activity)
+    private val sessionTitle = TextView(activity)
+    private val sessionDetail = TextView(activity)
+    private lateinit var pauseInputButton: Button
+    private lateinit var clipButton: Button
+    private lateinit var disconnectButton: Button
 
     private var hosting = false
+    private var connected = false
+    private var connectedPeer = ""
+    private var inputPaused = false
 
     /** The manifest keeps the activity alive across rotation, so the QR side
      *  is recomputed on configuration changes instead of freezing at open. */
@@ -131,6 +140,61 @@ class HostScreen(private val activity: MainActivity) {
         }
         content.addView(statusCard, Studio.wideParams(activity, 0, 10))
 
+        // Active viewer card: appears only while a PC holds a live host session.
+        sessionCard.apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(Studio.dp(activity, 16), Studio.dp(activity, 14), Studio.dp(activity, 16), Studio.dp(activity, 14))
+            background = Studio.rounded(activity, Studio.TILE, 18f, Studio.EDGE, 1f)
+            visibility = View.GONE
+        }
+        sessionCard.addView(Studio.sectionHeader(activity, "Active viewer"))
+        sessionTitle.apply {
+            setTextColor(Studio.INK)
+            textSize = 15f
+            typeface = Studio.sans(activity, Studio.WEIGHT_SEMIBOLD)
+            setPadding(0, Studio.dp(activity, 2), 0, 0)
+        }
+        sessionCard.addView(sessionTitle)
+        sessionDetail.apply {
+            setTextColor(Studio.MUTE)
+            textSize = 12f
+            typeface = Studio.sans(activity)
+            setPadding(0, Studio.dp(activity, 3), 0, Studio.dp(activity, 8))
+        }
+        sessionCard.addView(sessionDetail)
+        pauseInputButton = Studio.compactButton(activity, "Pause input") {
+            inputPaused = !inputPaused
+            HostEventBus.setHostInputPaused(inputPaused)
+            refresh()
+        }
+        clipButton = Studio.compactButton(activity, "Send clipboard") { sendClipboardToPc() }.apply {
+            contentDescription = "Send phone clipboard to PC"
+        }
+        val sessionActions = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        sessionActions.addView(
+            pauseInputButton,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginEnd = Studio.dp(activity, 4)
+            },
+        )
+        sessionActions.addView(
+            clipButton,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        sessionCard.addView(sessionActions)
+        disconnectButton = Studio.dangerButton(activity, "Disconnect viewer") {
+            if (!RustmoteBridge.disconnectHostSession()) {
+                toast("Disconnect failed: ${RustmoteBridge.lastError.ifBlank { "no active session" }}")
+            } else {
+                statusText.text = "Disconnecting viewer…"
+            }
+        }
+        sessionCard.addView(disconnectButton)
+        content.addView(sessionCard, Studio.wideParams(activity, 0, 10))
+
         // Host controls card.
         val controlsCard = Studio.card(activity).apply {
             addView(Studio.sectionHeader(activity, "Host controls"))
@@ -147,6 +211,10 @@ class HostScreen(private val activity: MainActivity) {
                     if (hosting) {
                         RustmoteBridge.stopHost()
                         hosting = false
+                        connected = false
+                        connectedPeer = ""
+                        inputPaused = false
+                        HostEventBus.setHostInputPaused(false)
                         pairBox.visibility = View.GONE
                         statusText.text = "Host stopped."
                     } else {
@@ -382,6 +450,44 @@ class HostScreen(private val activity: MainActivity) {
         } else {
             View.GONE
         }
+        sessionCard.visibility = if (connected) View.VISIBLE else View.GONE
+        if (connected) {
+            val peer = connectedPeer.ifBlank { "PC" }
+            statusText.text = if (inputPaused) {
+                "Paired PC connected: $peer · input paused"
+            } else {
+                "Paired PC connected: $peer"
+            }
+            sessionTitle.text = connectedPeer.ifBlank { "Paired PC" }
+            sessionDetail.text = if (inputPaused) {
+                "Screen shared · input paused (view-only)"
+            } else {
+                "Screen shared · control active"
+            }
+            pauseInputButton.text = if (inputPaused) "Resume input" else "Pause input"
+            pauseInputButton.contentDescription =
+                if (inputPaused) "Resume remote input" else "Pause remote input"
+            pauseInputButton.isSelected = inputPaused
+            pauseInputButton.setTextColor(if (inputPaused) Studio.WARN else Studio.INK)
+            pauseInputButton.background = Studio.rippled(
+                activity,
+                if (inputPaused) Studio.WARN_SOFT else Studio.CTL,
+                999f,
+            )
+        }
+    }
+
+    private fun sendClipboardToPc() {
+        val text = ClipboardText.read(activity)
+        if (text.isEmpty()) {
+            toast("Phone clipboard is empty")
+            return
+        }
+        if (RustmoteBridge.sendClipboardText(text)) {
+            statusText.text = "Clipboard sent to PC (${text.length} chars)"
+        } else {
+            toast("Send clipboard failed: ${RustmoteBridge.lastError.ifBlank { "no active session" }}")
+        }
     }
 
     fun onEvent(event: BridgeEvent) {
@@ -407,10 +513,27 @@ class HostScreen(private val activity: MainActivity) {
                 if (event.state == BridgeState.HOSTING) hosting = true
                 if (event.state == BridgeState.IDLE && hosting) statusText.text = "Host idle."
                 if (event.state == BridgeState.CONNECTED) statusText.text = "Paired PC connected."
-                if (event.state == BridgeState.DISCONNECTED) statusText.text = "Paired PC disconnected."
+                if (event.state == BridgeState.DISCONNECTED) {
+                    statusText.text = "Paired PC disconnected."
+                    connected = false
+                    connectedPeer = ""
+                    inputPaused = false
+                    HostEventBus.setHostInputPaused(false)
+                }
                 refresh()
             }
             is BridgeEvent.Session -> {
+                if (hosting && event.kind == SessionKind.CONNECTED) {
+                    connected = true
+                    connectedPeer = event.detail.ifBlank { "PC" }
+                    inputPaused = false
+                    HostEventBus.setHostInputPaused(false)
+                } else if (event.kind == SessionKind.DISCONNECTED) {
+                    connected = false
+                    connectedPeer = ""
+                    inputPaused = false
+                    HostEventBus.setHostInputPaused(false)
+                }
                 statusText.text = if (event.kind == SessionKind.CONNECTED) {
                     "Paired PC connected: ${event.detail.ifBlank { "PC" }}"
                 } else {

@@ -1,7 +1,5 @@
 package dev.rustmote.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Color
 import android.os.Build
@@ -366,9 +364,13 @@ class ViewerScreen(
         val escButton = dockButton("Esc") { sendRawKey(HidUsage.ESCAPE, false, false, false, false) }
         val tabButton = dockButton("Tab") { sendRawKey(HidUsage.TAB, false, false, false, false) }
         val kbdButton = dockButton("Kbd") { showKeyboard() }
+        val clipButton = dockButton("Clip") { sendClipboardToPc() }.apply {
+            contentDescription = "Send phone clipboard to PC"
+        }
         // Win is less frequently used than Ctrl/Alt: keep it in the secondary
         // tier so six primary buttons stay >=48dp wide even on 320dp phones.
-        listOf(escButton, tabButton, winButton, rawButton).forEach { secondaryRow.addView(it) }
+        listOf(escButton, tabButton, winButton, rawButton, clipButton)
+            .forEach { secondaryRow.addView(it) }
         moreButton.text = "More"
         moreButton.setOnClickListener {
             hapticTap(moreButton)
@@ -695,11 +697,11 @@ class ViewerScreen(
             }
             is BridgeEvent.CursorPos -> cursorOverlay.update(event.xNorm, event.yNorm)
             is BridgeEvent.Clipboard -> {
-                runCatching {
-                    val clipboard = activity.getSystemService(ClipboardManager::class.java)
-                    clipboard?.setPrimaryClip(ClipData.newPlainText("Rustmote", event.text))
+                statusText.text = if (ClipboardText.write(activity, event.text)) {
+                    "Clipboard from PC (${event.text.length} chars)"
+                } else {
+                    "Clipboard write failed"
                 }
-                statusText.text = "Clipboard from PC (${event.text.length} chars)"
             }
             is BridgeEvent.Session -> {
                 if (event.kind == SessionKind.CONNECTED) {
@@ -785,6 +787,19 @@ class ViewerScreen(
         updateMonitorPill()
         applyStreamQuality()
         RustmoteBridge.sendPli(activeMonitorId, 0)
+    }
+
+    private fun sendClipboardToPc() {
+        val text = ClipboardText.read(activity)
+        if (text.isEmpty()) {
+            statusText.text = "Phone clipboard is empty"
+            return
+        }
+        statusText.text = if (RustmoteBridge.sendClipboardText(text)) {
+            "Clipboard sent to PC (${text.length} chars)"
+        } else {
+            "Send clipboard failed: ${RustmoteBridge.lastError.ifBlank { "no active session" }}"
+        }
     }
 
     private fun sendRawKey(

@@ -710,6 +710,37 @@ pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendPli(
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendClipboardText(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+) -> jint {
+    jni_try!(-1, {
+        let bridge = get_bridge()?;
+        let text = jstr(&mut env, &text)?;
+        if text.is_empty() {
+            return Err("clipboard is empty".to_string());
+        }
+        bridge.send_clipboard_text(&text)?;
+        Ok(0)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeDisconnectHostSession(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jint {
+    jni_try!(-1, {
+        if get_bridge()?.disconnect_host_session() {
+            Ok(0)
+        } else {
+            Err("no active host session".to_string())
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_rustmote_bridge_RustmoteNative_nativeSendVirtualDisplayRequest(
     _env: JNIEnv,
     _class: JClass,

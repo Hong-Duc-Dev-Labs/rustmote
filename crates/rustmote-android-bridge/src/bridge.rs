@@ -17,13 +17,14 @@ use iroh::protocol::Router;
 use iroh::{EndpointId, SecretKey, TransportAddr};
 use rustmote_core::{PeerPermissions, SessionRole};
 use rustmote_transport::file_transfer::{DirectorySink, ReceivePolicy, TransferHub};
+use rustmote_transport::session::CLOSE_DECLINED;
 use rustmote_transport::session_audio::{DatagramPump, SessionAudio};
 use rustmote_media::{
     FrameReassembler, PushOutcome, ReassemblerConfig, VideoPacketizer, nal_unit_type, split_annex_b,
 };
 use rustmote_proto::{
-    ControlMsg, CursorPosPayload, Datagram, DatagramKind, HostCapabilities, Orientation, OsKind,
-    PositionHint, PROTO_VERSION,
+    ControlMsg, CursorPosPayload, Datagram, DatagramKind, HostCapabilities, MAX_CLIPBOARD_BYTES,
+    Orientation, OsKind, PositionHint, PROTO_VERSION,
 };
 use rustmote_transport::{
     ALPN_PAIR, ALPN_SESSION, AcceptedSession, AclStore, PairApprovalRequest, PairModeKind,
@@ -141,10 +142,14 @@ struct Outgoing {
 }
 
 impl Outgoing {
-    fn close(mut self, reason: &str) {
+    fn close(self, reason: &str) {
+        self.close_with_code(0, reason);
+    }
+
+    fn close_with_code(mut self, code: u32, reason: &str) {
         let _ = self.close_tx.send(true);
         if let Some(conn) = self.conn.take() {
-            conn.close(VarInt::from_u32(0), reason.as_bytes());
+            conn.close(VarInt::from_u32(code), reason.as_bytes());
         }
     }
 }
@@ -176,6 +181,7 @@ pub struct Shared {
     pub approvals: Mutex<HashMap<u64, oneshot::Sender<Option<PeerPermissions>>>>,
     next_request_id: AtomicU64,
     next_batch_seq: AtomicU64,
+    clipboard_seq: AtomicU64,
     pub acl: Arc<RwLock<AclStore>>,
     /// Auxiliary QUIC file streams for the single active session.
     transfers: TransferHub,
@@ -198,6 +204,7 @@ impl Shared {
             approvals: Mutex::new(HashMap::new()),
             next_request_id: AtomicU64::new(0),
             next_batch_seq: AtomicU64::new(0),
+            clipboard_seq: AtomicU64::new(0),
             acl,
             transfers: TransferHub::default(),
             transfer_session: Mutex::new(None),
@@ -414,6 +421,31 @@ impl Shared {
             .is_some_and(|out| out.control_tx.send(msg).is_ok())
     }
 
+    /// Queue one clipboard payload on the active session (viewer or host).
+    /// Empty/oversized payloads are rejected before touching the control stream.
+    pub fn send_clipboard_text(&self, text: &str) -> Result<(), String> {
+        if text.is_empty() {
+            return Err("clipboard is empty".to_string());
+        }
+        if text.len() > MAX_CLIPBOARD_BYTES {
+            return Err(format!(
+                "clipboard too large: {} bytes (limit {MAX_CLIPBOARD_BYTES})",
+                text.len()
+            ));
+        }
+        let guard = self.outgoing.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(out) = guard.as_ref() else {
+            return Err("no active session".to_string());
+        };
+        let seq = self.clipboard_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        out.control_tx
+            .send(ControlMsg::ClipboardText {
+                seq,
+                utf8: text.to_string(),
+            })
+            .map_err(|_| "session closed".to_string())
+    }
+
     pub fn next_request_id(&self) -> u64 {
         self.next_request_id.fetch_add(1, Ordering::Relaxed) + 1
     }
@@ -477,11 +509,26 @@ impl Shared {
         self.close_matching(|_| true, reason);
     }
 
+    /// End the active Android-host session with a deliberate rejection code so
+    /// a PC viewer's auto-reconnect stops instead of dialing again.
+    pub fn close_host_session(&self, reason: &str) -> bool {
+        self.close_matching_with_code(|out| out.frame_tx.is_some(), CLOSE_DECLINED, reason)
+    }
+
     fn close_matching(&self, matches: impl FnOnce(&Outgoing) -> bool, reason: &str) -> bool {
+        self.close_matching_with_code(matches, 0, reason)
+    }
+
+    fn close_matching_with_code(
+        &self,
+        matches: impl FnOnce(&Outgoing) -> bool,
+        code: u32,
+        reason: &str,
+    ) -> bool {
         let mut guard = self.outgoing.lock().unwrap_or_else(|p| p.into_inner());
         if !guard.as_ref().is_some_and(matches) { return false; }
         if let Some(old) = guard.take() {
-            old.close(reason);
+            old.close_with_code(code, reason);
             self.push(Event::Session { kind: SESSION_DISCONNECTED, detail: String::new() });
         }
         true
@@ -1194,6 +1241,14 @@ impl AppBridge {
         self.shared.close_matching(|out| out.id == session_id && out.frame_tx.is_some(), "capture stopped");
     }
 
+    pub fn disconnect_host_session(&self) -> bool {
+        self.shared.close_host_session("disconnected by host")
+    }
+
+    pub fn send_clipboard_text(&self, text: &str) -> Result<(), String> {
+        self.shared.send_clipboard_text(text)
+    }
+
     /// Queue one Annex-B access unit from the Android `MediaCodec` encoder.
     ///
     /// Full-frame channels drop non-config frames (the viewer's PLI recovers),
@@ -1707,7 +1762,9 @@ async fn run_host_session(shared: Arc<Shared>, session: AcceptedSession) {
     }
 
     let was_active = shared.clear_outgoing(session_id);
-    conn.close(VarInt::from_u32(0), b"closed");
+    if !*close_rx.borrow() {
+        conn.close(VarInt::from_u32(0), b"closed");
+    }
     if was_active {
         shared.push(Event::Session {
             kind: SESSION_DISCONNECTED,
@@ -2305,6 +2362,87 @@ mod tests {
         let mut large = vec![0u8; 128 * 1024];
         let written = queue.drain_into(&mut large);
         assert_eq!(written, 3 + 65_535);
+    }
+
+    #[test]
+    fn clipboard_send_uses_active_outgoing_and_rejects_oversized() {
+        let (shared, peer) = test_shared_with_peer(PeerPermissions::ALL);
+        assert!(shared.send_clipboard_text("").is_err());
+        assert!(shared.send_clipboard_text("no session").is_err());
+
+        let (control_tx, mut control_rx) = mpsc::unbounded_channel();
+        let (close_tx, _close_rx) = watch::channel(false);
+        shared.set_outgoing(Outgoing {
+            id: 101,
+            peer_id: Some(peer),
+            control_tx,
+            frame_tx: None,
+            close_tx,
+            conn: None,
+        });
+
+        let text = "Tiếng Việt có dấu";
+        shared.send_clipboard_text(text).unwrap();
+        match control_rx.try_recv().unwrap() {
+            ControlMsg::ClipboardText { seq, utf8 } => {
+                assert_eq!(seq, 1);
+                assert_eq!(utf8, text);
+            }
+            other => panic!("expected clipboard message, got {other:?}"),
+        }
+
+        let oversized = "x".repeat(MAX_CLIPBOARD_BYTES + 1);
+        let error = shared.send_clipboard_text(&oversized).unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+        assert!(control_rx.try_recv().is_err(), "oversized payload must not reach the wire");
+
+        shared.send_clipboard_text("second").unwrap();
+        match control_rx.try_recv().unwrap() {
+            ControlMsg::ClipboardText { seq, utf8 } => {
+                assert_eq!(seq, 2);
+                assert_eq!(utf8, "second");
+            }
+            other => panic!("expected clipboard message, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn close_host_session_ignores_viewer_and_closes_host_outgoing() {
+        let (shared, peer) = test_shared_with_peer(PeerPermissions::ALL);
+
+        // Viewer outgoing (frame_tx = None) must not be closed by host kick.
+        let (viewer_close_tx, viewer_close_rx) = watch::channel(false);
+        let (viewer_control_tx, _viewer_control_rx) = mpsc::unbounded_channel();
+        shared.set_outgoing(Outgoing {
+            id: 201,
+            peer_id: Some(peer),
+            control_tx: viewer_control_tx,
+            frame_tx: None,
+            close_tx: viewer_close_tx,
+            conn: None,
+        });
+        assert!(!shared.close_host_session("disconnected by host"));
+        assert!(!*viewer_close_rx.borrow());
+        assert!(shared.clear_outgoing(201));
+
+        // Host outgoing (frame_tx = Some) is closed and emits Session::Disconnected.
+        let (host_close_tx, host_close_rx) = watch::channel(false);
+        let (host_control_tx, _host_control_rx) = mpsc::unbounded_channel();
+        let (frame_tx, _frame_rx) = mpsc::channel::<EncodedFrame>(1);
+        shared.set_outgoing(Outgoing {
+            id: 202,
+            peer_id: Some(peer),
+            control_tx: host_control_tx,
+            frame_tx: Some(frame_tx),
+            close_tx: host_close_tx,
+            conn: None,
+        });
+        let _ = drain_events(&shared);
+        assert!(shared.close_host_session("disconnected by host"));
+        assert!(*host_close_rx.borrow());
+        assert!(shared.outgoing.lock().unwrap().is_none());
+        let events = drain_events(&shared);
+        assert!(events.len() >= EVENT_RECORD_OVERHEAD);
     }
 
     fn sample_frame(frame_id: u32, data: Vec<u8>) -> rustmote_media::AssembledFrame {

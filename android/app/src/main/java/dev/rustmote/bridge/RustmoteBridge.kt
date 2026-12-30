@@ -165,6 +165,14 @@ object RustmoteBridge {
     fun sendPli(monitorId: Int, lastGoodFrameId: Int = 0): Boolean =
         call { RustmoteNative.nativeSendPli(monitorId, lastGoodFrameId) } == 0
 
+    /** Sends UTF-8 clipboard text to the active session peer (viewer or host). */
+    fun sendClipboardText(text: String): Boolean =
+        call { RustmoteNative.nativeSendClipboardText(text) } == 0
+
+    /** Ends an active Android-host session; PC auto-reconnect treats it as rejected. */
+    fun disconnectHostSession(): Boolean =
+        call { RustmoteNative.nativeDisconnectHostSession() } == 0
+
     /** Requests/updates the host virtual display (orientation 0..3 matches ControlMsg::Orientation). */
     fun sendVirtualDisplayRequest(
         width: Int,
