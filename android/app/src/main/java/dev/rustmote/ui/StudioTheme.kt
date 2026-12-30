@@ -1,6 +1,8 @@
 package dev.rustmote.ui
 
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.res.ColorStateList
@@ -16,6 +18,9 @@ import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.widget.Button
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import dev.rustmote.android.R
@@ -224,11 +229,109 @@ object Studio {
         background = rounded(context, TILE, 18f, EDGE, 1f)
     }
 
-    fun sectionHeader(context: Context, label: String): LinearLayout =
+    fun icon(
+        context: Context,
+        iconRes: Int,
+        sizeDp: Int = 20,
+        tint: Int = INK,
+    ): ImageView = ImageView(context).apply {
+        setImageResource(iconRes)
+        setColorFilter(tint)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        layoutParams = LinearLayout.LayoutParams(dp(context, sizeDp), dp(context, sizeDp))
+    }
+
+    /** Kubai line icon centered in a rounded tonal tile. */
+    fun iconBadge(
+        context: Context,
+        iconRes: Int,
+        tint: Int = INK,
+        fill: Int = CTL,
+        sizeDp: Int = 36,
+    ): FrameLayout = FrameLayout(context).apply {
+        background = rounded(context, fill, sizeDp * 0.32f)
+        layoutParams = LinearLayout.LayoutParams(dp(context, sizeDp), dp(context, sizeDp))
+        val iconDp = (sizeDp * 0.52f).roundToInt()
+        addView(
+            icon(context, iconRes, iconDp, tint),
+            FrameLayout.LayoutParams(dp(context, iconDp), dp(context, iconDp), Gravity.CENTER),
+        )
+    }
+
+    fun iconButton(
+        context: Context,
+        iconRes: Int,
+        description: String,
+        tint: Int = INK,
+        fill: Int = CTL,
+        sizeDp: Int = 48,
+        onClick: () -> Unit,
+    ): ImageButton = ImageButton(context).apply {
+        setImageResource(iconRes)
+        setColorFilter(tint)
+        scaleType = ImageView.ScaleType.FIT_CENTER
+        contentDescription = description
+        setPadding(dp(context, 12), dp(context, 12), dp(context, 12), dp(context, 12))
+        minimumWidth = 0
+        minimumHeight = 0
+        background = rippled(context, fill, 999f)
+        layoutParams = LinearLayout.LayoutParams(dp(context, sizeDp), dp(context, sizeDp))
+        setOnClickListener { onClick() }
+    }
+
+    /** Set start/end compound icons with one shared tint. `0` clears a slot. */
+    fun applyIcons(
+        context: Context,
+        view: TextView,
+        startRes: Int,
+        endRes: Int = 0,
+        tint: Int = INK,
+    ) {
+        if (startRes == 0 && endRes == 0) {
+            view.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, 0, 0)
+            return
+        }
+        view.setCompoundDrawablesRelativeWithIntrinsicBounds(startRes, 0, endRes, 0)
+        view.compoundDrawableTintList = ColorStateList.valueOf(tint)
+        view.compoundDrawablePadding = dp(context, 8)
+    }
+
+    fun applyLeadingIcon(context: Context, view: TextView, iconRes: Int?, tint: Int) =
+        applyIcons(context, view, iconRes ?: 0, 0, tint)
+
+    /** Icon above the label: used by mode tabs and the viewer's icon dock. */
+    fun applyTopIcon(context: Context, view: TextView, iconRes: Int?, tint: Int) {
+        if (iconRes == null) {
+            view.setCompoundDrawablesRelativeWithIntrinsicBounds(0, 0, 0, 0)
+            return
+        }
+        view.setCompoundDrawablesRelativeWithIntrinsicBounds(0, iconRes, 0, 0)
+        view.compoundDrawableTintList = ColorStateList.valueOf(tint)
+        view.compoundDrawablePadding = dp(context, 3)
+    }
+
+    fun copyText(context: Context, label: String, value: String): Boolean {
+        if (value.isEmpty()) return false
+        return runCatching {
+            context.getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText(label, value))
+        }.isSuccess
+    }
+
+    fun sectionHeader(context: Context, label: String, iconRes: Int? = null): LinearLayout =
         LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(context, 6), 0, dp(context, 8))
+            if (iconRes != null) {
+                addView(
+                    icon(context, iconRes, 16, MUTE),
+                    LinearLayout.LayoutParams(dp(context, 16), dp(context, 16)).apply {
+                        marginEnd = dp(context, 8)
+                    },
+                )
+            }
             addView(
                 TextView(context).apply {
                     text = label
@@ -294,40 +397,173 @@ object Studio {
             layoutParams = LinearLayout.LayoutParams(dp(context, sizeDp), dp(context, sizeDp))
         }
 
-    fun primaryButton(context: Context, label: String, onClick: () -> Unit): Button =
-        button(context, label, COMMIT, ON_COMMIT, 999f, onClick)
+    fun primaryButton(
+        context: Context,
+        label: String,
+        iconRes: Int? = null,
+        onClick: () -> Unit,
+    ): Button = button(context, label, iconRes, COMMIT, ON_COMMIT, 999f, onClick)
 
-    fun secondaryButton(context: Context, label: String, onClick: () -> Unit): Button =
-        button(context, label, CTL, INK, 999f, onClick)
+    fun secondaryButton(
+        context: Context,
+        label: String,
+        iconRes: Int? = null,
+        onClick: () -> Unit,
+    ): Button = button(context, label, iconRes, CTL, INK, 999f, onClick)
 
-    fun dangerButton(context: Context, label: String, onClick: () -> Unit): Button =
-        button(context, label, CTL, BAD, 999f, onClick)
+    fun dangerButton(
+        context: Context,
+        label: String,
+        iconRes: Int? = null,
+        onClick: () -> Unit,
+    ): Button = button(context, label, iconRes, CTL, BAD, 999f, onClick)
 
-    fun compactButton(context: Context, label: CharSequence, active: Boolean = false, onClick: () -> Unit): Button =
-        Button(context).apply {
-            text = label
-            textSize = 12f
-            isAllCaps = false
-            minWidth = dp(context, 48)
-            minimumWidth = dp(context, 48)
-            // 48dp: the accessibility minimum for a one-handed tap while driving
-            // a remote desktop; the visual pill still hugs its label.
-            minimumHeight = dp(context, 48)
-            stateListAnimator = null
-            setPadding(dp(context, 14), dp(context, 8), dp(context, 14), dp(context, 8))
-            setTextColor(if (active) ON_SEL else INK)
-            typeface = sans(context, WEIGHT_SEMIBOLD)
-            background = rippled(
-                context,
-                if (active) SEL else CTL,
-                999f,
+    fun compactButton(
+        context: Context,
+        label: CharSequence,
+        active: Boolean = false,
+        iconRes: Int? = null,
+        onClick: () -> Unit,
+    ): Button = Button(context).apply {
+        text = label
+        textSize = 12f
+        isAllCaps = false
+        minWidth = dp(context, 48)
+        minimumWidth = dp(context, 48)
+        // 48dp: the accessibility minimum for a one-handed tap while driving
+        // a remote desktop; the visual pill still hugs its label.
+        minimumHeight = dp(context, 48)
+        stateListAnimator = null
+        setPadding(dp(context, 14), dp(context, 8), dp(context, 14), dp(context, 8))
+        applyLeadingIcon(context, this, iconRes, if (active) ON_SEL else INK)
+        setTextColor(if (active) ON_SEL else INK)
+        typeface = sans(context, WEIGHT_SEMIBOLD)
+        background = rippled(
+            context,
+            if (active) SEL else CTL,
+            999f,
+        )
+        setOnClickListener { onClick() }
+    }
+
+    /** Segmented mode tab: icon above a single-line label, 56dp tall. */
+    fun toggleButton(
+        context: Context,
+        label: String,
+        iconRes: Int,
+        active: Boolean = false,
+        activeFill: Int = SEL,
+        onClick: () -> Unit,
+    ): Button = Button(context).apply {
+        text = label
+        textSize = 12f
+        isAllCaps = false
+        maxLines = 1
+        stateListAnimator = null
+        gravity = Gravity.CENTER
+        minWidth = 0
+        minimumWidth = 0
+        minimumHeight = dp(context, 56)
+        setPadding(dp(context, 6), dp(context, 4), dp(context, 6), dp(context, 4))
+        styleToggleButton(context, this, iconRes, active, activeFill)
+        setOnClickListener { onClick() }
+    }
+
+    fun styleToggleButton(
+        context: Context,
+        button: Button,
+        iconRes: Int,
+        active: Boolean,
+        activeFill: Int = SEL,
+        inactiveTint: Int = MUTE,
+    ) {
+        applyTopIcon(context, button, iconRes, if (active) ON_SEL else inactiveTint)
+        button.isSelected = active
+        button.setTextColor(if (active) ON_SEL else inactiveTint)
+        button.typeface = sans(context, if (active) WEIGHT_SEMIBOLD else WEIGHT_MEDIUM)
+        button.background = rippled(context, if (active) activeFill else Color.TRANSPARENT, 999f)
+    }
+
+    /** Full-width secondary row with a tonal icon, title, optional subtitle and chevron. */
+    fun navRow(
+        context: Context,
+        iconRes: Int,
+        title: String,
+        subtitle: String? = null,
+        onClick: () -> Unit,
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(context, 56)
+        setPadding(dp(context, 12), dp(context, 8), dp(context, 10), dp(context, 8))
+        isClickable = true
+        isFocusable = true
+        background = rippled(context, TILE, 16f, EDGE, 1f)
+        addView(
+            iconBadge(context, iconRes, INK, CTL, 34),
+            LinearLayout.LayoutParams(dp(context, 34), dp(context, 34)).apply {
+                marginEnd = dp(context, 12)
+            },
+        )
+        val textColumn = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(
+                TextView(context).apply {
+                    text = title
+                    textSize = 13.5f
+                    setTextColor(INK)
+                    typeface = sans(context, WEIGHT_SEMIBOLD)
+                },
             )
-            setOnClickListener { onClick() }
+            if (subtitle != null) {
+                addView(
+                    TextView(context).apply {
+                        text = subtitle
+                        textSize = 11.5f
+                        setTextColor(MUTE)
+                        typeface = sans(context)
+                    },
+                )
+            }
+        }
+        addView(
+            textColumn,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+        )
+        addView(
+            icon(context, R.drawable.ic_k_chevron_right, 18, MUTE),
+            LinearLayout.LayoutParams(dp(context, 18), dp(context, 18)),
+        )
+        setOnClickListener { onClick() }
+    }
+
+    /** Compact icon + caption chip used for capability summaries. */
+    fun featureChip(context: Context, iconRes: Int, label: String): LinearLayout =
+        LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(context, 8), dp(context, 5), dp(context, 10), dp(context, 5))
+            background = rounded(context, CTL, 999f)
+            addView(
+                icon(context, iconRes, 14, MUTE),
+                LinearLayout.LayoutParams(dp(context, 14), dp(context, 14)).apply {
+                    marginEnd = dp(context, 5)
+                },
+            )
+            addView(
+                TextView(context).apply {
+                    text = label
+                    textSize = 11f
+                    setTextColor(MUTE)
+                    typeface = sans(context, WEIGHT_MEDIUM)
+                },
+            )
         }
 
     private fun button(
         context: Context,
         label: String,
+        iconRes: Int?,
         fill: Int,
         fg: Int,
         radiusDp: Float,
@@ -336,10 +572,18 @@ object Studio {
         text = label
         textSize = 14f
         isAllCaps = false
+        maxLines = 2
+        ellipsize = android.text.TextUtils.TruncateAt.END
         stateListAnimator = null
-        gravity = Gravity.CENTER
-        minimumHeight = dp(context, 46)
-        setPadding(dp(context, 18), dp(context, 10), dp(context, 18), dp(context, 10))
+        gravity = if (iconRes != null) Gravity.CENTER_VERTICAL or Gravity.START else Gravity.CENTER
+        minimumHeight = dp(context, 48)
+        setPadding(
+            dp(context, if (iconRes != null) 14 else 18),
+            dp(context, 10),
+            dp(context, 18),
+            dp(context, 10),
+        )
+        applyLeadingIcon(context, this, iconRes, fg)
         setTextColor(fg)
         typeface = sans(context, WEIGHT_SEMIBOLD)
         background = rippled(context, fill, radiusDp)
@@ -360,6 +604,7 @@ object Studio {
         text: String = "",
         textSize: Float = 14f,
         multiLine: Boolean = false,
+        iconRes: Int? = null,
     ): EditText = EditText(context).apply {
         hint = hintText
         this.inputType = if (multiLine) {
@@ -374,7 +619,8 @@ object Studio {
         fontFeatureSettings = "tnum"
         setText(text)
         if (multiLine) minLines = 2
-        setPadding(dp(context, 14), dp(context, 12), dp(context, 14), dp(context, 12))
+        setPadding(dp(context, 12), dp(context, 12), dp(context, 14), dp(context, 12))
+        applyLeadingIcon(context, this, iconRes, MUTE)
         background = rounded(context, CTL, 10f, EDGE, 1f)
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,

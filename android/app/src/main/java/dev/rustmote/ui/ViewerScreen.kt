@@ -136,13 +136,13 @@ class ViewerScreen(
     /** Video width / height from the last VideoConfig; 0 until the stream sends one. */
     @Volatile
     private var videoAspect = 0f
-    private val modeButton = Button(activity)
+    private val modeButton = ImageButton(activity)
     private val rawButton = Button(activity)
     private val ctrlButton = Button(activity)
     private val altButton = Button(activity)
     private val winButton = Button(activity)
-    private val qualityButton = Button(activity)
-    private val moreButton = Button(activity)
+    private val qualityButton = ImageButton(activity)
+    private val moreButton = ImageButton(activity)
     private val imeBridge = AndroidImeBridge()
 
     private var monitors: List<MonitorInfo> = emptyList()
@@ -217,15 +217,16 @@ class ViewerScreen(
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
         monitorPill.apply {
-            text = "MON"
+            text = "1/1"
             textSize = 11f
             isAllCaps = false
+            gravity = Gravity.CENTER
             minWidth = 0
-            minimumWidth = 0
             minimumWidth = 0
             minimumHeight = Studio.dp(activity, 48)
             stateListAnimator = null
-            setPadding(Studio.dp(activity, 12), Studio.dp(activity, 8), Studio.dp(activity, 12), Studio.dp(activity, 8))
+            setPadding(Studio.dp(activity, 10), 0, Studio.dp(activity, 12), 0)
+            Studio.applyLeadingIcon(activity, this, R.drawable.ic_k_monitor, Studio.INK)
             setTextColor(Studio.INK)
             typeface = Studio.mono(activity, Studio.WEIGHT_SEMIBOLD)
             fontFeatureSettings = "tnum"
@@ -303,13 +304,13 @@ class ViewerScreen(
             },
         )
 
-        styleToolButton(modeButton)
+        styleIconToolButton(modeButton)
+        styleIconToolButton(qualityButton)
+        styleIconToolButton(moreButton)
         styleToolButton(ctrlButton)
         styleToolButton(altButton)
         styleToolButton(winButton)
         styleToolButton(rawButton)
-        styleToolButton(qualityButton)
-        styleToolButton(moreButton)
         updateModeButton()
         updateQualityButton()
         refreshModifierLabels()
@@ -320,6 +321,7 @@ class ViewerScreen(
             hapticTap(qualityButton)
             quality = quality.next()
             updateQualityButton()
+            statusText.text = "Quality: ${quality.label}"
             if (connected) applyStreamQuality()
         }
         modeButton.setOnClickListener {
@@ -353,62 +355,90 @@ class ViewerScreen(
             refreshModifierLabels()
         }
 
-        // Secondary row: Esc, Tab and Raw are the least-used controls, hidden
-        // behind "More" so the video keeps maximum height the rest of the time.
-        val secondaryRow = LinearLayout(activity).apply {
+        // Overflow key panel: only opened by More, so the session keeps a
+        // single compact floating icon row like other remote desktop apps.
+        val overflowPanel = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Studio.rounded(activity, Studio.OVERLAY, 16f, Studio.EDGE, 1f)
+            setPadding(dp(4), dp(4), dp(4), dp(4))
+            visibility = View.GONE
+            isClickable = true
+        }
+        val escButton = keyButton("Esc") {
+            sendRawKey(HidUsage.ESCAPE, false, false, false, false)
+        }
+        val tabButton = keyButton("Tab") {
+            sendRawKey(HidUsage.TAB, false, false, false, false)
+        }
+        overflowPanel.addView(
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(ctrlButton)
+                addView(altButton)
+                addView(winButton)
+            },
+            LinearLayout.LayoutParams(MATCH, WRAP),
+        )
+        overflowPanel.addView(
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                addView(escButton)
+                addView(tabButton)
+                addView(rawButton)
+            },
+            LinearLayout.LayoutParams(MATCH, WRAP),
+        )
+
+        val kbdButton = iconDockButton(R.drawable.ic_k_keyboard, "Show keyboard") {
+            showKeyboard()
+        }
+        val clipButton = iconDockButton(
+            R.drawable.ic_k_clipboard,
+            "Send phone clipboard to PC",
+        ) { sendClipboardToPc() }
+
+        val toolbar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            setPadding(Studio.dp(activity, 4), 0, Studio.dp(activity, 4), Studio.dp(activity, 4))
+            background = Studio.rounded(activity, Studio.OVERLAY, 999f, Studio.EDGE, 1f)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+            // Consume taps so touching the floating bar never clicks the PC.
+            isClickable = true
+            addView(modeButton)
+            addView(kbdButton)
+            addView(clipButton)
+            addView(qualityButton)
+            addView(moreButton)
         }
-        val escButton = dockButton("Esc") { sendRawKey(HidUsage.ESCAPE, false, false, false, false) }
-        val tabButton = dockButton("Tab") { sendRawKey(HidUsage.TAB, false, false, false, false) }
-        val kbdButton = dockButton("Kbd") { showKeyboard() }
-        val clipButton = dockButton("Clip") { sendClipboardToPc() }.apply {
-            contentDescription = "Send phone clipboard to PC"
-        }
-        // Win is less frequently used than Ctrl/Alt: keep it in the secondary
-        // tier so six primary buttons stay >=48dp wide even on 320dp phones.
-        listOf(escButton, tabButton, winButton, rawButton, clipButton)
-            .forEach { secondaryRow.addView(it) }
-        moreButton.text = "More"
         moreButton.setOnClickListener {
             hapticTap(moreButton)
-            val reveal = secondaryRow.visibility != View.VISIBLE
-            secondaryRow.visibility = if (reveal) View.VISIBLE else View.GONE
+            val reveal = overflowPanel.visibility != View.VISIBLE
+            overflowPanel.visibility = if (reveal) View.VISIBLE else View.GONE
             updateMoreButton(reveal)
         }
         updateMoreButton(false)
 
-        // Primary row: the controls used most on a phone, all reachable without
-        // horizontal scrolling. Equal weights split the row so every button is
-        // a full-height 48dp target.
-        val primaryRow = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(Studio.dp(activity, 4), Studio.dp(activity, 4), Studio.dp(activity, 4), Studio.dp(activity, 4))
-        }
-        listOf(modeButton, ctrlButton, altButton, qualityButton, kbdButton, moreButton)
-            .forEach { primaryRow.addView(it) }
-
         // A real vertical dock: its measured height drives updateVideoLayout(),
-        // so the letterboxed video fits above the dock in both collapsed and
-        // expanded states, in portrait and landscape.
+        // so the letterboxed video fits above the dock when the key panel opens.
         val bottomDock = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = Studio.rounded(activity, Studio.OVERLAY, 14f, Studio.EDGE, 1f)
-            // The bar floats over the video: consume taps on its padding too.
+            gravity = Gravity.CENTER_HORIZONTAL
             isClickable = true
         }
-        bottomDock.addView(primaryRow)
-        bottomDock.addView(secondaryRow)
+        bottomDock.addView(
+            overflowPanel,
+            LinearLayout.LayoutParams(MATCH, WRAP).apply {
+                bottomMargin = dp(6)
+            },
+        )
+        bottomDock.addView(toolbar, LinearLayout.LayoutParams(WRAP, WRAP))
         bottomBar = bottomDock
         root.addView(
             bottomDock,
             FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM).apply {
                 marginStart = Studio.dp(activity, 10)
                 marginEnd = Studio.dp(activity, 10)
-                bottomMargin = Studio.dp(activity, 10)
+                bottomMargin = Studio.dp(activity, 8)
                 gravity = Gravity.BOTTOM
             },
         )
@@ -498,15 +528,18 @@ class ViewerScreen(
     }
 
     private fun updateQualityButton() {
-        qualityButton.text = quality.shortLabel
-        qualityButton.contentDescription = "Stream quality: ${quality.label}. Tap to change."
-        setStateDescription(qualityButton, quality.label)
         val reduced = quality != StreamQuality.FULL
-        qualityButton.setTextColor(if (reduced) Studio.WARN else Studio.INK)
+        val tint = if (reduced) Studio.WARN else Studio.INK
+        qualityButton.setImageResource(R.drawable.ic_k_sliders)
+        qualityButton.setColorFilter(tint)
+        qualityButton.isSelected = reduced
+        qualityButton.contentDescription =
+            "Stream quality: ${quality.label}. Tap to change."
+        setStateDescription(qualityButton, quality.label)
         qualityButton.background = Studio.rippled(
             activity,
             if (reduced) Studio.WARN_SOFT else Studio.CTL,
-            9f,
+            999f,
         )
     }
 
@@ -517,24 +550,33 @@ class ViewerScreen(
      */
     private fun updateModeButton() {
         val trackpad = inputMode == InputMode.TRACKPAD
-        modeButton.text = if (trackpad) "Trackpad" else "Touch"
         modeButton.isSelected = trackpad
+        modeButton.setImageResource(
+            if (trackpad) R.drawable.ic_k_mouse else R.drawable.ic_k_pointer,
+        )
+        val tint = if (trackpad) Studio.ON_SEL else Studio.INK
+        modeButton.setColorFilter(tint)
         setStateDescription(modeButton, if (trackpad) "Trackpad" else "Touch")
         modeButton.contentDescription =
             "Input mode: ${if (trackpad) "Trackpad" else "Touch"}, tap to switch to ${if (trackpad) "Touch" else "Trackpad"}"
-        modeButton.setTextColor(if (trackpad) Studio.ON_SEL else Studio.INK)
         modeButton.background = Studio.rippled(
             activity,
             if (trackpad) Studio.SEL else Studio.CTL,
-            9f,
+            999f,
         )
     }
 
     private fun updateMoreButton(expanded: Boolean) {
-        moreButton.text = if (expanded) "Less" else "More"
         moreButton.isSelected = expanded
+        moreButton.setImageResource(R.drawable.ic_k_more)
         setStateDescription(moreButton, if (expanded) "expanded" else "collapsed")
         moreButton.contentDescription = "More controls, ${if (expanded) "expanded" else "collapsed"}"
+        moreButton.setColorFilter(if (expanded) Studio.ON_SEL else Studio.INK)
+        moreButton.background = Studio.rippled(
+            activity,
+            if (expanded) Studio.SEL else Studio.CTL,
+            999f,
+        )
     }
 
     /** `View.setStateDescription` is API 30+; on older supported APIs the
@@ -545,25 +587,53 @@ class ViewerScreen(
         }
     }
 
+    private fun styleIconToolButton(button: ImageButton) {
+        button.minimumWidth = 0
+        button.minimumHeight = 0
+        button.scaleType = ImageView.ScaleType.FIT_CENTER
+        button.setPadding(dp(12), dp(12), dp(12), dp(12))
+        button.background = Studio.rippled(activity, Studio.CTL, 999f)
+        button.layoutParams = LinearLayout.LayoutParams(dp(48), dp(48)).apply {
+            marginStart = dp(1)
+            marginEnd = dp(1)
+        }
+    }
+
+    /** Compact 48dp icon button on the floating session toolbar. */
+    private fun iconDockButton(iconRes: Int, description: String, onClick: () -> Unit): ImageButton =
+        ImageButton(activity).apply {
+            setImageResource(iconRes)
+            setColorFilter(Studio.INK)
+            contentDescription = description
+            styleIconToolButton(this)
+            setOnClickListener { hapticTap(this); onClick() }
+        }
+
+    /** Key chip in the overflow panel: three equal columns per row. */
     private fun styleToolButton(button: Button) {
-        button.textSize = 11f
+        button.textSize = 12f
         button.isAllCaps = false
-        button.maxLines = 1
-        button.ellipsize = TextUtils.TruncateAt.END
         button.minWidth = 0
         button.minimumWidth = 0
-        button.minimumHeight = Studio.dp(activity, 48)
+        button.minimumHeight = dp(48)
         button.stateListAnimator = null
-        button.setPadding(Studio.dp(activity, 3), 0, Studio.dp(activity, 3), 0)
+        button.includeFontPadding = false
+        button.gravity = Gravity.CENTER
+        button.setPadding(dp(4), 0, dp(4), 0)
         button.setTextColor(Studio.INK)
         button.typeface = Studio.sans(activity, Studio.WEIGHT_SEMIBOLD)
         button.background = Studio.rippled(activity, Studio.CTL, 9f)
-        // Every dock control is a 48dp-tall target that splits the row evenly.
-        button.layoutParams = LinearLayout.LayoutParams(0, Studio.dp(activity, 48), 1f)
+        button.layoutParams = LinearLayout.LayoutParams(
+            0,
+            dp(48),
+            1f,
+        ).apply {
+            marginStart = dp(2)
+            marginEnd = dp(2)
+        }
     }
 
-    /** Dock key/action button: 48dp target, haptic tap, evenly weighted. */
-    private fun dockButton(label: String, onClick: () -> Unit): Button =
+    private fun keyButton(label: String, onClick: () -> Unit): Button =
         Button(activity).apply {
             text = label
             styleToolButton(this)
@@ -770,7 +840,11 @@ class ViewerScreen(
         } else {
             "MON ${index + 1}/${monitors.size}"
         }
-        monitorPill.text = label
+        monitorPill.text = if (monitors.isEmpty() || index < 0) {
+            "MON $activeMonitorId"
+        } else {
+            "${index + 1}/${monitors.size}"
+        }
         setStateDescription(monitorPill, label)
         monitorPill.contentDescription = "Switch monitor, current $label"
     }

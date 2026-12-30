@@ -29,7 +29,11 @@ class TransfersPanel(
     /** Called when rows appear or disappear so the host window can re-fit the video. */
     var onContentChanged: (() -> Unit)? = null
 
-    private val send = Studio.compactButton(activity, "Send file") { activity.pickFileForTransfer() }
+    private val send = Studio.compactButton(
+        activity,
+        "Send file",
+        iconRes = R.drawable.ic_k_send,
+    ) { activity.pickFileForTransfer() }
     private val summary = TextView(activity).apply {
         setTextColor(Studio.MUTE)
         textSize = 10.5f

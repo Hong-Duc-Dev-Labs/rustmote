@@ -14,6 +14,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import dev.rustmote.android.R
 import dev.rustmote.bridge.BridgeEvent
 import dev.rustmote.bridge.BridgeState
 import dev.rustmote.bridge.RustmoteBridge
@@ -81,7 +82,11 @@ class HostScreen(private val activity: MainActivity) {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 addView(
-                    Studio.compactButton(activity, "← Back") { activity.showHome() }.apply {
+                    Studio.compactButton(
+                        activity,
+                        "Back",
+                        iconRes = R.drawable.ic_k_arrow_left,
+                    ) { activity.showHome() }.apply {
                         contentDescription = "Back"
                     },
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT),
@@ -92,13 +97,37 @@ class HostScreen(private val activity: MainActivity) {
                 )
                 addView(Studio.pill(activity, "Host mode", Studio.GOOD, Studio.GOOD_SOFT))
             },
-            Studio.wideParams(activity, 0, 4),
+            Studio.wideParams(activity, 0, 10),
         )
-        content.addView(Studio.title(activity, "Host panel", 24f))
         content.addView(
-            Studio.label(activity, "Share this phone with a paired PC", Studio.MUTE, 12f).apply {
-                setPadding(0, Studio.dp(activity, 2), 0, Studio.dp(activity, 14))
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    Studio.iconBadge(
+                        activity,
+                        R.drawable.ic_k_cast,
+                        Studio.COMMIT,
+                        Studio.GOOD_SOFT,
+                        40,
+                    ),
+                )
+                addView(
+                    LinearLayout(activity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(Studio.title(activity, "Host panel", 24f))
+                        addView(
+                            Studio.label(activity, "Share this phone with a paired PC", Studio.MUTE, 12f).apply {
+                                setPadding(0, Studio.dp(activity, 2), 0, 0)
+                            },
+                        )
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginStart = Studio.dp(activity, 12)
+                    },
+                )
             },
+            Studio.wideParams(activity, 0, 14),
         )
 
         // Status + endpoint card.
@@ -124,8 +153,21 @@ class HostScreen(private val activity: MainActivity) {
                 },
             )
             addView(
-                Studio.monoLabel(activity, "Device endpoint", Studio.MUTE, 11f).apply {
-                    setPadding(0, Studio.dp(activity, 12), 0, Studio.dp(activity, 4))
+                LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(
+                        Studio.monoLabel(activity, "Device endpoint", Studio.MUTE, 11f)
+                            .apply { setPadding(0, Studio.dp(activity, 8), 0, 0) },
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                    )
+                    addView(
+                        Studio.iconButton(
+                            activity,
+                            R.drawable.ic_k_copy,
+                            "Copy device endpoint",
+                        ) { copyEndpoint() },
+                    )
                 },
             )
             endpointText.apply {
@@ -147,7 +189,9 @@ class HostScreen(private val activity: MainActivity) {
             background = Studio.rounded(activity, Studio.TILE, 18f, Studio.EDGE, 1f)
             visibility = View.GONE
         }
-        sessionCard.addView(Studio.sectionHeader(activity, "Active viewer"))
+        sessionCard.addView(
+            Studio.sectionHeader(activity, "Active viewer", R.drawable.ic_k_monitor_check),
+        )
         sessionTitle.apply {
             setTextColor(Studio.INK)
             textSize = 15f
@@ -162,12 +206,20 @@ class HostScreen(private val activity: MainActivity) {
             setPadding(0, Studio.dp(activity, 3), 0, Studio.dp(activity, 8))
         }
         sessionCard.addView(sessionDetail)
-        pauseInputButton = Studio.compactButton(activity, "Pause input") {
+        pauseInputButton = Studio.compactButton(
+            activity,
+            "Pause input",
+            iconRes = R.drawable.ic_k_pause,
+        ) {
             inputPaused = !inputPaused
             HostEventBus.setHostInputPaused(inputPaused)
             refresh()
         }
-        clipButton = Studio.compactButton(activity, "Send clipboard") { sendClipboardToPc() }.apply {
+        clipButton = Studio.compactButton(
+            activity,
+            "Send clipboard",
+            iconRes = R.drawable.ic_k_clipboard,
+        ) { sendClipboardToPc() }.apply {
             contentDescription = "Send phone clipboard to PC"
         }
         val sessionActions = LinearLayout(activity).apply {
@@ -185,7 +237,11 @@ class HostScreen(private val activity: MainActivity) {
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
         )
         sessionCard.addView(sessionActions)
-        disconnectButton = Studio.dangerButton(activity, "Disconnect viewer") {
+        disconnectButton = Studio.dangerButton(
+            activity,
+            "Disconnect viewer",
+            R.drawable.ic_k_unplug,
+        ) {
             if (!RustmoteBridge.disconnectHostSession()) {
                 toast("Disconnect failed: ${RustmoteBridge.lastError.ifBlank { "no active session" }}")
             } else {
@@ -197,13 +253,23 @@ class HostScreen(private val activity: MainActivity) {
 
         // Host controls card.
         val controlsCard = Studio.card(activity).apply {
-            addView(Studio.sectionHeader(activity, "Host controls"))
+            addView(
+                Studio.sectionHeader(activity, "Host controls", R.drawable.ic_k_sliders),
+            )
             hostToggle.apply {
                 text = "Start host"
                 textSize = 15f
                 isAllCaps = false
                 stateListAnimator = null
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
                 minimumHeight = Studio.dp(activity, 48)
+                setPadding(
+                    Studio.dp(activity, 16),
+                    Studio.dp(activity, 10),
+                    Studio.dp(activity, 18),
+                    Studio.dp(activity, 10),
+                )
+                Studio.applyLeadingIcon(activity, this, R.drawable.ic_k_play, Studio.ON_COMMIT)
                 setTextColor(Studio.ON_COMMIT)
                 typeface = Studio.sans(activity, Studio.WEIGHT_SEMIBOLD)
                 background = Studio.rippled(activity, Studio.COMMIT, 999f)
@@ -230,7 +296,11 @@ class HostScreen(private val activity: MainActivity) {
             }
             addView(hostToggle, Studio.wideParams(activity, 2, 3))
             addView(
-                Studio.secondaryButton(activity, "Show pairing QR + 6-digit PIN") {
+                Studio.secondaryButton(
+                    activity,
+                    "Show pairing QR + 6-digit PIN",
+                    R.drawable.ic_k_qr_code,
+                ) {
                     if (!hosting) {
                         toast("Start Host first")
                     } else if (!RustmoteBridge.openPairingWindow()) {
@@ -242,7 +312,12 @@ class HostScreen(private val activity: MainActivity) {
         }
         controlsCard.addView(audioControls, Studio.wideParams(activity, 2, 2))
         controlsCard.addView(
-            Studio.secondaryButton(activity, "Network and paired devices") { ConnectionSettings(activity).show() },
+            Studio.navRow(
+                activity,
+                R.drawable.ic_k_network,
+                "Network & paired devices",
+                "Relay, LAN and access list",
+            ) { ConnectionSettings(activity).show() },
             Studio.wideParams(activity, 2, 2),
         )
         content.addView(controlsCard, Studio.wideParams(activity, 0, 10))
@@ -250,7 +325,7 @@ class HostScreen(private val activity: MainActivity) {
         // Files live in their own card: the transfer strip is a self-contained
         // list and must not nest its own surface inside the TILE controls card.
         val filesCard = Studio.card(activity).apply {
-            addView(Studio.sectionHeader(activity, "Files"))
+            addView(Studio.sectionHeader(activity, "Files", R.drawable.ic_k_folder))
             addView(transferPanel, Studio.wideParams(activity, 0, 2))
         }
         content.addView(filesCard, Studio.wideParams(activity, 0, 10))
@@ -264,7 +339,11 @@ class HostScreen(private val activity: MainActivity) {
             visibility = View.GONE
         }
         pairBox.addView(
-            Studio.sectionHeader(activity, "Pairing window · QR + PIN").apply {
+            Studio.sectionHeader(
+                activity,
+                "Pairing window · QR + PIN",
+                R.drawable.ic_k_qr_code,
+            ).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -300,7 +379,11 @@ class HostScreen(private val activity: MainActivity) {
             },
         )
         pairBox.addView(
-            Studio.secondaryButton(activity, "Close pairing window") {
+            Studio.secondaryButton(
+                activity,
+                "Close pairing window",
+                R.drawable.ic_k_close,
+            ) {
                 RustmoteBridge.closePairingWindow()
                 pairBox.visibility = View.GONE
             },
@@ -319,15 +402,37 @@ class HostScreen(private val activity: MainActivity) {
             visibility = View.GONE
         }
         capturePrompt.addView(
-            TextView(activity).apply {
-                setTextColor(Studio.WARN)
-                textSize = 14f
-                typeface = Studio.sans(activity, Studio.WEIGHT_SEMIBOLD)
-                text = "A paired PC wants to view/control this phone."
+            LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(
+                    Studio.iconBadge(
+                        activity,
+                        R.drawable.ic_k_cast,
+                        Studio.WARN,
+                        Studio.WARN_SOFT,
+                        32,
+                    ),
+                )
+                addView(
+                    TextView(activity).apply {
+                        setTextColor(Studio.WARN)
+                        textSize = 14f
+                        typeface = Studio.sans(activity, Studio.WEIGHT_SEMIBOLD)
+                        text = "A paired PC wants to view/control this phone."
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginStart = Studio.dp(activity, 10)
+                    },
+                )
             },
         )
         capturePrompt.addView(
-            Studio.primaryButton(activity, "Accept & start screen sharing") {
+            Studio.primaryButton(
+                activity,
+                "Accept & start screen sharing",
+                R.drawable.ic_k_cast,
+            ) {
                 HostRequestNotifier.cancel(activity)
                 dev.rustmote.host.HostConsentActivity.launch(activity)
             },
@@ -337,7 +442,13 @@ class HostScreen(private val activity: MainActivity) {
 
         // Permissions & services card.
         val permsCard = Studio.card(activity).apply {
-            addView(Studio.sectionHeader(activity, "Permissions & services"))
+            addView(
+                Studio.sectionHeader(
+                    activity,
+                    "Permissions & services",
+                    R.drawable.ic_k_shield_check,
+                ),
+            )
             permsText.apply {
                 setTextColor(Studio.INK)
                 textSize = 12f
@@ -347,27 +458,47 @@ class HostScreen(private val activity: MainActivity) {
             }
             addView(permsText)
             addView(
-                Studio.secondaryButton(activity, "Enable Accessibility service") {
+                Studio.secondaryButton(
+                    activity,
+                    "Enable Accessibility service",
+                    R.drawable.ic_k_accessibility,
+                ) {
                     RustmoteAccessibilityService.openAccessibilitySettings(activity)
                 },
             )
             addView(
-                Studio.secondaryButton(activity, "App info — Allow restricted settings (Android 13+)") {
+                Studio.secondaryButton(
+                    activity,
+                    "App info · allow restricted settings",
+                    R.drawable.ic_k_info,
+                ) {
                     RustmoteAccessibilityService.openAppDetails(activity)
                 },
             )
             addView(
-                Studio.secondaryButton(activity, "IME settings (enable Rustmote Virtual Keyboard)") {
+                Studio.secondaryButton(
+                    activity,
+                    "IME settings · enable virtual keyboard",
+                    R.drawable.ic_k_keyboard,
+                ) {
                     ImeSetup.openInputMethodSettings(activity)
                 },
             )
             addView(
-                Studio.secondaryButton(activity, "Choose keyboard (1-tap picker)") {
+                Studio.secondaryButton(
+                    activity,
+                    "Choose keyboard",
+                    R.drawable.ic_k_keyboard,
+                ) {
                     ImeSetup.showPicker(activity)
                 },
             )
             addView(
-                Studio.secondaryButton(activity, "Allow notifications") {
+                Studio.secondaryButton(
+                    activity,
+                    "Allow notifications",
+                    R.drawable.ic_k_bell,
+                ) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                         activity.requestPermissions(
                             arrayOf(Manifest.permission.POST_NOTIFICATIONS),
@@ -379,7 +510,11 @@ class HostScreen(private val activity: MainActivity) {
                 },
             )
             addView(
-                Studio.secondaryButton(activity, "Ignore battery optimization") {
+                Studio.secondaryButton(
+                    activity,
+                    "Ignore battery optimization",
+                    R.drawable.ic_k_zap,
+                ) {
                     RustmoteBridge.requestIgnoreBatteryOptimization(activity)
                 },
             )
@@ -411,6 +546,12 @@ class HostScreen(private val activity: MainActivity) {
     fun refresh() {
         endpointText.text = RustmoteBridge.endpointId()
         hostToggle.text = if (hosting) "Stop host" else "Start host"
+        Studio.applyLeadingIcon(
+            activity,
+            hostToggle,
+            if (hosting) R.drawable.ic_k_stop else R.drawable.ic_k_play,
+            if (hosting) Studio.BAD else Studio.ON_COMMIT,
+        )
         hostToggle.setTextColor(if (hosting) Studio.BAD else Studio.ON_COMMIT)
         hostToggle.typeface = Studio.sans(activity, Studio.WEIGHT_SEMIBOLD)
         hostToggle.background = Studio.rippled(
@@ -468,12 +609,31 @@ class HostScreen(private val activity: MainActivity) {
             pauseInputButton.contentDescription =
                 if (inputPaused) "Resume remote input" else "Pause remote input"
             pauseInputButton.isSelected = inputPaused
+            Studio.applyLeadingIcon(
+                activity,
+                pauseInputButton,
+                if (inputPaused) R.drawable.ic_k_play else R.drawable.ic_k_pause,
+                if (inputPaused) Studio.WARN else Studio.INK,
+            )
             pauseInputButton.setTextColor(if (inputPaused) Studio.WARN else Studio.INK)
             pauseInputButton.background = Studio.rippled(
                 activity,
                 if (inputPaused) Studio.WARN_SOFT else Studio.CTL,
                 999f,
             )
+        }
+    }
+
+    private fun copyEndpoint() {
+        val value = RustmoteBridge.endpointId()
+        if (value.isEmpty()) {
+            toast("Endpoint not ready")
+            return
+        }
+        if (Studio.copyText(activity, "Rustmote endpoint", value)) {
+            toast("Endpoint copied")
+        } else {
+            toast("Copy failed")
         }
     }
 

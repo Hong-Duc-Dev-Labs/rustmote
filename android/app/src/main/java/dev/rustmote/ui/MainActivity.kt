@@ -2,8 +2,6 @@ package dev.rustmote.ui
 
 import android.app.Activity
 import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -19,6 +17,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import dev.rustmote.android.BuildConfig
+import dev.rustmote.android.R
 import dev.rustmote.bridge.BridgeEvent
 import dev.rustmote.bridge.RustmoteBridge
 import dev.rustmote.bridge.SessionKind
@@ -45,6 +44,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
     private var homeConnectCard: ViewGroup? = null
     private var homePairedCard: ViewGroup? = null
     private var homePairedId: TextView? = null
+    private var homeHostMode = false
     private var hostScreen: HostScreen? = null
     private var viewerScreen: ViewerScreen? = null
     private var viewerShown = false
@@ -304,110 +304,55 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         val pad = Studio.dp(this, 20)
         val content = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, Studio.dp(this@MainActivity, 18), pad, Studio.dp(this@MainActivity, 32))
+            setPadding(pad, Studio.dp(this@MainActivity, 16), pad, Studio.dp(this@MainActivity, 32))
             setBackgroundColor(Studio.STAGE)
         }
 
-        // Brand header: glowing status dot + title + subtitle + mode badge.
+        // Brand header: Kubai cast tile + product name + platform pill.
         content.addView(
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = android.view.Gravity.CENTER_VERTICAL
                 addView(
-                    Studio.title(this@MainActivity, "Rustmote", 22f),
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                    Studio.iconBadge(
+                        this@MainActivity,
+                        R.drawable.ic_k_cast,
+                        Studio.COMMIT,
+                        Studio.GOOD_SOFT,
+                        42,
+                    ),
                 )
-                addView(Studio.pill(this@MainActivity, "Android", Studio.MUTE, Studio.TILE, Studio.EDGE_HI))
-            },
-            Studio.wideParams(this@MainActivity, 0, 0),
-        )
-        content.addView(
-            Studio.label(
-                this@MainActivity,
-                "Remote desktop for Android · PC ↔ phone",
-                Studio.MUTE,
-                12f,
-            ).apply {
-                setPadding(0, Studio.dp(this@MainActivity, 4), 0, Studio.dp(this@MainActivity, 16))
-            },
-        )
-
-        // Paired-host quick connect: the single most common action sits at the
-        // top as a one-tap Connect, instead of being buried among pairing inputs.
-        val pairedCard = Studio.card(this@MainActivity).apply { visibility = View.GONE }
-        pairedCard.addView(
-            LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-                addView(Studio.statusDot(this@MainActivity, Studio.GOOD, 8))
                 addView(
-                    Studio.monoLabel(this@MainActivity, "Paired host", Studio.INK, 12f, bold = true).apply {
-                        setPadding(Studio.dp(this@MainActivity, 8), 0, 0, 0)
+                    LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(Studio.title(this@MainActivity, "Rustmote", 24f))
+                        addView(
+                            Studio.label(
+                                this@MainActivity,
+                                "Remote desktop · PC ↔ phone",
+                                Studio.MUTE,
+                                12f,
+                            ),
+                        )
+                    },
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginStart = Studio.dp(this@MainActivity, 12)
                     },
                 )
-            },
-        )
-        homePairedId = Studio.monoLabel(this@MainActivity, "", Studio.INK, 14f, bold = true).apply {
-            setPadding(0, Studio.dp(this@MainActivity, 10), 0, Studio.dp(this@MainActivity, 2))
-        }
-        pairedCard.addView(homePairedId)
-        val pairedConnect = Studio.primaryButton(this@MainActivity, "Connect") {}
-        pairedConnect.setOnClickListener {
-            haptic(pairedConnect)
-            val id = RustmoteBridge.pairedHostId(this@MainActivity)
-            if (id.isEmpty()) toast("Pair a host first") else showViewer(id)
-        }
-        pairedCard.addView(pairedConnect, Studio.wideParams(this@MainActivity, 10, 2))
-        content.addView(pairedCard, Studio.wideParams(this@MainActivity, 0, 10))
-        homePairedCard = pairedCard
-
-        // Hero status card.
-        val hero = Studio.card(this@MainActivity)
-        hero.addView(
-            LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
-                addView(Studio.statusDot(this@MainActivity, Studio.GOOD, 8))
-                homeStatus = TextView(this@MainActivity).apply {
-                    setTextColor(Studio.INK)
-                    textSize = 13f
-                    typeface = Studio.sans(this@MainActivity)
-                    setPadding(Studio.dp(this@MainActivity, 8), 0, 0, 0)
-                    text = "Pair Android with your PC over LAN or relay (no ADB, no root)."
-                }
-                addView(homeStatus)
-            },
-        )
-        hero.addView(
-            LinearLayout(this@MainActivity).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = android.view.Gravity.CENTER_VERTICAL
                 addView(
-                    Studio.monoLabel(this@MainActivity, "Device endpoint", Studio.MUTE, 11f).apply {
-                        setPadding(0, Studio.dp(this@MainActivity, 14), 0, Studio.dp(this@MainActivity, 4))
-                    },
-                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                    Studio.pill(
+                        this@MainActivity,
+                        "Android",
+                        Studio.MUTE,
+                        Studio.TILE,
+                        Studio.EDGE_HI,
+                    ),
                 )
-                val copyButton = Studio.compactButton(this@MainActivity, "Copy", false) {}
-                copyButton.setOnClickListener {
-                    haptic(copyButton)
-                    copyEndpoint()
-                }
-                addView(copyButton)
             },
+            Studio.wideParams(this@MainActivity, 0, 12),
         )
-        homeEndpoint = TextView(this@MainActivity).apply {
-            setTextColor(Studio.INK)
-            textSize = 12f
-            typeface = Studio.mono(this@MainActivity)
-            fontFeatureSettings = "tnum"
-            setTextIsSelectable(true)
-            setLineSpacing(2f, 1f)
-        }
-        hero.addView(homeEndpoint)
-        content.addView(hero, Studio.wideParams(this@MainActivity, 0, 10))
 
-        // Studio segmented control: Host this phone / Connect to PC.
+        // Mode switch: icon-above-label segmented control.
         val switchRow = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
             background = Studio.rounded(this@MainActivity, Studio.CTL, 999f)
@@ -418,12 +363,18 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 Studio.dp(this@MainActivity, 4),
             )
         }
-        val hostModeButton = Studio.compactButton(this@MainActivity, "Host phone\nPC → Android", false) {}
-        val connectModeButton = Studio.compactButton(this@MainActivity, "Connect PC\nAndroid → Windows", true) {}
-        hostModeButton.textSize = 12f
-        connectModeButton.textSize = 12f
-        hostModeButton.minimumHeight = Studio.dp(this@MainActivity, 52)
-        connectModeButton.minimumHeight = Studio.dp(this@MainActivity, 52)
+        val hostModeButton = Studio.toggleButton(
+            this@MainActivity,
+            "Host phone",
+            R.drawable.ic_k_smartphone,
+            false,
+        ) {}
+        val connectModeButton = Studio.toggleButton(
+            this@MainActivity,
+            "Connect PC",
+            R.drawable.ic_k_monitor,
+            true,
+        ) {}
         switchRow.addView(
             hostModeButton,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
@@ -438,41 +389,148 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         )
         content.addView(switchRow, Studio.wideParams(this@MainActivity, 0, 10))
 
+        // Paired-host quick connect: one tap to the most recent PC.
+        val pairedCard = Studio.card(this@MainActivity).apply { visibility = View.GONE }
+        pairedCard.addView(
+            LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = android.view.Gravity.CENTER_VERTICAL
+                addView(
+                    Studio.iconBadge(
+                        this@MainActivity,
+                        R.drawable.ic_k_monitor,
+                        Studio.INK,
+                        Studio.CTL,
+                        36,
+                    ),
+                )
+                val pairedText = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(
+                        Studio.monoLabel(
+                            this@MainActivity,
+                            "PAIRED PC",
+                            Studio.MUTE,
+                            10.5f,
+                            bold = true,
+                        ),
+                    )
+                    addView(
+                        Studio.label(
+                            this@MainActivity,
+                            "Saved for one-tap reconnect",
+                            Studio.MUTE,
+                            11f,
+                        ),
+                    )
+                }
+                addView(
+                    pairedText,
+                    LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                        marginStart = Studio.dp(this@MainActivity, 12)
+                    },
+                )
+                addView(
+                    Studio.iconButton(
+                        this@MainActivity,
+                        R.drawable.ic_k_copy,
+                        "Copy paired PC endpoint",
+                    ) { copyPairedEndpoint() },
+                )
+            },
+        )
+        homePairedId = Studio.monoLabel(this@MainActivity, "", Studio.INK, 13f, bold = true).apply {
+            setPadding(0, Studio.dp(this@MainActivity, 8), 0, Studio.dp(this@MainActivity, 2))
+        }
+        pairedCard.addView(homePairedId)
+        val pairedConnect = Studio.primaryButton(
+            this@MainActivity,
+            "Connect to paired PC",
+            R.drawable.ic_k_link,
+        ) {}
+        pairedConnect.setOnClickListener {
+            haptic(pairedConnect)
+            val id = RustmoteBridge.pairedHostId(this@MainActivity)
+            if (id.isEmpty()) toast("Pair a host first") else showViewer(id)
+        }
+        pairedCard.addView(pairedConnect, Studio.wideParams(this@MainActivity, 6, 2))
+        content.addView(pairedCard, Studio.wideParams(this@MainActivity, 0, 10))
+        homePairedCard = pairedCard
+
         // Host mode card.
         val hostCard = Studio.card(this@MainActivity).apply {
-            addView(Studio.sectionHeader(this@MainActivity, "Host mode · PC → Android"))
+            addView(
+                Studio.sectionHeader(
+                    this@MainActivity,
+                    "Host mode · PC → Android",
+                    R.drawable.ic_k_cast,
+                ),
+            )
             addView(
                 Studio.label(
                     this@MainActivity,
-                    "Share this phone screen with a paired PC viewer. Open the Host panel to start " +
-                        "hosting, show the pairing QR + 6-digit PIN and enable the input services.",
+                    "Share this phone with a paired PC. Start hosting, show a QR + PIN, and approve the capture request.",
                     Studio.MUTE,
                     13f,
                 ),
             )
             addView(
-                Studio.primaryButton(this@MainActivity, "Open host panel") { showHost() },
-                Studio.wideParams(this@MainActivity, 10, 2),
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    val chips = listOf(
+                        Studio.featureChip(this@MainActivity, R.drawable.ic_k_cast, "Screen"),
+                        Studio.featureChip(this@MainActivity, R.drawable.ic_k_pointer, "Control"),
+                        Studio.featureChip(this@MainActivity, R.drawable.ic_k_send, "Files"),
+                    )
+                    chips.forEachIndexed { index, chip ->
+                        addView(
+                            chip,
+                            LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT,
+                            ).apply {
+                                if (index < chips.lastIndex) {
+                                    marginEnd = Studio.dp(this@MainActivity, 6)
+                                }
+                            },
+                        )
+                    }
+                },
+                Studio.wideParams(this@MainActivity, 8, 2),
+            )
+            addView(
+                Studio.primaryButton(
+                    this@MainActivity,
+                    "Open host panel",
+                    R.drawable.ic_k_arrow_right_to_line,
+                ) { showHost() },
+                Studio.wideParams(this@MainActivity, 6, 2),
             )
             visibility = View.GONE
         }
-        content.addView(hostCard, Studio.wideParams(this@MainActivity, 0, 8))
+        content.addView(hostCard, Studio.wideParams(this@MainActivity, 0, 10))
 
         // Connect mode card.
         val connectCard = Studio.card(this@MainActivity).apply {
-            addView(Studio.sectionHeader(this@MainActivity, "Connect to PC · Android → Windows"))
+            addView(
+                Studio.sectionHeader(
+                    this@MainActivity,
+                    "Connect to PC · Android → Windows",
+                    R.drawable.ic_k_link,
+                ),
+            )
             addView(
                 Studio.label(
                     this@MainActivity,
-                    "On the PC host open the pairing window, then enter its Endpoint ID and " +
-                        "6-digit PIN here, or scan its QR code. Verify the 4-digit SAS on both screens.",
+                    "Open the pairing window on the PC, then enter its Endpoint ID and 6-digit PIN, or scan its QR code.",
                     Studio.MUTE,
                     13f,
                 ),
             )
             addView(
                 Studio.monoLabel(this@MainActivity, "Host endpoint ID", Studio.MUTE, 11f).apply {
-                    setPadding(0, Studio.dp(this@MainActivity, 14), 0, 0)
+                    setPadding(0, Studio.dp(this@MainActivity, 12), 0, 0)
                 },
             )
             homeHostId = Studio.styledInput(
@@ -481,6 +539,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 InputType.TYPE_CLASS_TEXT,
                 RustmoteBridge.pairedHostId(this@MainActivity),
                 13f,
+                iconRes = R.drawable.ic_k_link,
             )
             addView(homeHostId)
             addView(
@@ -494,6 +553,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD,
                 "",
                 16f,
+                iconRes = R.drawable.ic_k_key,
             ).apply {
                 typeface = Studio.mono(this@MainActivity, Studio.WEIGHT_SEMIBOLD)
                 letterSpacing = 0.18f
@@ -501,11 +561,19 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
             }
             addView(homePin)
             addView(
-                Studio.primaryButton(this@MainActivity, "Pair with PIN") { pairWithPin() },
-                Studio.wideParams(this@MainActivity, 10, 3),
+                Studio.primaryButton(
+                    this@MainActivity,
+                    "Pair with PIN",
+                    R.drawable.ic_k_key,
+                ) { pairWithPin() },
+                Studio.wideParams(this@MainActivity, 10, 2),
             )
             addView(
-                Studio.secondaryButton(this@MainActivity, "Scan QR code") {
+                Studio.secondaryButton(
+                    this@MainActivity,
+                    "Scan QR code",
+                    R.drawable.ic_k_scan_qr,
+                ) {
                     runCatching {
                         startActivityForResult(
                             Intent(this@MainActivity, QrScannerActivity::class.java),
@@ -513,10 +581,14 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                         )
                     }.onFailure { toast("Camera scanner unavailable: ${it.message}") }
                 },
-                Studio.wideParams(this@MainActivity, 3, 3),
+                Studio.wideParams(this@MainActivity, 2, 2),
             )
             addView(
-                Studio.secondaryButton(this@MainActivity, "Connect with this ID") {
+                Studio.secondaryButton(
+                    this@MainActivity,
+                    "Connect with this ID",
+                    R.drawable.ic_k_plug,
+                ) {
                     val id = homeHostId?.text?.toString()?.trim().orEmpty()
                     if (id.isEmpty()) {
                         toast("Enter or pair a host endpoint ID first")
@@ -524,11 +596,18 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                         showViewer(id)
                     }
                 },
-                Studio.wideParams(this@MainActivity, 3, 3),
+                Studio.wideParams(this@MainActivity, 2, 6),
             )
-            addView(
+
+            // Pasted QR payload is an advanced path: collapsed by default so
+            // the phone shows the common PIN / scanner actions first.
+            val qrBox = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+            }
+            qrBox.addView(
                 Studio.monoLabel(this@MainActivity, "Or paste QR payload", Studio.MUTE, 11f).apply {
-                    setPadding(0, Studio.dp(this@MainActivity, 14), 0, 0)
+                    setPadding(0, Studio.dp(this@MainActivity, 4), 0, 0)
                 },
             )
             homeQr = Studio.styledInput(
@@ -538,30 +617,143 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 "",
                 12f,
                 multiLine = true,
+                iconRes = R.drawable.ic_k_clipboard_paste,
             )
-            addView(homeQr)
-            addView(
-                Studio.secondaryButton(this@MainActivity, "Pair with pasted QR") {
-                    pairWithQrText(homeQr?.text?.toString().orEmpty())
-                },
-                Studio.wideParams(this@MainActivity, 3, 3),
+            qrBox.addView(homeQr)
+            qrBox.addView(
+                Studio.secondaryButton(
+                    this@MainActivity,
+                    "Pair with pasted QR",
+                    R.drawable.ic_k_qr_code,
+                ) { pairWithQrText(homeQr?.text?.toString().orEmpty()) },
+                Studio.wideParams(this@MainActivity, 4, 2),
             )
+            val qrToggle = Studio.secondaryButton(
+                this@MainActivity,
+                "Pair with pasted QR code",
+                R.drawable.ic_k_clipboard_paste,
+            ) {}
+            Studio.applyIcons(
+                this@MainActivity,
+                qrToggle,
+                R.drawable.ic_k_clipboard_paste,
+                R.drawable.ic_k_chevron_down,
+                Studio.INK,
+            )
+            qrToggle.setOnClickListener {
+                val show = qrBox.visibility != View.VISIBLE
+                qrBox.visibility = if (show) View.VISIBLE else View.GONE
+                Studio.applyIcons(
+                    this@MainActivity,
+                    qrToggle,
+                    R.drawable.ic_k_clipboard_paste,
+                    if (show) R.drawable.ic_k_chevron_up else R.drawable.ic_k_chevron_down,
+                    Studio.INK,
+                )
+                qrToggle.isSelected = show
+                qrToggle.contentDescription =
+                    "Pair with pasted QR code, ${if (show) "expanded" else "collapsed"}"
+            }
+            addView(qrToggle, Studio.wideParams(this@MainActivity, 2, 2))
+            addView(qrBox, Studio.wideParams(this@MainActivity, 0, 2))
         }
         content.addView(connectCard, Studio.wideParams(this@MainActivity, 0, 10))
 
-        // Quick Extended Display launch card.
+        // This-phone card: local endpoint and live pairing / session status.
+        val hero = Studio.card(this@MainActivity).apply {
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    addView(
+                        Studio.iconBadge(
+                            this@MainActivity,
+                            R.drawable.ic_k_smartphone,
+                            Studio.COMMIT,
+                            Studio.GOOD_SOFT,
+                            36,
+                        ),
+                    )
+                    val statusColumn = LinearLayout(this@MainActivity).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(
+                            Studio.monoLabel(
+                                this@MainActivity,
+                                "THIS PHONE",
+                                Studio.MUTE,
+                                10.5f,
+                                bold = true,
+                            ),
+                        )
+                        homeStatus = TextView(this@MainActivity).apply {
+                            setTextColor(Studio.INK)
+                            textSize = 12.5f
+                            typeface = Studio.sans(this@MainActivity)
+                            text = "Ready to pair over LAN or relay — no ADB, no root."
+                        }
+                        addView(homeStatus)
+                    }
+                    addView(
+                        statusColumn,
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginStart = Studio.dp(this@MainActivity, 10)
+                        },
+                    )
+                },
+            )
+            addView(
+                LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = android.view.Gravity.CENTER_VERTICAL
+                    addView(
+                        Studio.monoLabel(this@MainActivity, "Device endpoint", Studio.MUTE, 11f)
+                            .apply { setPadding(0, Studio.dp(this@MainActivity, 6), 0, 0) },
+                        LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
+                    )
+                    addView(
+                        Studio.iconButton(
+                            this@MainActivity,
+                            R.drawable.ic_k_copy,
+                            "Copy device endpoint",
+                        ) { copyEndpoint() },
+                    )
+                },
+            )
+            homeEndpoint = TextView(this@MainActivity).apply {
+                setTextColor(Studio.INK)
+                textSize = 12f
+                typeface = Studio.mono(this@MainActivity)
+                fontFeatureSettings = "tnum"
+                setTextIsSelectable(true)
+                setLineSpacing(2f, 1f)
+            }
+            addView(homeEndpoint)
+        }
+        content.addView(hero, Studio.wideParams(this@MainActivity, 0, 10))
+
+        // Extended display card.
         val extendedCard = Studio.card(this@MainActivity).apply {
-            addView(Studio.sectionHeader(this@MainActivity, "Extended display · Second screen"))
+            addView(
+                Studio.sectionHeader(
+                    this@MainActivity,
+                    "Extended display · Second screen",
+                    R.drawable.ic_k_monitor_smartphone,
+                ),
+            )
             addView(
                 Studio.label(
                     this@MainActivity,
-                    "Turn this phone into a wireless extended monitor for your PC (SudoVDA virtual display).",
+                    "Turn this phone into a wireless second monitor for your PC.",
                     Studio.MUTE,
                     13f,
                 ),
             )
             addView(
-                Studio.secondaryButton(this@MainActivity, "Launch Extended Display") {
+                Studio.secondaryButton(
+                    this@MainActivity,
+                    "Launch Extended Display",
+                    R.drawable.ic_k_cast,
+                ) {
                     val id = homeHostId?.text?.toString()?.trim().orEmpty()
                     if (id.isEmpty()) {
                         toast("Pair or enter the host Endpoint ID first")
@@ -575,13 +767,23 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
             )
         }
         content.addView(extendedCard, Studio.wideParams(this@MainActivity, 0, 10))
+
         content.addView(
-            Studio.secondaryButton(this, "Network and paired devices") { ConnectionSettings(this).show() },
-            Studio.wideParams(this, 0, 10),
+            Studio.navRow(
+                this@MainActivity,
+                R.drawable.ic_k_network,
+                "Network & paired devices",
+                "LAN, relay and access list",
+            ) { ConnectionSettings(this).show() },
+            Studio.wideParams(this@MainActivity, 0, 8),
         )
 
         content.addView(
-            Studio.dangerButton(this@MainActivity, "Forget paired host on this phone") {
+            Studio.dangerButton(
+                this@MainActivity,
+                "Forget paired host on this phone",
+                R.drawable.ic_k_close,
+            ) {
                 val id = homeHostId?.text?.toString()?.trim().orEmpty()
                 Thread({
                     val revoked = id.isEmpty() || RustmoteBridge.revokePeer(id)
@@ -597,7 +799,7 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                     }
                 }, "rustmote-forget").apply { isDaemon = true }.start()
             },
-            Studio.wideParams(this@MainActivity, 12, 2),
+            Studio.wideParams(this@MainActivity, 4, 2),
         )
 
         hostModeButton.setOnClickListener { selectHomeMode(host = true) }
@@ -616,25 +818,21 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
         }
     }
 
+    private fun shortEndpoint(id: String): String =
+        if (id.length <= 18) id else "${id.take(8)}…${id.takeLast(6)}"
+
     private fun selectHomeMode(host: Boolean) {
+        homeHostMode = host
         homeHostCard?.visibility = if (host) View.VISIBLE else View.GONE
         homeConnectCard?.visibility = if (host) View.GONE else View.VISIBLE
-        styleModeButton(homeHostModeButton, host)
-        styleModeButton(homeConnectModeButton, !host)
+        styleModeButton(homeHostModeButton, host, R.drawable.ic_k_smartphone)
+        styleModeButton(homeConnectModeButton, !host, R.drawable.ic_k_monitor)
+        updatePairedCard()
     }
 
-    private fun styleModeButton(button: Button?, active: Boolean) {
+    private fun styleModeButton(button: Button?, active: Boolean, iconRes: Int) {
         button ?: return
-        button.setTextColor(if (active) Studio.ON_SEL else Studio.MUTE)
-        button.typeface = Studio.sans(
-            this,
-            if (active) Studio.WEIGHT_SEMIBOLD else Studio.WEIGHT_MEDIUM,
-        )
-        button.background = Studio.rippled(
-            this,
-            if (active) Studio.SEL else android.graphics.Color.TRANSPARENT,
-            999f,
-        )
+        Studio.styleToggleButton(this, button, iconRes, active)
     }
 
     private fun refreshHome() {
@@ -648,8 +846,10 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
     private fun updatePairedCard() {
         val paired = RustmoteBridge.pairedHostId(this)
         val card = homePairedCard ?: return
-        card.visibility = if (paired.isNotEmpty()) View.VISIBLE else View.GONE
-        homePairedId?.text = paired
+        card.visibility = if (!homeHostMode && paired.isNotEmpty()) View.VISIBLE else View.GONE
+        homePairedId?.text = shortEndpoint(paired)
+        homePairedId?.contentDescription =
+            if (paired.isEmpty()) null else "Paired PC endpoint $paired"
     }
 
     private fun haptic(view: View) {
@@ -662,11 +862,24 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
             toast("Endpoint not ready")
             return
         }
-        runCatching {
-            getSystemService(ClipboardManager::class.java)
-                ?.setPrimaryClip(ClipData.newPlainText("Rustmote endpoint", value))
+        if (Studio.copyText(this, "Rustmote endpoint", value)) {
+            toast("Endpoint copied")
+        } else {
+            toast("Copy failed")
         }
-        toast("Endpoint copied")
+    }
+
+    private fun copyPairedEndpoint() {
+        val value = RustmoteBridge.pairedHostId(this)
+        if (value.isEmpty()) {
+            toast("No paired PC yet")
+            return
+        }
+        if (Studio.copyText(this, "Rustmote paired PC", value)) {
+            toast("Paired PC endpoint copied")
+        } else {
+            toast("Copy failed")
+        }
     }
 
     private fun setHomeStatus(message: String) {

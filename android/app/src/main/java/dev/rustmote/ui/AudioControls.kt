@@ -31,8 +31,16 @@ class AudioControls(
 
     private var requested = 0L
     private val engine = if (!host) AudioEngine(activity.applicationContext) else null
-    private val speakerText = Studio.compactButton(activity, "Speaker") { toggle(false) }
-    private val micText = Studio.compactButton(activity, "Mic off") { toggle(true) }
+    private val speakerText = Studio.compactButton(
+        activity,
+        "Speaker",
+        iconRes = R.drawable.ic_k_volume,
+    ) { toggle(false) }
+    private val micText = Studio.compactButton(
+        activity,
+        "Mic off",
+        iconRes = R.drawable.ic_k_mic_off,
+    ) { toggle(true) }
     private val speakerIcon = iconButton(R.drawable.ic_k_volume) { toggle(false) }
     private val micIcon = iconButton(R.drawable.ic_k_mic_off) { toggle(true) }
     private val refresh = object : Runnable {
@@ -54,7 +62,20 @@ class AudioControls(
                     if (state.microphone) "Microphone live, tap to mute" else "Microphone off, tap to talk"
             } else {
                 speakerText.text = if (state.speaker) "Sound on" else "Muted"
+                Studio.applyLeadingIcon(
+                    activity,
+                    speakerText,
+                    if (state.speaker) R.drawable.ic_k_volume else R.drawable.ic_k_volume_off,
+                    if (state.speaker) Studio.INK else Studio.MUTE,
+                )
+                speakerText.setTextColor(if (state.speaker) Studio.INK else Studio.MUTE)
                 micText.text = if (state.microphone) "Mic live" else "Mic off"
+                Studio.applyLeadingIcon(
+                    activity,
+                    micText,
+                    if (state.microphone) R.drawable.ic_k_mic else R.drawable.ic_k_mic_off,
+                    if (state.microphone) Studio.BAD else Studio.INK,
+                )
                 micText.setTextColor(if (state.microphone) Studio.BAD else Studio.INK)
             }
             postDelayed(this, 200)
