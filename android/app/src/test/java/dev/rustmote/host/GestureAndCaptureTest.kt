@@ -38,6 +38,18 @@ class CaptureGeometryTest {
     }
 
     @Test
+    fun rotatedFitSwapsStaleViewerCapsInsteadOfShrinking() {
+        // Full-quality caps captured while the phone was portrait.
+        assertEquals(3040 to 1440, CaptureGeometry.fitMax(3040, 1440, 1440, 3040))
+        // Saver caps (portrait 606x1280) rotate to landscape 1280x606.
+        val (w, h) = CaptureGeometry.fitMax(3040, 1440, 606, 1280)
+        assertEquals(1280, w)
+        assertEquals(606, h)
+        // Once the viewer recomputes landscape caps, fit stays identical.
+        assertEquals(1920 to 908, CaptureGeometry.fitMax(3040, 1440, 1920, 910))
+    }
+
+    @Test
     fun oddContentDimensionsAreRoundedEven() {
         val (w, h) = CaptureGeometry.fitMax(2401, 1081, 0, 0)
         assertEquals(2400, w)

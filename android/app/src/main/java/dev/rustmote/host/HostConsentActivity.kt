@@ -25,10 +25,10 @@ class HostConsentActivity : Activity() {
         private const val REQUEST_PLAYBACK = 7000
         private const val REQUEST_PROJECTION = 7001
 
-        fun launch(context: Context) {
+        fun launch(context: Context): Boolean {
             val intent = Intent(context, HostConsentActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-            runCatching { context.startActivity(intent) }
+            return runCatching { context.startActivity(intent) }.isSuccess
         }
     }
 
@@ -87,6 +87,11 @@ class HostConsentActivity : Activity() {
     override fun onPause() {
         AppVisibility.onActivityPaused()
         super.onPause()
+    }
+
+    override fun onDestroy() {
+        HostEventBus.onConsentFinished()
+        super.onDestroy()
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

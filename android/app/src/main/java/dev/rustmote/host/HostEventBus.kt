@@ -1,7 +1,6 @@
 package dev.rustmote.host
 
 import android.content.Context
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.view.WindowManager
@@ -74,6 +73,14 @@ object HostEventBus : RustmoteBridge.Listener {
     @Volatile
     var pendingBitrateKbps: Int = 0
 
+    /** True while a HostConsentActivity launch is awaiting its result. */
+    @Volatile
+    private var consentInFlight: Boolean = false
+
+    fun onConsentFinished() {
+        consentInFlight = false
+    }
+
     /** Host-side input gate toggled from HostScreen; video/clipboard keep flowing. */
     @Volatile
     var inputPaused: Boolean = false
@@ -112,9 +119,11 @@ object HostEventBus : RustmoteBridge.Listener {
                 ScreenCaptureService.onSelectMonitor(event)
                 if (context != null) {
                     val launch = Runnable {
-                        if (!captureActive && pendingSession == state.id && pendingCapture != null) {
+                        if (!captureActive && !consentInFlight &&
+                            pendingSession == state.id && pendingCapture != null
+                        ) {
                             if (AppVisibility.isForeground()) {
-                                HostConsentActivity.launch(context)
+                                consentInFlight = HostConsentActivity.launch(context)
                             } else {
                                 HostRequestNotifier.notifyIncoming(context, event)
                             }
@@ -151,6 +160,7 @@ object HostEventBus : RustmoteBridge.Listener {
                     inputPaused = false
                     captureSession = 0L
                     pendingSession = 0L
+                    consentInFlight = false
                     if (context != null) HostRequestNotifier.cancel(context)
                     pendingCapture = null
                     pendingBitrateKbps = 0
@@ -175,19 +185,15 @@ object HostEventBus : RustmoteBridge.Listener {
         runCatching {
             val wm = context.getSystemService(WindowManager::class.java)
             val dm = context.resources.displayMetrics
-            var width = maxOf(dm.widthPixels, 2)
-            var height = maxOf(dm.heightPixels, 2)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bounds = wm?.maximumWindowMetrics?.bounds
-                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
-                    width = bounds.width()
-                    height = bounds.height()
-                }
-            }
-            var rotationDeg = 0
-            var refreshMhz = 60_000
             @Suppress("DEPRECATION")
             val display = wm?.defaultDisplay
+            val real = android.util.DisplayMetrics()
+            @Suppress("DEPRECATION")
+            display?.getRealMetrics(real)
+            val width = maxOf(if (real.widthPixels > 0) real.widthPixels else dm.widthPixels, 2)
+            val height = maxOf(if (real.heightPixels > 0) real.heightPixels else dm.heightPixels, 2)
+            var rotationDeg = 0
+            var refreshMhz = 60_000
             if (display != null) {
                 rotationDeg = CaptureGeometry.rotationDegrees(display.rotation)
                 refreshMhz = CaptureGeometry.refreshMhz(display.refreshRate)

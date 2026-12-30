@@ -1,5 +1,7 @@
 package dev.rustmote.host
 
+import kotlin.math.roundToInt
+
 /** Pure geometry/bitrate helpers for `ScreenCaptureService` (unit-tested on JVM). */
 object CaptureGeometry {
     const val DEFAULT_FPS = 60
@@ -30,20 +32,32 @@ object CaptureGeometry {
         height = height.coerceAtLeast(2)
         if (maxWidth > 0 && width > maxWidth) {
             val scale = maxWidth.toFloat() / width
-            width = (width * scale).toInt()
-            height = (height * scale).toInt()
+            width = (width * scale).roundToInt()
+            height = (height * scale).roundToInt()
         }
         if (maxHeight > 0 && height > maxHeight) {
             val scale = maxHeight.toFloat() / height
-            width = (width * scale).toInt()
-            height = (height * scale).toInt()
+            width = (width * scale).roundToInt()
+            height = (height * scale).roundToInt()
         }
         return clampDimension(width) to clampDimension(height)
     }
 
-    /** Fit current-orientation content dimensions to the negotiated maximum. */
-    fun fitMax(width: Int, height: Int, maxWidth: Int, maxHeight: Int): Pair<Int, Int> =
-        targetSize(width, height, 0, maxWidth, maxHeight)
+    /**
+     * Fit current-orientation content dimensions to the negotiated maximum.
+     * Viewer caps can lag one rotation behind (the viewer only recomputes them
+     * after the next DisplayTopology), so swap portrait/landscape cap pairs
+     * instead of shrinking the rotated display to the old short edge.
+     */
+    fun fitMax(width: Int, height: Int, maxWidth: Int, maxHeight: Int): Pair<Int, Int> {
+        val capsPortrait = maxWidth < maxHeight
+        val sourcePortrait = width < height
+        val swap = maxWidth > 0 && maxHeight > 0 &&
+            maxWidth != maxHeight && width != height &&
+            capsPortrait != sourcePortrait
+        val (fitW, fitH) = if (swap) maxHeight to maxWidth else maxWidth to maxHeight
+        return targetSize(width, height, 0, fitW, fitH)
+    }
 
     fun clampDimension(value: Int): Int {
         val bounded = value.coerceIn(MIN_DIMENSION, MAX_DIMENSION)

@@ -323,8 +323,18 @@ class ScreenCaptureService : Service() {
         HostEventBus.captureSession = projectionSession
         audio = AudioEngine(this, projection, projectionSession, ::dropMicrophoneType).also { it.start() }
         HostEventBus.pendingCapture = null
+        HostEventBus.onConsentFinished()
         HostRequestNotifier.cancel(this)
-        RustmoteBridge.reportDisplay(w, h, CaptureGeometry.dpiScale(densityDpi), refreshMhz, rotationDeg)
+        // Advertise the native panel size, never the preset-capped encode size:
+        // the viewer computes its quality caps from this topology, and reporting
+        // capped dimensions feeds back into ever-shrinking encoders.
+        RustmoteBridge.reportDisplay(
+            sourceW,
+            sourceH,
+            CaptureGeometry.dpiScale(densityDpi),
+            refreshMhz,
+            rotationDeg,
+        )
     }
 
     private fun buildEncoder(w: Int, h: Int, fps: Int, bitrateKbps: Int): MediaCodec {
@@ -613,8 +623,8 @@ class ScreenCaptureService : Service() {
         // New dims/rotation bump stream_gen in Rust; force an IDR carrying new SPS/PPS.
         requestKeyFrameOnMain()
         RustmoteBridge.reportDisplay(
-            newW,
-            newH,
+            sourceWidth,
+            sourceHeight,
             CaptureGeometry.dpiScale(densityDpi),
             refreshMhz,
             rotationDeg,
