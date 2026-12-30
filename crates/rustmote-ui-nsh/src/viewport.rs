@@ -1008,7 +1008,12 @@ impl ViewportRenderer {
                     })],
                     compilation_options: Default::default(),
                 }),
-                primitive: wgpu::PrimitiveState::default(),
+                // Both WGSL shaders emit one 4-vertex quad; TriangleList would
+                // draw only the first half-rectangle triangle of the video/cursor.
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
                 depth_stencil: None,
                 multisample: wgpu::MultisampleState::default(),
                 multiview_mask: None,

@@ -426,7 +426,9 @@ impl SwDecoder {
 
 use std::ptr;
 
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, RECT, VARIANT_BOOL, VARIANT_TRUE};
+use windows::Win32::Foundation::{
+    CloseHandle, GENERIC_ALL, HANDLE, HMODULE, RECT, VARIANT_BOOL, VARIANT_TRUE,
+};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0,
     D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -449,8 +451,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, DXGI_SHARED_RESOURCE_WRITE, IDXGIFactory1,
-    IDXGIResource1,
+    CreateDXGIFactory1, DXGI_SHARED_RESOURCE_READ, IDXGIFactory1, IDXGIResource1,
 };
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIBuffer,
@@ -673,12 +674,10 @@ impl BgraBlit {
         .map_err(|e| format!("CreateFence(shared): {e}"))?;
         let fence = fence.ok_or_else(|| "CreateFence returned no fence".to_string())?;
         // SAFETY: fence was created with D3D11_FENCE_FLAG_SHARED.
+        // ID3D11Fence::CreateSharedHandle only accepts GENERIC_ALL; narrower
+        // DXGI flags can open a handle the D3D12 consumer cannot signal.
         let fence_raw = unsafe {
-            fence.CreateSharedHandle(
-                None,
-                (DXGI_SHARED_RESOURCE_READ.0 | DXGI_SHARED_RESOURCE_WRITE.0) as u32,
-                PCWSTR::null(),
-            )
+            fence.CreateSharedHandle(None, GENERIC_ALL.0, PCWSTR::null())
         }
         .map_err(|e| format!("fence CreateSharedHandle: {e}"))?;
         let fence_owner = Arc::new(FenceHandleOwner {
