@@ -4187,7 +4187,7 @@ impl DesktopController {
             }
         }
         if session_kicked.load(Ordering::Acquire) {
-            let _ = connection.close(
+            connection.close(
                 VarInt::from_u32(CLOSE_DECLINED),
                 b"rustmote: disconnected by host",
             );
