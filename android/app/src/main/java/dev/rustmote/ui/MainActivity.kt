@@ -516,6 +516,17 @@ class MainActivity : Activity(), RustmoteBridge.Listener {
                 Studio.wideParams(this@MainActivity, 3, 3),
             )
             addView(
+                Studio.secondaryButton(this@MainActivity, "Connect with this ID") {
+                    val id = homeHostId?.text?.toString()?.trim().orEmpty()
+                    if (id.isEmpty()) {
+                        toast("Enter or pair a host endpoint ID first")
+                    } else {
+                        showViewer(id)
+                    }
+                },
+                Studio.wideParams(this@MainActivity, 3, 3),
+            )
+            addView(
                 Studio.monoLabel(this@MainActivity, "Or paste QR payload", Studio.MUTE, 11f).apply {
                     setPadding(0, Studio.dp(this@MainActivity, 14), 0, 0)
                 },
